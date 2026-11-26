@@ -137,9 +137,15 @@ function Add-HarnessTelemetryText {
             finally { $stream.Dispose() }
             return
         }
-        catch [System.IO.DirectoryNotFoundException] { throw }
-        catch [System.IO.PathTooLongException] { throw }
-        catch [System.IO.IOException] {
+        catch {
+            # B6: the constructor's IOException arrives wrapped (MethodInvocationException).
+            # Typed catch clauses stop telling the wrapped types apart once PowerShell
+            # compiles this loop (after about 16 passes a sharing violation matched
+            # PathTooLongException, so the retry ended after about 0.6 s whatever RetryMs
+            # was); the chain of inner exceptions is searched instead.
+            $ioError = $_.Exception
+            while ($null -ne $ioError -and -not ($ioError -is [System.IO.IOException])) { $ioError = $ioError.InnerException }
+            if ($null -eq $ioError -or $ioError -is [System.IO.DirectoryNotFoundException] -or $ioError -is [System.IO.PathTooLongException]) { throw }
             if ($watch.ElapsedMilliseconds -ge $RetryMs) { throw }
             [System.Threading.Thread]::Sleep(25)
         }
@@ -403,8 +409,9 @@ function Write-HarnessModelTelemetry {
                     break
                 }
                 catch {
-                    # The IOException of Add-HarnessTelemetryText arrives wrapped (it crosses
-                    # an advanced function), so the chain of inner exceptions is searched.
+                    # As in Add-HarnessTelemetryText: the IOException arrives wrapped and typed
+                    # catch clauses misfire once the loop is compiled, so the chain of inner
+                    # exceptions is searched.
                     $ioError = $_.Exception
                     while ($null -ne $ioError -and -not ($ioError -is [System.IO.IOException])) { $ioError = $ioError.InnerException }
                     if ($null -eq $ioError -or $ioError -is [System.IO.DirectoryNotFoundException] -or $ioError -is [System.IO.PathTooLongException]) { throw }

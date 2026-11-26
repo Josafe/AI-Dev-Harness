@@ -30,6 +30,8 @@
 # Phase 3 A1 (FR-311 c, FR-307 reader, D-308): one named mutex around the whole file
 # section, one FileStream append per file, a locked reader. Bytes written equal what
 # Add-Content -Encoding UTF8 wrote (BOM only when the file is empty, CRLF).
+# Phase 3 B6 (FR-311 c option (a), gate findings 3, 7, 8): one deadline per writer call,
+# FileSystemRights.AppendData for the append, a short CSV retry then a skipped row.
 # ---------------------------------------------------------------------------
 
 # The resolved long path of a directory: absolute, 8.3 components expanded,
@@ -106,9 +108,12 @@ function Exit-HarnessTelemetryLock {
     }
 }
 
-# Appends the lines as UTF-8 with CRLF line ends through one FileStream (Append, Write,
-# FileShare.ReadWrite) in a single write; the BOM is added only when the file is empty
-# or new. An IOException is retried every 25 ms until RetryMs is spent.
+# Appends the lines as UTF-8 with CRLF line ends through one FileStream (Append,
+# FileSystemRights.AppendData, FileShare.ReadWrite) in a single write; the BOM is added
+# only when the file is empty or new. AppendData without WriteData makes the OS put every
+# write at the end of the file, also when another writer appends without the mutex (B6,
+# gate finding 7). An IOException is retried every 25 ms until RetryMs is spent; there is
+# always one attempt (RetryMs 0 or less: exactly one).
 function Add-HarnessTelemetryText {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -121,7 +126,7 @@ function Add-HarnessTelemetryText {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         try {
-            $stream = New-Object System.IO.FileStream -ArgumentList $Path, ([System.IO.FileMode]::Append), ([System.IO.FileAccess]::Write), ([System.IO.FileShare]::ReadWrite)
+            $stream = New-Object System.IO.FileStream -ArgumentList $Path, ([System.IO.FileMode]::Append), ([System.Security.AccessControl.FileSystemRights]::AppendData), ([System.IO.FileShare]::ReadWrite), 4096, ([System.IO.FileOptions]::None)
             try {
                 $text = $Prefix + ((@($Lines) | ForEach-Object { "$_`r`n" }) -join "")
                 $bytes = $utf8.GetBytes($text)
@@ -316,70 +321,98 @@ function Write-HarnessModelTelemetry {
         $csvLines = @(([pscustomobject]$csvFields) | ConvertTo-Csv -NoTypeInformation)
         $v2Header = [string]$csvLines[0]
 
-        # First line of an existing CSV, a leading BOM ignored; $null when unreadable.
+        # First line of an existing CSV, a leading BOM ignored. Shared read (FileShare
+        # ReadWrite), so a program that holds the file open for writing does not block it.
         $readHeader = {
             param([string]$Path)
-            $reader = New-Object System.IO.StreamReader -ArgumentList $Path, $true
+            $file = New-Object System.IO.FileStream -ArgumentList $Path, ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::Read), ([System.IO.FileShare]::ReadWrite)
             try {
+                $reader = New-Object System.IO.StreamReader -ArgumentList $file, $true
                 $line = $reader.ReadLine()
                 if ($null -eq $line) { return "" }
                 return $line.TrimStart([char]0xFEFF)
             }
-            finally { $reader.Dispose() }
+            finally { $file.Dispose() }
         }
 
         # File section under the named mutex (FR-311 c): JSONL append, CSV header
         # decision, CSV append. A refused name or a spent wait warns and writes anyway;
         # the FileStream retry covers the overlap.
+        # B6 (owner decision, gate 3A option (a)): ONE deadline per call. -LockWaitMs covers
+        # the mutex wait and the file writes together: the JSONL gets what the wait left
+        # (at least one attempt), the CSV a short retry of at most 1 s within the same
+        # deadline, after which its row is skipped with a warning (a CSV that another
+        # program holds open denying write sharing never stalls the JSONL or fails the call).
+        $deadline = [System.Diagnostics.Stopwatch]::StartNew()
         $lock = Enter-HarnessTelemetryLock -LogDir $logDir -WaitMs $LockWaitMs
         try {
             if ($lock.Unavailable) {
                 Write-Warning "Telemetry lock not taken (name refused or wait spent); writing without it."
             }
 
-            Add-HarnessTelemetryText -Path $jsonlPath -Lines @($record | ConvertTo-Json -Depth 5 -Compress) -RetryMs $LockWaitMs
+            $jsonlRetryMs = [int][Math]::Max(0, $LockWaitMs - $deadline.ElapsedMilliseconds)
+            Add-HarnessTelemetryText -Path $jsonlPath -Lines @($record | ConvertTo-Json -Depth 5 -Compress) -RetryMs $jsonlRetryMs
 
-            $target = $null
-            if (-not (Test-Path -LiteralPath $csvPath)) {
-                $target = $csvPath
-            }
-            elseif ((& $readHeader $csvPath) -ceq $v2Header) {
-                $target = $csvPath
-            }
-            elseif (-not (Test-Path -LiteralPath $csvV2Path)) {
-                $target = $csvV2Path
-            }
-            elseif ((& $readHeader $csvV2Path) -ceq $v2Header) {
-                $target = $csvV2Path
-            }
-            else {
-                Write-Warning "Telemetry CSV row skipped: neither model-calls.csv nor model-calls.v2.csv has the version 2 header."
-            }
+            $csvRetryMs = [int][Math]::Min(1000, [Math]::Max(0, $LockWaitMs - $deadline.ElapsedMilliseconds))
+            $csvWatch = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                try {
+                    $target = $null
+                    if (-not (Test-Path -LiteralPath $csvPath)) {
+                        $target = $csvPath
+                    }
+                    elseif ((& $readHeader $csvPath) -ceq $v2Header) {
+                        $target = $csvPath
+                    }
+                    elseif (-not (Test-Path -LiteralPath $csvV2Path)) {
+                        $target = $csvV2Path
+                    }
+                    elseif ((& $readHeader $csvV2Path) -ceq $v2Header) {
+                        $target = $csvV2Path
+                    }
+                    else {
+                        Write-Warning "Telemetry CSV row skipped: neither model-calls.csv nor model-calls.v2.csv has the version 2 header."
+                    }
 
-            if ($null -ne $target) {
-                if (Test-Path -LiteralPath $target) {
-                    # A file without a final newline (edited by hand, or cut by a crash) would
-                    # have the new row joined to its last row (final QA N-10): the last byte
-                    # is read and a line end is put in front of the row, in the same single
-                    # write, when it is missing. A last byte of 0 is a UTF-16 file, which is
-                    # left as it is (as before).
-                    $lastByte = -1
-                    $tail = [System.IO.File]::Open($target, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-                    try {
-                        if ($tail.Length -gt 0) {
-                            [void]$tail.Seek(-1, [System.IO.SeekOrigin]::End)
-                            $lastByte = $tail.ReadByte()
+                    if ($null -ne $target) {
+                        if (Test-Path -LiteralPath $target) {
+                            # A file without a final newline (edited by hand, or cut by a crash) would
+                            # have the new row joined to its last row (final QA N-10): the last byte
+                            # is read and a line end is put in front of the row, in the same single
+                            # write, when it is missing. A last byte of 0 is a UTF-16 file, which is
+                            # left as it is (as before).
+                            $lastByte = -1
+                            $tail = [System.IO.File]::Open($target, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                            try {
+                                if ($tail.Length -gt 0) {
+                                    [void]$tail.Seek(-1, [System.IO.SeekOrigin]::End)
+                                    $lastByte = $tail.ReadByte()
+                                }
+                            }
+                            finally { $tail.Dispose() }
+                            $lineEnd = ""
+                            if ($lastByte -gt 0 -and $lastByte -ne 10) {
+                                $lineEnd = if ($lastByte -eq 13) { "`n" } else { "`r`n" }
+                            }
+                            Add-HarnessTelemetryText -Path $target -Lines @($csvLines | Select-Object -Skip 1) -Prefix $lineEnd -RetryMs 0
+                        }
+                        else {
+                            Add-HarnessTelemetryText -Path $target -Lines @($csvLines) -RetryMs 0
                         }
                     }
-                    finally { $tail.Dispose() }
-                    $lineEnd = ""
-                    if ($lastByte -gt 0 -and $lastByte -ne 10) {
-                        $lineEnd = if ($lastByte -eq 13) { "`n" } else { "`r`n" }
-                    }
-                    Add-HarnessTelemetryText -Path $target -Lines @($csvLines | Select-Object -Skip 1) -Prefix $lineEnd -RetryMs $LockWaitMs
+                    break
                 }
-                else {
-                    Add-HarnessTelemetryText -Path $target -Lines @($csvLines) -RetryMs $LockWaitMs
+                catch {
+                    # The IOException of Add-HarnessTelemetryText arrives wrapped (it crosses
+                    # an advanced function), so the chain of inner exceptions is searched.
+                    $ioError = $_.Exception
+                    while ($null -ne $ioError -and -not ($ioError -is [System.IO.IOException])) { $ioError = $ioError.InnerException }
+                    if ($null -eq $ioError -or $ioError -is [System.IO.DirectoryNotFoundException] -or $ioError -is [System.IO.PathTooLongException]) { throw }
+                    if ($csvWatch.ElapsedMilliseconds -ge $csvRetryMs) {
+                        Write-Warning "Telemetry CSV row skipped: the CSV file stayed locked (another program holds it open); the JSONL record was written."
+                        break
+                    }
+                    [System.Threading.Thread]::Sleep(25)
                 }
             }
         }

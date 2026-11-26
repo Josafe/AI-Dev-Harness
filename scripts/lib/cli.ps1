@@ -18,6 +18,7 @@
 #                                           telemetry correlation, names, overwrite)
 #     review, revise                        B5 (one agent stage per run; RN-12)
 #     status, list                          B5 (read-only; derived status, FR-309)
+#     artifact lock, concurrent_run_detected  B6 (specify, review, revise; FR-310, FR-311 d)
 #     scan, context                         stubs until B8
 #
 # HOW A COMMAND IS DISPATCHED (interface for B4 and later)
@@ -725,6 +726,123 @@ function Move-HarnessCliSpecFamily {
         $moved.Add([pscustomobject][ordered]@{ name = $leaf; path = $to; sha256 = (Get-HarnessFileSha256 -Path $to) })
     }
     return @($moved.ToArray())
+}
+
+# ---------------------------------------------------------------------------
+# Artifact lock and concurrent runs (FR-310, FR-311 d, RN-11, AC-316; B6)
+#
+#   specify, review and revise hold the mutex of the name family for the whole run (RN-11;
+#   status and list never take it, scan and context write only under runs\<id>\). It is
+#   taken without waiting right after the first manifest checkpoint, before any artifact
+#   is looked at; held by another run or refused: exit 2 artifact_in_use, no artifact
+#   touched. Released in the handler's finally; the OS releases it when the holder dies,
+#   and an abandoned mutex counts as acquired. A mutex is recursive within a thread: one
+#   run per process.
+# ---------------------------------------------------------------------------
+
+# Global\AiHarnessArtifact-<first 16 hex of SHA-256 of the lower-cased resolved target
+# path, '|', the lower-cased name>. The target is resolved as the telemetry log directory
+# is (Get-HarnessLongPath: absolute, 8.3 components expanded, no trailing separator), so
+# a relative, an absolute, a trailing-backslash and a short-name spelling give one name.
+function Get-HarnessArtifactMutexName {
+    param([Parameter(Mandatory = $true)][string]$TargetPath, [Parameter(Mandatory = $true)][string]$Name)
+
+    $key = (Get-HarnessLongPath -Path $TargetPath).ToLowerInvariant() + '|' + $Name.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($key)) }
+    finally { $sha.Dispose() }
+    $hex = [System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+    return ('Global\AiHarnessArtifact-' + $hex.Substring(0, 16))
+}
+
+# Takes the artifact mutex without waiting. Result { Mutex, Acquired, Name, Reason }:
+# Acquired is true also for an abandoned mutex (its holder died); Reason is 'held' (another
+# run has it) or 'refused' (the name cannot be opened) when it is not acquired.
+function Enter-HarnessArtifactLock {
+    param([Parameter(Mandatory = $true)][string]$TargetPath, [Parameter(Mandatory = $true)][string]$Name)
+
+    $state = [pscustomobject]@{ Mutex = $null; Acquired = $false; Name = $null; Reason = $null }
+    try {
+        $state.Name = Get-HarnessArtifactMutexName -TargetPath $TargetPath -Name $Name
+        $state.Mutex = New-Object System.Threading.Mutex -ArgumentList $false, $state.Name
+    }
+    catch {
+        $state.Reason = 'refused'
+        return $state
+    }
+    try { $state.Acquired = $state.Mutex.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $state.Acquired = $true }
+    if (-not $state.Acquired) {
+        $state.Reason = 'held'
+        $state.Mutex.Dispose()
+        $state.Mutex = $null
+    }
+    return $state
+}
+
+function Exit-HarnessArtifactLock {
+    param($State)
+
+    if ($null -ne $State -and $null -ne $State.Mutex) {
+        try { if ($State.Acquired) { $State.Mutex.ReleaseMutex() } } catch { }
+        $State.Mutex.Dispose()
+        $State.Mutex = $null
+        $State.Acquired = $false
+    }
+}
+
+# The artifact_in_use message of a lock that was not acquired.
+function Get-HarnessArtifactLockMessage {
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][string]$Name)
+
+    if (([string]$State.Reason) -ceq 'refused') {
+        return ("The artifact lock of '" + $Name + "' cannot be opened (the Global\ mutex name is refused, for example one created by another account or an elevated process); nothing was touched.")
+    }
+    return ("Another run holds the specification family of '" + $Name + "' in this target; nothing was touched. Run it again when that run has ended.")
+}
+
+# FR-310: true when one of the 50 newest run folders (by creation time, the run itself
+# excluded) holds a manifest recorded 'running' with the same harness.ollamaUrl whose
+# process is alive (Get-HarnessRunStatus gives 'running'). The caller records the warning
+# concurrent_run_detected; nothing is queued or refused. Never throws; an unreadable or
+# missing manifest is ignored; no URL (no registry) checks nothing.
+function Test-HarnessCliConcurrentRun {
+    param([Parameter(Mandatory = $true)][string]$HarnessRoot, [Parameter(Mandatory = $true)][string]$RunId, [AllowNull()][string]$OllamaUrl)
+
+    if ([string]::IsNullOrWhiteSpace($OllamaUrl)) { return $false }
+    $own = $OllamaUrl.Trim().TrimEnd([char]'/')
+    try {
+        $runsDirectory = Join-Path $HarnessRoot 'runs'
+        if (-not [System.IO.Directory]::Exists($runsDirectory)) { return $false }
+        $folders = @((New-Object System.IO.DirectoryInfo($runsDirectory)).GetDirectories() |
+                Where-Object { -not [string]::Equals($_.Name, $RunId, [System.StringComparison]::OrdinalIgnoreCase) } |
+                Sort-Object -Property CreationTimeUtc -Descending |
+                Select-Object -First 50)
+        foreach ($folder in $folders) {
+            $manifestPath = Join-Path $folder.FullName 'manifest.json'
+            if (-not [System.IO.File]::Exists($manifestPath)) { continue }
+            try {
+                $manifest = ConvertFrom-Json -InputObject (Read-HarnessManifestText -Path $manifestPath -Retries 3) -ErrorAction Stop
+                if (([string]$manifest.status) -cne 'running') { continue }
+                $url = [string]$manifest.harness.ollamaUrl
+                if (-not [string]::Equals($url.Trim().TrimEnd([char]'/'), $own, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                if ((Get-HarnessRunStatus -Manifest $manifest).status -ceq 'running') { return $true }
+            }
+            catch { continue }
+        }
+    }
+    catch { return $false }
+    return $false
+}
+
+# Adds concurrent_run_detected to the run warnings (before the first checkpoint).
+function Add-HarnessCliConcurrentWarning {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)]$Manifest)
+
+    if (Test-HarnessCliConcurrentRun -HarnessRoot $Run.Root -RunId $Run.RunId -OllamaUrl ([string]$Manifest.harness.ollamaUrl)) {
+        if (@($Run.Warnings) -cnotcontains 'concurrent_run_detected') { $Run.Warnings = @(@($Run.Warnings) + 'concurrent_run_detected') }
+        $Manifest.warnings = @($Run.Warnings)
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1537,7 +1655,15 @@ function Invoke-HarnessCliSpecifyRun {
     $Run.Stages.Add((New-HarnessCliStage -Id 'spec-generate' -Kind 'agent' -Agent 'spec'))
     $Run.Stages.Add((New-HarnessCliStage -Id 'spec-validate' -Kind 'deterministic'))
     $Run.Stages.Add((New-HarnessCliStage -Id 'spec-review' -Kind 'agent' -Agent 'spec-reviewer'))
+    Add-HarnessCliConcurrentWarning -Run $Run -Manifest $manifest
     Save-HarnessCliRun -Run $Run
+
+    # FR-311 d (B6): the artifact lock of the name family, before any artifact is looked at.
+    $Run.ArtifactLock = Enter-HarnessArtifactLock -TargetPath $Run.TargetPath -Name $name
+    if (-not $Run.ArtifactLock.Acquired) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'artifact_in_use' -Message (Get-HarnessArtifactLockMessage -State $Run.ArtifactLock -Name $name)
+        return
+    }
 
     # Checked before the first stage (FR-308): the registry and the resolution of the three
     # agents (an unknown -Profile included), then their agent files.
@@ -1708,6 +1834,7 @@ function Invoke-HarnessCommandSpecify {
         ExternalHook     = $Context.Hook
         ExitCode         = 2
         Error            = $null
+        ArtifactLock     = $null
     }
     try {
         # FR-304: the stages see the run id; telemetry run_id equals the manifest runId.
@@ -1725,6 +1852,8 @@ function Invoke-HarnessCommandSpecify {
     }
     finally {
         $env:AI_HARNESS_RUN_ID = $previousRunId
+        # FR-311 d (B6): the artifact lock is held until the final manifest is written.
+        Exit-HarnessArtifactLock -State $harnessSpecifyRun.ArtifactLock
     }
 
     if ($harnessSpecifyRun.ExitCode -ne 0) {
@@ -1746,7 +1875,8 @@ function Invoke-HarnessCommandSpecify {
 #   then revised-validate (same attempt). The run layout, claim, protocol, checkpoints,
 #   telemetry join, load of the registry, artifact_exists and -Overwrite (that one file is
 #   moved to runs\<id>\replaced\) are those of specify (B4). A missing input file is an
-#   argument error before any run (Test-HarnessCliInvocation). The artifact lock is B6.
+#   argument error before any run (Test-HarnessCliInvocation). The artifact lock (B6) is
+#   that of specify: the same name-family mutex (Enter-HarnessArtifactLock).
 # ---------------------------------------------------------------------------
 
 # The path review or revise writes (FR-319): the .review.md of the file review reads, or
@@ -1810,7 +1940,16 @@ function Invoke-HarnessCliSingleRun {
         $Run.Stages.Add((New-HarnessCliStage -Id 'spec-revise' -Kind 'agent' -Agent 'spec-reviser' -Attempt $revision))
         $Run.Stages.Add((New-HarnessCliStage -Id 'revised-validate' -Kind 'deterministic' -Attempt $revision))
     }
+    Add-HarnessCliConcurrentWarning -Run $Run -Manifest $manifest
     Save-HarnessCliRun -Run $Run
+
+    # FR-311 d, RN-11 (B6): the same lock as specify (the name family), before any artifact
+    # is looked at.
+    $Run.ArtifactLock = Enter-HarnessArtifactLock -TargetPath $Run.TargetPath -Name $name
+    if (-not $Run.ArtifactLock.Acquired) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'artifact_in_use' -Message (Get-HarnessArtifactLockMessage -State $Run.ArtifactLock -Name $name)
+        return
+    }
 
     # Checked before the stage (FR-308): the registry and the resolution of the agent of
     # the command (an unknown -Profile included), then its agent file.
@@ -1943,6 +2082,7 @@ function Invoke-HarnessCliSingleCommand {
         ExternalHook     = $Context.Hook
         ExitCode         = 2
         Error            = $null
+        ArtifactLock     = $null
     }
     try {
         # FR-304: the stages see the run id; telemetry run_id equals the manifest runId.
@@ -1960,6 +2100,8 @@ function Invoke-HarnessCliSingleCommand {
     }
     finally {
         $env:AI_HARNESS_RUN_ID = $previousRunId
+        # FR-311 d (B6): the artifact lock is held until the final manifest is written.
+        Exit-HarnessArtifactLock -State $harnessSpecifyRun.ArtifactLock
     }
 
     if ($harnessSpecifyRun.ExitCode -ne 0) {

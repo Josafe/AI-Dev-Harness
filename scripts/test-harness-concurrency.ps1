@@ -372,8 +372,10 @@ if ($Mode -eq "hold-mutex") {
     $mutex.ReleaseMutex()
     exit 0
 }
-if ($Mode -eq "hold-csv") {
-    $stream = New-Object System.IO.FileStream -ArgumentList (Join-Path $Root "logs\model-calls.csv"), ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::ReadWrite), ([System.IO.FileShare]::Read)
+if ($Mode -eq "hold-csv" -or $Mode -eq "hold-jsonl") {
+    $leaf = "model-calls.csv"
+    if ($Mode -eq "hold-jsonl") { $leaf = "model-calls.jsonl" }
+    $stream = New-Object System.IO.FileStream -ArgumentList (Join-Path $Root "logs\$leaf"), ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::ReadWrite), ([System.IO.FileShare]::Read)
     [System.IO.File]::WriteAllText($Ready, "held")
     [System.Threading.Thread]::Sleep($HoldMs)
     $stream.Dispose()
@@ -748,6 +750,23 @@ exit 3
         $next = Invoke-Writer -Root $caseRoot -CallId "csv-3"
         Assert-Equal "warnings after the release" 0 $next.Warnings.Count
         Assert-Equal "CSV rows" "csv-1,csv-3" ((Get-CsvCallIds $caseRoot) -join ",")
+    }
+
+    Test-Case "FR-311 c the JSONL retry spends the deadline: a JSONL held open denying write sharing by another process for 1.5 s (more than the about 0.6 s the A1 loop lasted once PowerShell compiled it) still gets its record, without a warning" {
+        $caseRoot = New-TelemetryRoot
+        [void](Invoke-Writer -Root $caseRoot -CallId "held-1")
+        $ready = Join-Path $caseRoot "ready.txt"
+        $holder = Start-Worker -Root $caseRoot -Mode "hold-jsonl" -Ready $ready -HoldMs 1500 -Tag "jsonl"
+        try {
+            Wait-ForFile $ready
+            $write = Invoke-Writer -Root $caseRoot -CallId "held-2" -LockWaitMs 10000
+        }
+        finally { Wait-Worker $holder }
+        Assert-True "no throw" (-not $write.Threw)
+        Assert-Equal "warnings ($($write.Warnings -join ' | '))" 0 $write.Warnings.Count
+        Assert-True "it waited for the hold ($($write.ElapsedMs) ms)" ($write.ElapsedMs -ge 1000)
+        Assert-Equal "JSONL records" "held-1,held-2" (@(Read-TelemetryRecords -Root $caseRoot | ForEach-Object { $_.call_id }) -join ",")
+        Assert-Equal "CSV rows" "held-1,held-2" ((Get-CsvCallIds $caseRoot) -join ",")
     }
 
     Test-Case "FR-311 c a CSV held open by another process for a moment (released within the short retry) still gets its row, without a warning" {

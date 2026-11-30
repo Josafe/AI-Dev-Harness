@@ -204,9 +204,16 @@ function Read-HarnessModelTelemetry {
                 }
                 return $result
             }
-            catch [System.IO.FileNotFoundException] { return $result }
-            catch [System.IO.DirectoryNotFoundException] { return $result }
-            catch [System.IO.IOException] {
+            catch {
+                # B7: as in Add-HarnessTelemetryText (B6). The IOException of the FileStream
+                # constructor arrives wrapped, and typed catch clauses misfire once PowerShell
+                # compiles this loop (after about 16 passes a sharing violation matched a
+                # not-found clause and the reader returned Exists = false after about 0.6 s,
+                # whatever -LockWaitMs was). The chain of inner exceptions is searched instead.
+                $ioError = $_.Exception
+                while ($null -ne $ioError -and -not ($ioError -is [System.IO.IOException])) { $ioError = $ioError.InnerException }
+                if ($null -eq $ioError) { throw }
+                if ($ioError -is [System.IO.FileNotFoundException] -or $ioError -is [System.IO.DirectoryNotFoundException]) { return $result }
                 if ($watch.ElapsedMilliseconds -ge $LockWaitMs) { throw }
                 [System.Threading.Thread]::Sleep(25)
             }

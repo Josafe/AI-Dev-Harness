@@ -381,6 +381,14 @@ if ($Mode -eq "hold-csv" -or $Mode -eq "hold-jsonl") {
     $stream.Dispose()
     exit 0
 }
+if ($Mode -eq "hold-none") {
+    # -Root is the full path of the file: opened with FileShare.None, so any other open fails with a sharing violation.
+    $stream = New-Object System.IO.FileStream -ArgumentList $Root, ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::ReadWrite), ([System.IO.FileShare]::None)
+    [System.IO.File]::WriteAllText($Ready, "held")
+    [System.Threading.Thread]::Sleep($HoldMs)
+    $stream.Dispose()
+    exit 0
+}
 if ($Mode -eq "write") {
     while (-not (Test-Path -LiteralPath $Go)) { [System.Threading.Thread]::Sleep(2) }
     for ($i = 1; $i -le $Count; $i++) {
@@ -767,6 +775,27 @@ exit 3
         Assert-True "it waited for the hold ($($write.ElapsedMs) ms)" ($write.ElapsedMs -ge 1000)
         Assert-Equal "JSONL records" "held-1,held-2" (@(Read-TelemetryRecords -Root $caseRoot | ForEach-Object { $_.call_id }) -join ",")
         Assert-Equal "CSV rows" "held-1,held-2" ((Get-CsvCallIds $caseRoot) -join ",")
+    }
+
+    Test-Case "B7 the reader retry spends its budget: a JSONL held with FileShare.None by another process for 1.5 s (far more than 20 loop passes of 25 ms) is read once it is released, not reported absent after about 0.6 s" {
+        $caseRoot = New-TelemetryRoot
+        [void](Invoke-Writer -Root $caseRoot -CallId "reader-1")
+        $jsonl = Join-Path $caseRoot "logs\model-calls.jsonl"
+        $expectedLength = (Get-Item -LiteralPath $jsonl).Length
+        $ready = Join-Path $caseRoot "ready.txt"
+        $holder = Start-Worker -Root $jsonl -Mode "hold-none" -Ready $ready -HoldMs 1500 -Tag "reader"
+        try {
+            Wait-ForFile $ready
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $read = Read-HarnessModelTelemetry -Root $caseRoot
+            $elapsed = $watch.ElapsedMilliseconds
+        }
+        finally { Wait-Worker $holder }
+        Assert-True "the reader found the file (Exists, $elapsed ms)" $read.Exists
+        Assert-Equal "length" $expectedLength $read.Length
+        Assert-Equal "lines" 1 @($read.Lines).Count
+        Assert-True "it waited for the hold ($elapsed ms)" ($elapsed -ge 1000)
+        Assert-True "no lock timeout" (-not $read.LockTimedOut)
     }
 
     Test-Case "FR-311 c a CSV held open by another process for a moment (released within the short retry) still gets its row, without a warning" {

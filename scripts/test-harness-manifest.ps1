@@ -640,6 +640,35 @@ Test-Case "AC-308: the manifest is UTF-8 without BOM, JSON, valid, and a rewrite
     Assert-Equal 1 (Read-HarnessManifest -Path $path).a "a BOM is dropped by the reader"
 }
 
+Test-Case "B7: a manifest held with FileShare.None by another process for 1.5 s is read once it is released (the typed-catch retry loop spends 190 passes, far more than 20)" {
+    $directory = New-CaseDirectory
+    $path = Join-Path $directory "manifest.json"
+    Write-HarnessManifest -Path $path -Manifest (New-SucceededManifest)
+    $expected = [System.IO.File]::ReadAllText($path)
+    $ready = Join-Path $directory "ready.txt"
+    $holder = @'
+param([string]$Target, [string]$Ready)
+$stream = New-Object System.IO.FileStream($Target, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+[System.IO.File]::WriteAllText($Ready, "held")
+[System.Threading.Thread]::Sleep(1500)
+$stream.Dispose()
+exit 0
+'@
+    $child = Start-ChildScript -Directory $directory -Name "hold-manifest.ps1" -Text $holder -Arguments @($path, $ready)
+    $deadline = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $ready)) {
+        if ($deadline.Elapsed.TotalSeconds -gt 90) { $child.Process.Kill(); throw "the holder never started" }
+        [System.Threading.Thread]::Sleep(10)
+    }
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $text = $null
+    try { $text = Read-HarnessManifestText -Path $path -Retries 500 -DelayMs 20 }
+    finally { $outcome = Wait-Child $child }
+    Assert-Equal 0 $outcome.ExitCode "the holder exit code"
+    Assert-Equal $expected $text "the text read after the release"
+    Assert-True ($watch.ElapsedMilliseconds -ge 1000) "the reader did not wait for the hold ($($watch.ElapsedMilliseconds) ms)"
+}
+
 Test-Case "AC-308: a locked manifest is retried and then fails cleanly; a missing one is retried and is manifest_invalid" {
     $directory = New-CaseDirectory
     $path = Join-Path $directory "manifest.json"

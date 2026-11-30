@@ -400,12 +400,13 @@ Write-Host ""
 
 # --- AC-302: legacy parameters ---------------------------------------------
 
-Invoke-Case -Name "AC-302 parameters of the eight legacy scripts equal phase2-calibrated plus Profile on specify.ps1" -Body {
+Invoke-Case -Name "AC-302 parameters of the eight legacy scripts equal phase2-calibrated plus Profile on specify.ps1 and ContextFile on review-spec.ps1 and revise-spec.ps1" -Body {
     $fixture = (Read-FixtureText "legacy-parameters.json") | ConvertFrom-Json
     $problems = @()
     foreach ($scriptName in $legacyScripts) {
         $expected = @($fixture.scripts.$scriptName | ForEach-Object { "$($_.name)|$($_.type)|$($_.mandatory.ToString().ToLowerInvariant())" })
         if ($scriptName -eq "specify.ps1") { $expected += "Profile|string|false" }
+        if ($scriptName -eq "review-spec.ps1" -or $scriptName -eq "revise-spec.ps1") { $expected += "ContextFile|string|false" }
         $actual = @(Get-ScriptParameterLines -Text ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $scriptName))))
         $problems += @(Compare-Lines -What $scriptName -Actual $actual -Expected $expected)
     }

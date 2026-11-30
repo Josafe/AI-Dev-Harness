@@ -8,9 +8,11 @@
 #     ConvertFrom-HarnessCliArguments -Arguments   $args -> { ok, command, options, message }
 #     Test-HarnessCliInvocation -Command -Options  value rules, required options, paths
 #   Dispatch
-#     Invoke-HarnessCli -Command -Options [-StageScripts] [-Hook] [-Result]
+#     Invoke-HarnessCli -Command -Options [-StageScripts] [-Hook] [-Result] [-ContextFile]
 #         the test entry (RN-7). Prints the protocol lines to the success stream and sets
-#         -Result.exitCode (results never travel in the pipeline).
+#         -Result.exitCode (results never travel in the pipeline). -ContextFile (B7) is
+#         the context file of the run: copied to runs\<id>\inputs\context.txt and passed as
+#         -ContextFile to the agent stages; B8 fills it from -Include.
 #   Handlers (one function per command, see $script:HarnessCliHandlers)
 #     stages, config, doctor, validate      B3
 #     unsupported stages (exit 4)           B3
@@ -1373,6 +1375,48 @@ function Find-HarnessCliStage {
     return $null
 }
 
+# FR-313 (B7): the repository context of a run. Called after the artifact lock is held and
+# before the workflow (B6 lock order), so a run refused with artifact_in_use touches
+# nothing. $Context.ContextFile is the file to use: B7 takes it from -ContextFile of
+# Invoke-HarnessCli (the seam for tests); B8 fills it from the scan and context stages
+# of -Include. The bytes are copied to runs\<id>\inputs\context.txt (the file the stages
+# get), hashed there, and the run records $Run.ContextFile and $Run.ContextSha256: every
+# agent stage that begins gets contextSha256 (Invoke-HarnessCliSpecifyEvent) and the
+# workflow gets -ContextFile. Without a context file nothing is written or passed. A
+# missing, unreadable or blank file is context_invalid before any model call; the other
+# guards (extensions, sizes, sensitive names, scan membership) are B8. Returns $false
+# when the run was completed here.
+function Initialize-HarnessCliRunContext {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)]$Context)
+
+    $source = [string]$Context.ContextFile
+    if ([string]::IsNullOrEmpty($source)) { return $true }
+
+    $text = $null
+    $problem = $null
+    if (-not [System.IO.File]::Exists($source)) { $problem = 'The context file does not exist.' }
+    else {
+        try { $text = Read-HarnessTextFile -Path $source }
+        catch { $problem = 'The context file cannot be read.' }
+        if ($null -eq $problem -and [string]::IsNullOrWhiteSpace($text)) { $problem = 'The context file is empty.' }
+    }
+    if ($null -ne $problem) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'context_invalid' -Message $problem
+        return $false
+    }
+
+    $inputs = Join-Path $Run.RunPath 'inputs'
+    [void][System.IO.Directory]::CreateDirectory($inputs)
+    $destination = Join-Path $inputs 'context.txt'
+    [System.IO.File]::Copy($source, $destination, $true)
+    $sha = Get-HarnessFileSha256 -Path $destination
+    $Run.ContextFile = $destination
+    $Run.ContextSha256 = $sha
+    $Run.Manifest.context = [ordered]@{ file = 'inputs\context.txt'; sha256 = $sha; chars = [int]$text.Length; files = @() }
+    Save-HarnessCliRun -Run $Run
+    return $true
+}
+
 # Appends codes to a stage's warnings (no duplicates, order kept).
 function Add-HarnessCliStageWarning {
     param([Parameter(Mandatory = $true)]$Stage, [string[]]$Codes = @())
@@ -1442,6 +1486,8 @@ function Invoke-HarnessCliSpecifyEvent {
         }
         $stage.status = 'running'
         $stage.startedAtUtc = Get-HarnessUtcTimestamp
+        # FR-313: an agent stage that begins in a run with a context got it.
+        if (([string]$stage.kind) -ceq 'agent' -and -not [string]::IsNullOrEmpty([string]$Run.ContextSha256)) { $stage.contextSha256 = [string]$Run.ContextSha256 }
         $clock = @{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); Offset = 0L }
         if (([string]$stage.kind) -ceq 'agent') {
             $offset = Get-HarnessCliTelemetryOffset -HarnessRoot $Run.Root
@@ -1690,6 +1736,9 @@ function Invoke-HarnessCliSpecifyRun {
         }
     }
 
+    # FR-313: the repository context, after the lock and before any artifact is moved.
+    if (-not (Initialize-HarnessCliRunContext -Run $Run -Context $Context)) { return }
+
     # FR-319: the family of the name is refused, or moved to runs\<id>\replaced\ first.
     $family = @(Get-HarnessCliSpecFamily -SpecDirectory $Run.SpecDirectory -Name $name)
     if ($family.Count -gt 0) {
@@ -1728,6 +1777,7 @@ function Invoke-HarnessCliSpecifyRun {
     }
     if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
     if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
+    if ($null -ne $Run.ContextFile) { $workflowArguments.ContextFile = [string]$Run.ContextFile }
     Invoke-SpecifyWorkflow @workflowArguments
     Complete-HarnessCliWorkflowOutcome -Run $Run -Result $result
 }
@@ -1835,6 +1885,8 @@ function Invoke-HarnessCommandSpecify {
         ExitCode         = 2
         Error            = $null
         ArtifactLock     = $null
+        ContextFile      = $null
+        ContextSha256    = $null
     }
     try {
         # FR-304: the stages see the run id; telemetry run_id equals the manifest runId.
@@ -1970,6 +2022,9 @@ function Invoke-HarnessCliSingleRun {
         return
     }
 
+    # FR-313: the repository context, after the lock and before any artifact is moved.
+    if (-not (Initialize-HarnessCliRunContext -Run $Run -Context $Context)) { return }
+
     # FR-319: an existing output is refused, or with -Overwrite that file alone is moved
     # to runs\<id>\replaced\.
     if ([System.IO.File]::Exists($outputFile)) {
@@ -2002,6 +2057,7 @@ function Invoke-HarnessCliSingleRun {
         }
         if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
         if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
+        if ($null -ne $Run.ContextFile) { $workflowArguments.ContextFile = [string]$Run.ContextFile }
         Invoke-ReviewWorkflow @workflowArguments
     }
     else {
@@ -2019,6 +2075,7 @@ function Invoke-HarnessCliSingleRun {
         }
         if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
         if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
+        if ($null -ne $Run.ContextFile) { $workflowArguments.ContextFile = [string]$Run.ContextFile }
         Invoke-ReviseWorkflow @workflowArguments
     }
     Complete-HarnessCliWorkflowOutcome -Run $Run -Result $result
@@ -2083,6 +2140,8 @@ function Invoke-HarnessCliSingleCommand {
         ExitCode         = 2
         Error            = $null
         ArtifactLock     = $null
+        ContextFile      = $null
+        ContextSha256    = $null
     }
     try {
         # FR-304: the stages see the run id; telemetry run_id equals the manifest runId.
@@ -2305,7 +2364,8 @@ function Invoke-HarnessCli {
         [AllowNull()]$Options = $null,
         [AllowNull()]$StageScripts = $null,
         [AllowNull()][scriptblock]$Hook = $null,
-        [hashtable]$Result = $null
+        [hashtable]$Result = $null,
+        [AllowNull()][string]$ContextFile = $null
     )
 
     if ($null -eq $Result) { $Result = @{} }
@@ -2323,7 +2383,7 @@ function Invoke-HarnessCli {
             Write-HarnessCliError -Token 'invalid_arguments' -Text (Get-HarnessCliTokenText -Message $_.Exception.Message -Token 'invalid_arguments')
             return
         }
-        $context = @{ HarnessRoot = $root; StageScripts = $scripts; Hook = $Hook; ExitCode = 2 }
+        $context = @{ HarnessRoot = $root; StageScripts = $scripts; Hook = $Hook; ExitCode = 2; ContextFile = $ContextFile }
         $handler = [string]$script:HarnessCliHandlers[$validated.command]
         & $handler -Command $validated.command -Options $validated.options -Context $context
         $Result.exitCode = [int]$context.ExitCode

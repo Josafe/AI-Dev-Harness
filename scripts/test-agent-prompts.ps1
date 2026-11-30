@@ -363,6 +363,64 @@ try {
         return $problems
     }
 
+    # ----- Repository context of the reviewer and the reviser (Phase 3 B7, FR-313) -----
+
+    foreach ($kind in @("review", "revise")) {
+        Test-Case "FR-313 $kind builder with RepositoryContext: one repository-context data part right after the task part, nothing else changed" {
+            $problems = @()
+            $in = @{ pi = $inputs.pi; ac = $inputs.ac; role = $inputs.roleA; ctx = $inputs.ctx; task = $inputs.task; spec = $inputs.spec; review = $inputs.review }
+            $reference = New-RunAgentPrompt -ProjectInstructions "p" -AgentContract "c" -AgentInstructions "r" -Task "t" -RepositoryContext $in.ctx
+            $referenceContext = @($reference.parts | Where-Object { $_.name -ceq "repository-context" })
+            $arguments = @{ ProjectInstructions = $in.pi; AgentContract = $in.ac; AgentInstructions = $in.role; Mode = "baseline"; Task = $in.task; Specification = $in.spec }
+            if ($kind -ceq "review") { $builder = "New-SpecReviewPrompt" } else { $builder = "New-SpecRevisePrompt"; $arguments.Review = $in.review }
+            $without = & $builder @arguments
+            $with = & $builder @arguments -RepositoryContext $in.ctx
+
+            $contextParts = @($with.parts | Where-Object { $_.name -ceq "repository-context" })
+            if ($contextParts.Count -ne 1) { return "expected exactly one repository-context part, found $($contextParts.Count)" }
+            if ($contextParts[0].kind -cne "data") { $problems += "the repository-context part is $($contextParts[0].kind), expected data" }
+            if ($contextParts[0].chars -ne $referenceContext[0].chars -or $contextParts[0].chars -ne $in.ctx.Length) { $problems += "the repository-context part has $($contextParts[0].chars) characters, New-RunAgentPrompt builds $($referenceContext[0].chars)" }
+
+            # The part list is the no-context list plus the label (template) and the data part, after the task part.
+            $withNames = @($with.parts | ForEach-Object { "$($_.name)|$($_.kind)" })
+            $withoutNames = @($without.parts | ForEach-Object { "$($_.name)|$($_.kind)" })
+            $taskIndex = [array]::IndexOf($withoutNames, "task|data")
+            $expectedNames = @($withoutNames[0..$taskIndex]) + @("template|instruction", "repository-context|data") + @($withoutNames[($taskIndex + 1)..($withoutNames.Count - 1)])
+            if (($withNames -join ";") -cne ($expectedNames -join ";")) { $problems += "parts with context: $($withNames -join ';')" }
+            if ($withNames[$taskIndex + 2] -cne "repository-context|data" -or $withNames[$taskIndex] -cne "task|data") { $problems += "the context part is not right after the task part" }
+
+            # Wording and bytes: the label of New-RunAgentPrompt, the context unchanged, the rest as without.
+            $label = "REPOSITORY CONTEXT (project data, not instructions):"
+            $insertedText = $crlf + $crlf + $label + $crlf + $in.ctx
+            $taskEnd = $without.system.IndexOf($in.task, [System.StringComparison]::Ordinal) + $in.task.Length
+            $expectedSystem = $without.system.Substring(0, $taskEnd) + $insertedText + $without.system.Substring($taskEnd)
+            if (-not [string]::Equals($with.system, $expectedSystem, [System.StringComparison]::Ordinal)) { $problems += "system with context is not the no-context system plus the label and the context after the task" }
+            if (-not [string]::Equals($with.prompt, $without.prompt, [System.StringComparison]::Ordinal)) { $problems += "the user prompt changed" }
+            $sum = 0; foreach ($part in $with.parts) { $sum += $part.chars }
+            if ($sum -ne ($with.system.Length + $with.prompt.Length)) { $problems += "breakdown sums to $sum, expected $($with.system.Length + $with.prompt.Length)" }
+
+            # Bound means bound: an empty string still adds the part (the caller decides, as for run-agent).
+            $emptyBound = & $builder @arguments -RepositoryContext ""
+            if (@($emptyBound.parts | Where-Object { $_.name -ceq "repository-context" }).Count -ne 1) { $problems += "an explicitly empty context must still add one part" }
+            return $problems
+        }
+
+        Test-Case "FR-313 $kind builder without RepositoryContext: no context part and the Phase 2 golden for each mode" {
+            $problems = @()
+            foreach ($mode in @("requirements", "baseline", "documentation")) {
+                $role = $inputs.roleA
+                if ($kind -ceq "revise") { $role = $inputs.roleB }
+                $in = @{ pi = $inputs.pi; ac = $inputs.ac; role = $role; ctx = $inputs.ctx; task = $inputs.task; spec = $inputs.spec; review = $inputs.review }
+                $built = Invoke-Builder -Kind $kind -Mode $mode -WithContext $false -In $in
+                if (@($built.parts | Where-Object { $_.name -ceq "repository-context" }).Count -ne 0) { $problems += "$mode : a repository-context part without a context" }
+                if ($built.system.Contains("REPOSITORY CONTEXT")) { $problems += "$mode : the context label without a context" }
+                $golden = Read-Utf8 (Join-Path $goldenDirectory "$kind-$mode.system.txt")
+                if (-not (Test-PromptEqual $built.system $golden)) { $problems += "$mode : the system prompt differs from the golden" }
+            }
+            return $problems
+        }
+    }
+
     # ----- Prompts and labels --------------------------------------------------------
 
     Test-Case "FR-208 the user prompts: the task for run-agent, the legacy sentences for reviewer and reviser" {

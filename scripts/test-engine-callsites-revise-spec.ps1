@@ -592,7 +592,8 @@ try {
             'Mode:string:mandatory=False:set=requirements/baseline/documentation:default="requirements":other=',
             "Model:string:mandatory=False:set=:default=:other=",
             "OutputFile:string:mandatory=False:set=:default=:other=",
-            "Profile:string:mandatory=False:set=:default=:other=")
+            "Profile:string:mandatory=False:set=:default=:other=",
+            "ContextFile:string:mandatory=False:set=:default=:other=")
         Assert-Equal "parameters" ($baseline -join "|") ((Get-ParameterSummary (Join-Path $scriptsDirectory "revise-spec.ps1")) -join "|")
     }
 

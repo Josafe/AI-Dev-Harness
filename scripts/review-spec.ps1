@@ -5,7 +5,8 @@ param(
     [string]$Mode = "requirements",
     [string]$Model,
     [string]$OutputFile,
-    [string]$Profile
+    [string]$Profile,
+    [string]$ContextFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,6 +54,19 @@ try {
     $agentInstructions   = Get-Content $agentFile -Raw -Encoding UTF8
     $agentContract       = Get-Content $contractFile -Raw -Encoding UTF8
     $projectInstructions = Get-Content $instructionsFile -Raw -Encoding UTF8
+
+    # FR-313: an optional repository context, one data part after the task part. The
+    # file is read as run-agent.ps1 reads it; without -ContextFile nothing changes.
+    $repositoryContext = $null
+    if (-not [string]::IsNullOrWhiteSpace($ContextFile)) {
+        if (-not (Test-Path $ContextFile -PathType Leaf)) {
+            throw "Context file not found: $ContextFile"
+        }
+        $repositoryContext = Get-Content $ContextFile -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($repositoryContext)) {
+            throw "Context file is empty: $ContextFile"
+        }
+    }
 }
 catch {
     Write-Host ""
@@ -72,13 +86,17 @@ Write-Host "Model : $Model"
 Write-Host "Spec  : $SpecFile"
 Write-Host ""
 
-$built = New-SpecReviewPrompt `
-    -ProjectInstructions ([string]$projectInstructions) `
-    -AgentContract ([string]$agentContract) `
-    -AgentInstructions ([string]$agentInstructions) `
-    -Mode ([string]$Mode) `
-    -Task ([string]$Task) `
-    -Specification ([string]$specContent)
+$promptArguments = @{
+    ProjectInstructions = [string]$projectInstructions
+    AgentContract       = [string]$agentContract
+    AgentInstructions   = [string]$agentInstructions
+    Mode                = [string]$Mode
+    Task                = [string]$Task
+    Specification       = [string]$specContent
+}
+if ($null -ne $repositoryContext) { $promptArguments.RepositoryContext = [string]$repositoryContext }
+
+$built = New-SpecReviewPrompt @promptArguments
 
 $ollamaUrl = ([string]$config.ollama.url).TrimEnd('/')
 

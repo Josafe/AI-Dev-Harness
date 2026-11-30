@@ -6,7 +6,8 @@ param(
     [string]$Mode = "requirements",
     [string]$Model,
     [string]$OutputFile,
-    [string]$Profile
+    [string]$Profile,
+    [string]$ContextFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,6 +59,19 @@ $projectInstructions = Get-Content $instructionsFile -Raw -Encoding UTF8
 if ([string]::IsNullOrWhiteSpace($specContent))   { throw "Specification file is empty." }
 if ([string]::IsNullOrWhiteSpace($reviewContent)) { throw "Review file is empty." }
 
+# FR-313: an optional repository context, one data part after the task part. The file is
+# read as run-agent.ps1 reads it; without -ContextFile nothing changes.
+$repositoryContext = $null
+if (-not [string]::IsNullOrWhiteSpace($ContextFile)) {
+    if (-not (Test-Path $ContextFile -PathType Leaf)) {
+        throw "Context file not found: $ContextFile"
+    }
+    $repositoryContext = Get-Content $ContextFile -Raw -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($repositoryContext)) {
+        throw "Context file is empty: $ContextFile"
+    }
+}
+
 Write-Host ""
 Write-Host "=== Specification Reviser ===" -ForegroundColor Cyan
 Write-Host "Model : $Model"
@@ -66,14 +80,18 @@ Write-Host "Spec  : $SpecFile"
 Write-Host "Review: $ReviewFile"
 Write-Host ""
 
-$built = New-SpecRevisePrompt `
-    -ProjectInstructions ([string]$projectInstructions) `
-    -AgentContract ([string]$agentContract) `
-    -AgentInstructions ([string]$agentInstructions) `
-    -Mode ([string]$Mode) `
-    -Task ([string]$Task) `
-    -Specification ([string]$specContent) `
-    -Review ([string]$reviewContent)
+$promptArguments = @{
+    ProjectInstructions = [string]$projectInstructions
+    AgentContract       = [string]$agentContract
+    AgentInstructions   = [string]$agentInstructions
+    Mode                = [string]$Mode
+    Task                = [string]$Task
+    Specification       = [string]$specContent
+    Review              = [string]$reviewContent
+}
+if ($null -ne $repositoryContext) { $promptArguments.RepositoryContext = [string]$repositoryContext }
+
+$built = New-SpecRevisePrompt @promptArguments
 
 $ollamaUrl = ([string]$config.ollama.url).TrimEnd('/')
 

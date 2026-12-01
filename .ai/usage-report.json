@@ -1,0 +1,45 @@
+{
+  "prices": {
+    "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "retrieved": "2026-12-01",
+    "currency": "USD",
+    "models": [
+      {
+        "match": "claude-opus-5-5",
+        "input": 4,
+        "output": 20,
+        "cache_write_5m": 5,
+        "cache_write_1h": 8,
+        "cache_read": 0.2
+      },
+      {
+        "match": "claude-sonnet-5-5",
+        "input": 2,
+        "output": 10,
+        "cache_write_5m": 2.5,
+        "cache_write_1h": 4,
+        "cache_read": 0.1
+      },
+      {
+        "match": "claude-haiku-5-5",
+        "input": 0.1,
+        "output": 0.5,
+        "cache_write_5m": 0.125,
+        "cache_write_1h": 0.2,
+        "cache_read": 0.01
+      }
+    ],
+    "notes": "USD per million tokens (MTok), from the Model pricing table. claude-haiku-5-5 shows the rates for prompts up to 100,000 tokens; the page lists higher rates for prompts over 100,000 tokens, which this table does not model. A model that is not listed here is reported as n/a, never priced as 0."
+  },
+  "referenceModel": "claude-sonnet-5-5",
+  "phases": [
+    { "name": "phase0", "tag": "phase0-done" },
+    { "name": "phase1", "tag": "phase1-done" },
+    { "name": "phase2", "tag": "phase2-done" },
+    { "name": "phase3", "tag": "phase3-done" },
+    { "name": "phase4", "tag": "phase4-done" }
+  ],
+  "excludeKeys": [],
+  "excludeLocalModels": [ "synthetic-test" ],
+  "knownVersions": [ "2.1.322", "2.1.326", "2.1.327", "2.1.328", "2.1.329", "2.1.330", "2.1.333" ]
+}

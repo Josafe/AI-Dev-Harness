@@ -886,7 +886,15 @@ try {
         if ($null -ne $cfg.referenceModel) { $referenceText = $cfg.referenceModel }
         $lines.Add("Reference model for the local equivalent: " + $referenceText)
         $lines.Add("Claude cost is an API list-price estimate, not a bill; the local equivalent ignores quality differences.")
-        $lines.Add("Claude projects read: " + $(if ($claudeProjects.Count -gt 0) { $claudeProjects -join ", " } else { "none" }))
+        $worktreeProjects = @($claudeProjects | Where-Object { $_.StartsWith("worktree:") })
+        $otherProjects = @($claudeProjects | Where-Object { -not $_.StartsWith("worktree:") })
+        $projectText = $otherProjects -join ", "
+        if ($worktreeProjects.Count -gt 0) {
+            if ($projectText.Length -gt 0) { $projectText += " + " }
+            $projectText += $worktreeProjects.Count.ToString() + " worktree project(s) (the list is in -Json)"
+        }
+        if ($projectText.Length -eq 0) { $projectText = "none" }
+        $lines.Add("Claude projects read: " + $projectText)
         if ($versionList.Count -gt 0) { $lines.Add("Claude Code versions in the transcripts: " + ($versionList -join ", ")) }
         $lines.Add("")
 

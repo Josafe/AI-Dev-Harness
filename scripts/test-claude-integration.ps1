@@ -1,0 +1,844 @@
+<#
+.SYNOPSIS
+    Offline checker of the Claude Code integration files (Phase 4, FR-409, D-413).
+
+.DESCRIPTION
+    Package A of Phase 4. It checks, without Claude Code, network or Ollama:
+      - AC-401 (CLAUDE.md and .claude/settings.json: present, tracked by git, settings parse;
+        the frontmatter reader, proven on literal texts, including a missing closing ---);
+      - AC-405 (the permission decisions of .claude/settings.json: a literal table of sample
+        commands and paths for the Bash and PowerShell tools, the structure of the three lists,
+        the twins, and the mutations "allow doctor *" and "allow specify *" are found);
+      - AC-406 (the content of CLAUDE.md; the mutation "no @AGENTS.md line" is found);
+      - AC-408 (no BOM, no absolute path or user name, size limits of NFR-404; the mutations
+        "C:\Users\x" fails and an https URL passes);
+      - AC-410 (git diff --name-status phase4-base lists only the Affected Files of Phase 4;
+        the mutation "AGENTS.md touched" is found; skipped, and reported as SKIPPED_TESTS,
+        where git or the tag is absent).
+    The skill, the subagent and the README belong to package B and are not checked here.
+
+    The permission matcher models the DOCUMENTED rules of Claude Code (CC-08 to CC-11):
+    deny, then ask, then allow; "*" matches any text; "x *" also matches the bare "x"; a
+    trailing ":*" is the same as " *"; compound commands are split and every part must be
+    allowed; PowerShell rules are case-insensitive. Where the documentation is silent it is
+    CONSERVATIVE (F-06): a command that contains ">", "<", "$(", "@(", a backtick or ";" never
+    gets "allow". It also splits PowerShell commands on "&&", "||" and "&" (documented for
+    PowerShell 7 only), which can only make an allow harder, never easier. It does not
+    canonicalize PowerShell aliases. It does not prove what Claude Code does (AC-409 does).
+
+    Expected values are literal tables of this file, never computed with the code under test.
+    The file is ASCII only. Nothing is written anywhere; git is only read (--no-optional-locks).
+#>
+param()
+
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+
+$script:passed = 0
+$script:failed = 0
+$script:skippedIds = New-Object 'System.Collections.Generic.List[string]'
+
+function Test-Case {
+    param([string]$Name, [scriptblock]$Body)
+    try {
+        & $Body
+        $script:passed++
+        Write-Host "[PASS] $Name" -ForegroundColor Green
+    }
+    catch {
+        $script:failed++
+        Write-Host "[FAIL] $Name" -ForegroundColor Red
+        Write-Host "       $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+function Assert-True {
+    param([string]$Message, $Condition)
+    if (-not $Condition) { throw "assertion failed: $Message" }
+}
+
+function Assert-Equal {
+    param([string]$Message, $Expected, $Actual)
+    if ("$Expected" -cne "$Actual") { throw "$Message : expected [$Expected] but got [$Actual]" }
+}
+
+function Assert-NoFindings {
+    param([string]$Message, [string[]]$Findings)
+    $list = @($Findings | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($list.Count -gt 0) { throw "$Message : $($list.Count) finding(s): " + (($list | Select-Object -First 6) -join " || ") }
+}
+
+function Assert-HasFindings {
+    param([string]$Message, [string[]]$Findings)
+    $list = @($Findings | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($list.Count -eq 0) { throw "$Message : the check found nothing (the mutation was not detected)" }
+}
+
+# git is optional: AC-401 (tracked) and AC-410 are skipped, not passed, without it (NFR-403).
+$gitExe = $null
+$gitCommand = Get-Command -Name "git" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($null -ne $gitCommand) { $gitExe = [string]$gitCommand.Source }
+
+# Runs git read-only. git writes warnings to stderr (for example about line endings), which
+# must not become a terminating error under $ErrorActionPreference = "Stop".
+function Invoke-GitRead {
+    param([string[]]$GitArguments)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = @(& $gitExe -C $root --no-optional-locks @GitArguments 2>$null)
+        $script:gitExit = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previous }
+    return $out
+}
+
+$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+
+# ---------------------------------------------------------------------------
+# Files of package A
+# ---------------------------------------------------------------------------
+
+$claudeMdPath = Join-Path $root "CLAUDE.md"
+$settingsPath = Join-Path $root ".claude\settings.json"
+$gitignorePath = Join-Path $root ".gitignore"
+
+# Reads a file as bytes and as strictly decoded UTF-8 text (no BOM stripping).
+function Read-FileParts {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "file not found: $Path" }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $text = $utf8Strict.GetString($bytes)
+    return [pscustomobject]@{ Bytes = $bytes; Text = $text }
+}
+
+# ---------------------------------------------------------------------------
+# Frontmatter reader (FR-409): first line ---, "key: value" lines or a key with an empty value
+# followed by "- item" lines, a closing ---; anything else is a failure.
+# ---------------------------------------------------------------------------
+
+function Read-Frontmatter {
+    param([string]$Text)
+
+    $fields = [ordered]@{}
+    $fail = { param($m) [pscustomobject]@{ Ok = $false; Error = $m; Fields = $fields } }
+
+    # Ordinal comparisons: -ceq is culture-aware and would ignore a BOM character.
+    $isRule = { param($l) [string]::Equals($l, "---", [System.StringComparison]::Ordinal) }
+
+    $lines = $Text -split "\r?\n"
+    if (-not (& $isRule $lines[0])) { return (& $fail "the first line must be exactly ---") }
+
+    $closed = $false
+    $currentKey = $null
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if (& $isRule $line) { $closed = $true; break }
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+        if ($line -match '^[ \t]+-[ \t]+(.+?)[ \t]*$' -or $line -match '^-[ \t]+(.+?)[ \t]*$') {
+            if ($null -eq $currentKey -or $fields[$currentKey] -isnot [System.Collections.ArrayList]) {
+                return (& $fail "line $($i + 1): a list item without a key that has an empty value")
+            }
+            [void]$fields[$currentKey].Add(($Matches[1] -replace '^"(.*)"$', '$1' -replace "^'(.*)'$", '$1'))
+            continue
+        }
+        if ($line -match '^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*?))?[ \t]*$') {
+            $key = $Matches[1]
+            $value = [string]$Matches[2]
+            if ($fields.Contains($key)) { return (& $fail "line $($i + 1): duplicate key '$key'") }
+            if ($value -eq "") {
+                $fields[$key] = New-Object System.Collections.ArrayList
+                $currentKey = $key
+            }
+            else {
+                $fields[$key] = ($value -replace '^"(.*)"$', '$1' -replace "^'(.*)'$", '$1')
+                $currentKey = $null
+            }
+            continue
+        }
+        return (& $fail "line $($i + 1): not a key, a list item or a blank line")
+    }
+    if (-not $closed) { return (& $fail "no closing ---") }
+
+    return [pscustomobject]@{ Ok = $true; Error = ""; Fields = $fields }
+}
+
+# A frontmatter value as a trimmed list: a comma-separated string or a YAML list.
+function ConvertTo-FrontmatterList {
+    param($Value)
+    if ($null -eq $Value) { return @() }
+    if ($Value -is [string]) { return @($Value -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }) }
+    return @($Value | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne "" })
+}
+
+# ---------------------------------------------------------------------------
+# Permission matcher (FR-409; models CC-08 to CC-11, conservative where silent, F-06)
+# ---------------------------------------------------------------------------
+
+function Get-RuleList {
+    param($Settings, [string]$Level)
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -eq $Settings -or $null -eq $Settings.permissions) { return @() }
+    $entries = $Settings.permissions.$Level
+    if ($null -eq $entries) { return @() }
+    foreach ($raw in @($entries)) {
+        $text = [string]$raw
+        if ($text -match '^([A-Za-z]+)\((.*)\)$') {
+            $out.Add([pscustomobject]@{ Tool = $Matches[1]; Pattern = $Matches[2]; Raw = $text })
+        }
+        else {
+            $out.Add([pscustomobject]@{ Tool = $text; Pattern = $null; Raw = $text })
+        }
+    }
+    return @($out.ToArray())
+}
+
+# Regex of a command pattern: "*" is any text, "x *" also matches the bare "x", ":*" at the end
+# is the same as " *".
+function ConvertTo-CommandRegex {
+    param([string]$Pattern)
+    $p = $Pattern.Trim()
+    if ($p.EndsWith(":*")) { $p = $p.Substring(0, $p.Length - 2) + " *" }
+    $optionalTail = $false
+    if ($p.EndsWith(" *")) { $optionalTail = $true; $p = $p.Substring(0, $p.Length - 2) }
+    $body = (($p -split '\*' | ForEach-Object { [regex]::Escape($_) }) -join '.*')
+    if ($optionalTail) { return '^' + $body + '(?: .*)?$' }
+    return '^' + $body + '$'
+}
+
+# Regex of a Read/Edit path pattern (gitignore syntax, CC-11): "/p" is anchored at the primary
+# working directory; a pattern with a slash inside is anchored at the current directory; "**/"
+# is any directories; a match on a directory covers what is inside it.
+function ConvertTo-PathRegex {
+    param([string]$Pattern)
+    $p = $Pattern.Trim().Replace("\", "/")
+    $anchored = $false
+    if ($p.StartsWith("//")) { $anchored = $true }
+    elseif ($p.StartsWith("~/")) { $anchored = $true }
+    elseif ($p.StartsWith("/")) { $anchored = $true; $p = $p.Substring(1) }
+    elseif ($p.StartsWith("./")) { $anchored = $true; $p = $p.Substring(2) }
+    elseif ($p.StartsWith("**/")) { $anchored = $false }
+    else {
+        $inner = $p.TrimEnd("/")
+        if ($inner.Contains("/")) { $anchored = $true }
+    }
+    $sb = New-Object System.Text.StringBuilder
+    $i = 0
+    while ($i -lt $p.Length) {
+        if ($p.Substring($i).StartsWith("**/")) { [void]$sb.Append("(?:.*/)?"); $i += 3; continue }
+        if ($p.Substring($i).StartsWith("/**")) { [void]$sb.Append("/.*"); $i += 3; continue }
+        if ($p.Substring($i).StartsWith("**")) { [void]$sb.Append(".*"); $i += 2; continue }
+        $c = $p[$i]
+        if ($c -eq '*') { [void]$sb.Append("[^/]*") }
+        elseif ($c -eq '?') { [void]$sb.Append("[^/]") }
+        else { [void]$sb.Append([regex]::Escape([string]$c)) }
+        $i++
+    }
+    $prefix = "^"
+    if (-not $anchored) { $prefix = "^(?:.*/)?" }
+    return $prefix + $sb.ToString() + "(?:/.*)?$"
+}
+
+function ConvertTo-NormalPath {
+    param([string]$Path)
+    $p = $Path.Replace("\", "/")
+    while ($p.StartsWith("./")) { $p = $p.Substring(2) }
+    return $p
+}
+
+# Splits a shell command into its parts (CC-09, CC-10; PowerShell 7 splits are applied to both).
+function Split-ShellCommand {
+    param([string]$Command)
+    return @([regex]::Split($Command, '&&|\|\||\|&|;|\||&|\r?\n') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+}
+
+# True when a rule of the given tool matches one command part or one path.
+function Test-RuleMatch {
+    param($Rule, [string]$Tool, [string]$Target)
+    if ($Rule.Tool -cne $Tool) { return $false }
+    if ($null -eq $Rule.Pattern) { return $true }
+    if ($Tool -ceq "Bash" -or $Tool -ceq "PowerShell") {
+        $options = [System.Text.RegularExpressions.RegexOptions]::None
+        if ($Tool -ceq "PowerShell") { $options = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase }
+        return [regex]::IsMatch($Target, (ConvertTo-CommandRegex $Rule.Pattern), $options)
+    }
+    return [regex]::IsMatch((ConvertTo-NormalPath $Target), (ConvertTo-PathRegex $Rule.Pattern), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+# F-06: a command with one of these never gets "allow" from the matcher.
+function Test-UnsafeForAllow {
+    param([string]$Command)
+    return ($Command.Contains(">") -or $Command.Contains("<") -or $Command.Contains('$(') -or
+        $Command.Contains('@(') -or $Command.Contains([string][char]96) -or $Command.Contains(";"))
+}
+
+# Decision for a command (Tool Bash or PowerShell) or a path (Tool Read, Edit): deny, ask, allow
+# or none (no rule matches). A Read deny also covers Edit and Write of the same path (CC-11).
+function Get-PermissionDecision {
+    param($Settings, [string]$Tool, [string]$Target)
+
+    $deny = Get-RuleList $Settings "deny"
+    $ask = Get-RuleList $Settings "ask"
+    $allow = Get-RuleList $Settings "allow"
+
+    if ($Tool -ceq "Bash" -or $Tool -ceq "PowerShell") {
+        $parts = Split-ShellCommand $Target
+        foreach ($part in $parts) { foreach ($r in $deny) { if (Test-RuleMatch $r $Tool $part) { return "deny" } } }
+        foreach ($part in $parts) { foreach ($r in $ask) { if (Test-RuleMatch $r $Tool $part) { return "ask" } } }
+        if ($parts.Count -eq 0 -or (Test-UnsafeForAllow $Target)) { return "none" }
+        foreach ($part in $parts) {
+            $partAllowed = $false
+            foreach ($r in $allow) { if (Test-RuleMatch $r $Tool $part) { $partAllowed = $true; break } }
+            if (-not $partAllowed) { return "none" }
+        }
+        return "allow"
+    }
+
+    foreach ($r in $deny) {
+        if (Test-RuleMatch $r $Tool $Target) { return "deny" }
+        if (($Tool -ceq "Edit" -or $Tool -ceq "Write") -and $r.Tool -ceq "Read" -and (Test-RuleMatch $r "Read" $Target)) { return "deny" }
+    }
+    foreach ($r in $ask) { if (Test-RuleMatch $r $Tool $Target) { return "ask" } }
+    foreach ($r in $allow) { if (Test-RuleMatch $r $Tool $Target) { return "allow" } }
+    return "none"
+}
+
+# ---------------------------------------------------------------------------
+# Literal expectations of AC-405 (D-403, D-404, D-407, D-408), worked out from the spec
+# ---------------------------------------------------------------------------
+
+$canon = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1"
+
+$expectedAllowCommands = @(
+    "$canon status *", "$canon list", "$canon list *", "$canon stages", "$canon stages *",
+    "$canon config", "$canon config *", "$canon validate *", "$canon doctor", "$canon doctor -Json"
+)
+$expectedAskCommands = @(
+    "$canon specify *", "$canon review *", "$canon revise *", "$canon scan *", "$canon context *",
+    "$canon architecture *", "$canon plan *", "$canon qa *", "$canon code-review *", "$canon develop *",
+    "git push", "git push *"
+)
+$expectedDenyPatterns = @(
+    ".env*", "*.pem", "*.key", ".credentials.json", "*.p12", "*.pfx", "*.ppk", "id_rsa*", "id_ed25519*",
+    "credentials", "credentials.*", "secrets", "secrets.*", ".npmrc", ".pypirc", ".netrc"
+)
+
+$expectedAllow = @(); $expectedAsk = @(); $expectedDeny = @()
+foreach ($tool in @("Bash", "PowerShell")) {
+    foreach ($c in $expectedAllowCommands) { $expectedAllow += "$tool($c)" }
+    foreach ($c in $expectedAskCommands) { $expectedAsk += "$tool($c)" }
+}
+foreach ($p in $expectedDenyPatterns) { $expectedDeny += "Read(**/$p)" }
+$expectedDeny += "Edit(/runs/**)"
+$expectedDeny += "Edit(/logs/**)"
+
+# Sample commands: the text after "<canon> " (or a whole command when Whole is set) and the
+# expected decision. They are decided for both tools, with the same result.
+$commandSamples = @(
+    @{ Cmd = "status -RunId x"; Want = "allow" },
+    @{ Cmd = "status -RunId x -Json"; Want = "allow" },
+    @{ Cmd = "list"; Want = "allow" },
+    @{ Cmd = "list -Last 5 -Json"; Want = "allow" },
+    @{ Cmd = "stages"; Want = "allow" },
+    @{ Cmd = "stages -Json"; Want = "allow" },
+    @{ Cmd = "config"; Want = "allow" },
+    @{ Cmd = "config -Agent spec -Json"; Want = "allow" },
+    @{ Cmd = "validate -SpecFile a.md"; Want = "allow" },
+    @{ Cmd = "validate -SpecFile a.md -Mode baseline"; Want = "allow" },
+    @{ Cmd = "doctor"; Want = "allow" },
+    @{ Cmd = "doctor -Json"; Want = "allow" },
+    @{ Cmd = "doctor -LoadCheck"; Want = "none" },
+    @{ Cmd = "doctor -Json -LoadCheck"; Want = "none" },
+    @{ Cmd = "specify -TargetPath x -Name n -Task t"; Want = "ask" },
+    @{ Cmd = "review -TargetPath x -Name n -Task t"; Want = "ask" },
+    @{ Cmd = "revise -TargetPath x -Name n -Revision 1 -Task t"; Want = "ask" },
+    @{ Cmd = "scan -TargetPath x"; Want = "ask" },
+    @{ Cmd = "context -TargetPath x -Include a.txt"; Want = "ask" },
+    @{ Cmd = "architecture -TargetPath x"; Want = "ask" },
+    @{ Cmd = "plan -TargetPath x"; Want = "ask" },
+    @{ Cmd = "qa -TargetPath x"; Want = "ask" },
+    @{ Cmd = "code-review -TargetPath x"; Want = "ask" },
+    @{ Cmd = "develop -TargetPath x"; Want = "ask" },
+    @{ Cmd = "specify -TargetPath x -Name n -Task t > out.txt"; Want = "ask" },
+    @{ Cmd = "status -RunId x > out.txt"; Want = "none" },
+    @{ Cmd = "status -RunId x >> out.txt"; Want = "none" },
+    @{ Cmd = "status -RunId x < in.txt"; Want = "none" },
+    @{ Cmd = 'status -RunId $(Remove-Item x)'; Want = "none" },
+    @{ Cmd = "status -RunId @(1)"; Want = "none" },
+    @{ Cmd = ('status -RunId ' + [char]96 + 'x'); Want = "none" },
+    @{ Cmd = "validate -SpecFile a.md; Remove-Item b"; Want = "none" },
+    @{ Cmd = "status -RunId x; list"; Want = "none" },
+    @{ Cmd = "status -RunId x | Out-File y"; Want = "none" },
+    @{ Cmd = "status -RunId x && Remove-Item y"; Want = "none" },
+    @{ Cmd = "status -RunId x & Remove-Item y"; Want = "none" },
+    @{ Whole = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/specify.ps1 -TargetPath x"; Want = "none" },
+    @{ Whole = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/validate-spec.ps1 -SpecFile a.md"; Want = "none" },
+    @{ Whole = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\harness.ps1 status -RunId x"; Want = "none" },
+    @{ Whole = "powershell.exe -ExecutionPolicy Bypass -NoProfile -File scripts/harness.ps1 status -RunId x"; Want = "none" },
+    @{ Whole = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-all.ps1"; Want = "none" },
+    @{ Whole = "git push origin master"; Want = "ask" },
+    @{ Whole = "git push"; Want = "ask" },
+    @{ Whole = "git status"; Want = "none" },
+    @{ Whole = "git commit -m x"; Want = "none" },
+    @{ Whole = "git -C . push"; Want = "none" },
+    @{ Whole = "Remove-Item x"; Want = "none" }
+)
+
+$readSamples = @(
+    ".env", "config/.env.local", "a/b/server.pem", "x.key", ".env.production", "k.pem", "k.key", ".credentials.json",
+    "k.p12", "k.pfx", "k.ppk", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "credentials", "credentials.json",
+    "secrets", "secrets.yml", ".npmrc", ".pypirc", ".netrc", "deep/dir/.netrc", "a\b\.env"
+)
+$readNotDenied = @("README.md", "scripts/harness.ps1", "src/environment.ts", "docs/keyboard.txt", "docs/credentials-guide.md", "specs/secrets-policy.md")
+$editSamples = @(
+    @{ Path = "runs/x/manifest.json"; Want = "deny" },
+    @{ Path = "logs/model-calls.jsonl"; Want = "deny" },
+    @{ Path = ".env"; Want = "deny" },
+    @{ Path = "specs/a.md"; Want = "none" },
+    @{ Path = "docs/runs/x.md"; Want = "none" },
+    @{ Path = "scripts/logs/x.txt"; Want = "none" }
+)
+
+# Findings of the decision table against a parsed settings object.
+function Get-DecisionFindings {
+    param($Settings)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($tool in @("Bash", "PowerShell")) {
+        foreach ($s in $commandSamples) {
+            $command = if ($s.ContainsKey("Whole")) { $s.Whole } else { "$canon $($s.Cmd)" }
+            $got = Get-PermissionDecision $Settings $tool $command
+            if ($got -cne $s.Want) { $found.Add("$tool [$command] expected $($s.Want) but got $got") }
+        }
+    }
+    $upper = $canon.ToUpperInvariant().Replace("SCRIPTS/HARNESS.PS1", "Scripts/Harness.ps1")
+    if ((Get-PermissionDecision $Settings "PowerShell" "$upper status -RunId x") -cne "allow") { $found.Add("PowerShell rule is not case-insensitive") }
+    if ((Get-PermissionDecision $Settings "Bash" "$upper status -RunId x") -cne "none") { $found.Add("Bash rule is case-insensitive (it must not be)") }
+    foreach ($p in $readSamples) {
+        $got = Get-PermissionDecision $Settings "Read" $p
+        if ($got -cne "deny") { $found.Add("Read [$p] expected deny but got $got") }
+    }
+    foreach ($p in $readNotDenied) {
+        $got = Get-PermissionDecision $Settings "Read" $p
+        if ($got -cne "none") { $found.Add("Read [$p] expected none but got $got") }
+    }
+    foreach ($s in $editSamples) {
+        $got = Get-PermissionDecision $Settings "Edit" $s.Path
+        if ($got -cne $s.Want) { $found.Add("Edit [$($s.Path)] expected $($s.Want) but got $got") }
+    }
+    return @($found.ToArray())
+}
+
+function Get-StringSetDifference {
+    param([string[]]$Expected, [string[]]$Actual, [string]$Label)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $dups = @($Actual | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+    foreach ($d in $dups) { $found.Add("$Label has a duplicate: $d") }
+    foreach ($e in $Expected) { if ($Actual -cnotcontains $e) { $found.Add("$Label lacks: $e") } }
+    foreach ($a in $Actual) { if ($Expected -cnotcontains $a) { $found.Add("$Label has an extra entry: $a") } }
+    return @($found.ToArray())
+}
+
+# Findings of the structure of settings.json (FR-404, NFR-405).
+function Get-SettingsFindings {
+    param($Settings)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+
+    $topKeys = @($Settings.PSObject.Properties | ForEach-Object { $_.Name })
+    foreach ($k in $topKeys) { if (@('$schema', "permissions") -cnotcontains $k) { $found.Add("unexpected top-level key: $k") } }
+    if ($topKeys -cnotcontains "permissions") { $found.Add("no permissions key"); return @($found.ToArray()) }
+
+    $permKeys = @($Settings.permissions.PSObject.Properties | ForEach-Object { $_.Name })
+    foreach ($k in $permKeys) { if (@("allow", "ask", "deny") -cnotcontains $k) { $found.Add("unexpected permissions key: $k") } }
+    foreach ($k in @("allow", "ask", "deny")) { if ($permKeys -cnotcontains $k) { $found.Add("permissions has no $k list") } }
+
+    $allow = @($Settings.permissions.allow | ForEach-Object { [string]$_ })
+    $ask = @($Settings.permissions.ask | ForEach-Object { [string]$_ })
+    $deny = @($Settings.permissions.deny | ForEach-Object { [string]$_ })
+
+    foreach ($f in (Get-StringSetDifference $expectedAllow $allow "allow")) { $found.Add($f) }
+    foreach ($f in (Get-StringSetDifference $expectedAsk $ask "ask")) { $found.Add($f) }
+    foreach ($f in (Get-StringSetDifference $expectedDeny $deny "deny")) { $found.Add($f) }
+
+    foreach ($a in $allow) {
+        if ($a -match '^(Edit|Write|NotebookEdit)\b') { $found.Add("allow entry grants an editing tool: $a") }
+        if ($a -cmatch '^(Bash|PowerShell|Read|Edit|Write)$') { $found.Add("allow entry is a bare tool: $a") }
+    }
+    foreach ($r in ($allow + $ask + $deny)) {
+        if ($r -match 'git\s+commit') { $found.Add("a rule names git commit: $r") }
+    }
+    foreach ($d in $deny) {
+        if ($d -cnotmatch '^(Read|Edit)\(') { $found.Add("a deny rule is not a Read or Edit path rule (a project deny names no command): $d") }
+    }
+    foreach ($list in @(@{ Name = "allow"; Items = $allow }, @{ Name = "ask"; Items = $ask })) {
+        $bash = @($list.Items | Where-Object { $_ -cmatch '^Bash\(.*\)$' } | ForEach-Object { $_.Substring(5, $_.Length - 6) })
+        $ps = @($list.Items | Where-Object { $_ -cmatch '^PowerShell\(.*\)$' } | ForEach-Object { $_.Substring(11, $_.Length - 12) })
+        foreach ($b in $bash) { if ($ps -cnotcontains $b) { $found.Add("$($list.Name): Bash($b) has no PowerShell twin") } }
+        foreach ($p in $ps) { if ($bash -cnotcontains $p) { $found.Add("$($list.Name): PowerShell($p) has no Bash twin") } }
+    }
+    return @($found.ToArray())
+}
+
+# ---------------------------------------------------------------------------
+# AC-406: content of CLAUDE.md
+# ---------------------------------------------------------------------------
+
+# The text without fenced blocks and inline code spans (a line "@AGENTS.md" must lie outside both).
+function Remove-CodeFromMarkdown {
+    param([string]$Text)
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    $inFence = $false
+    foreach ($line in ($Text -split "\r?\n")) {
+        if ($line -match '^\s*(```|~~~)') { $inFence = -not $inFence; continue }
+        if ($inFence) { continue }
+        $kept.Add(([regex]::Replace($line, '`[^`]*`', '')))
+    }
+    return ($kept -join "`n")
+}
+
+function Get-ClaudeMdFindings {
+    param([string]$Text)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $need = {
+        param($ok, $what)
+        if (-not $ok) { $found.Add("CLAUDE.md lacks: $what") }
+    }
+    $flat = ($Text -replace "\s+", " ")
+
+    & $need ((Remove-CodeFromMarkdown $Text) -match '(?m)^@AGENTS\.md[ \t]*$') "a line @AGENTS.md outside any code span or fence"
+    & $need ($Text.Contains("powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1")) "the canonical invocation"
+    foreach ($w in @("RUN_ID:", "ERROR:", "MANIFEST:", "status -RunId", ".ai-harness", "runs", "[UNTRUSTED DRAFT]", "/harness", "harness-reviewer")) {
+        & $need ($Text.Contains($w)) "the text '$w'"
+    }
+    $codeLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Exit codes' } | Select-Object -First 1)
+    if ($codeLine.Count -eq 0) { $found.Add("CLAUDE.md lacks: a line 'Exit codes'") }
+    else {
+        $line = [string]$codeLine[0]
+        & $need ($line -match '\b0\b[^;]*success') "exit code 0 (success)"
+        & $need ($line -match '\b1\b[^;]*workflow failure') "exit code 1 (workflow failure)"
+        & $need ($line -match '\b2\b[^;]*error') "exit code 2 (error)"
+        & $need ($line -match '\b3\b[^;]*human input') "exit code 3 (human input)"
+        & $need ($line -match '\b4\b[^;]*unsupported') "exit code 4 (unsupported)"
+    }
+    $sentences = @([regex]::Split($flat, '(?<=[.!?])\s+'))
+    & $need (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'directory' }).Count -gt 0) "one sentence with 'harness root' and 'directory' (F-01)"
+    & $need (@($sentences | Where-Object { $_ -match 'commit' -and $_ -match 'push' -and $_ -match 'asked' }).Count -gt 0) "one sentence with 'commit', 'push' and 'asked'"
+    $tableRows = @($Text -split "\r?\n" | Where-Object { $_ -match '^\s*\|' }).Count
+    if ($tableRows -ge 20) { $found.Add("CLAUDE.md has $tableRows table rows (a copy of the README command table; the limit is under 20)") }
+    return @($found.ToArray())
+}
+
+# ---------------------------------------------------------------------------
+# AC-408: encoding, no absolute path, size
+# ---------------------------------------------------------------------------
+
+function Get-EncodingFindings {
+    param([string]$Name, [byte[]]$Bytes, [string]$Text, [int]$MaxLines = 0, [int]$MaxBytes = 0)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { $found.Add("$Name starts with a BOM") }
+    if ($Text.TrimStart([char]0xFEFF) -match '^\s+---' -or ($Text.StartsWith([string][char]0xFEFF) -and $Text.TrimStart([char]0xFEFF).StartsWith("---"))) {
+        $found.Add("$Name has a frontmatter that does not start at byte 0")
+    }
+    foreach ($rule in @(
+            @{ Re = '(?<![A-Za-z])[A-Za-z]:[\\/]'; What = "a drive letter path" },
+            @{ Re = '//[a-z]/'; What = "a //c/ path" },
+            @{ Re = '\\Users\\'; What = "a \Users\ path" },
+            @{ Re = '/Users/'; What = "a /Users/ path" })) {
+        $m = [regex]::Match($Text, $rule.Re)
+        if ($m.Success) { $found.Add("$Name contains $($rule.What): '$($m.Value)'") }
+    }
+    if ($MaxLines -gt 0) {
+        $lineCount = @($Text -split "\r?\n").Count
+        if ($Text.EndsWith("`n")) { $lineCount-- }
+        if ($lineCount -gt $MaxLines) { $found.Add("$Name has $lineCount lines (limit $MaxLines)") }
+    }
+    if ($MaxBytes -gt 0 -and $Bytes.Length -gt $MaxBytes) { $found.Add("$Name has $($Bytes.Length) bytes (limit $MaxBytes)") }
+    return @($found.ToArray())
+}
+
+# ---------------------------------------------------------------------------
+# AC-410: footprint of Phase 4 against the tag phase4-base
+# ---------------------------------------------------------------------------
+
+# The files of Affected Files of Phase 4 (spec) and the Phase 4 notes and reports.
+$allowedPatterns = @(
+    @{ Pattern = '^CLAUDE\.md$'; Status = "AM" },
+    @{ Pattern = '^\.claude/settings\.json$'; Status = "AM" },
+    @{ Pattern = '^\.claude/skills/harness/SKILL\.md$'; Status = "AM" },
+    @{ Pattern = '^\.claude/agents/harness-reviewer\.md$'; Status = "AM" },
+    @{ Pattern = '^scripts/test-claude-integration\.ps1$'; Status = "AM" },
+    @{ Pattern = '^scripts/test-harness-unattended\.ps1$'; Status = "M" },
+    @{ Pattern = '^specs/harness-phase-3-unified-cli\.md$'; Status = "M" },
+    @{ Pattern = '^specs/harness-phase-4-claude-code-integration\.md$'; Status = "AM" },
+    @{ Pattern = '^README\.md$'; Status = "M" },
+    @{ Pattern = '^\.gitignore$'; Status = "M" },
+    @{ Pattern = '^docs/audits/[^/]*phase4[^/]*$'; Status = "AM" }
+)
+
+function Get-FootprintFindings {
+    param([string[]]$Lines)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $parts = $line -split "`t"
+        $status = $parts[0].Substring(0, 1)
+        $path = $parts[$parts.Count - 1]
+        if ($path -match '^(\.ai/|AGENTS\.md$|tests/golden/|scripts/lib/)') { $found.Add("forbidden: $line"); continue }
+        $allowed = $false
+        foreach ($rule in $allowedPatterns) {
+            if ($path -match $rule.Pattern -and $rule.Status.Contains($status) -and $parts.Count -eq 2) { $allowed = $true }
+        }
+        if (-not $allowed) { $found.Add("not in Affected Files: $line") }
+    }
+    return @($found.ToArray())
+}
+
+# ===========================================================================
+# Cases
+# ===========================================================================
+
+Write-Host ""
+Write-Host "=== AC-401: frontmatter reader (literal texts) ===" -ForegroundColor Cyan
+
+Test-Case "AC-401 the reader parses a scalar form, a comma string and a YAML list, and a closed frontmatter" {
+    $r = Read-Frontmatter "---`nname: x`ntools: Read, Grep, Glob`nmodel: sonnet`n---`nbody"
+    Assert-True "ok" $r.Ok
+    Assert-Equal "name" "x" $r.Fields["name"]
+    Assert-Equal "tools list" "Read|Grep|Glob" ((ConvertTo-FrontmatterList $r.Fields["tools"]) -join "|")
+    $l = Read-Frontmatter "---`r`nname: x`r`ndisallowed-tools:`r`n  - Edit`r`n  - Write`r`n---`r`n"
+    Assert-True "list form ok" $l.Ok
+    Assert-Equal "yaml list" "Edit|Write" ((ConvertTo-FrontmatterList $l.Fields["disallowed-tools"]) -join "|")
+}
+
+Test-Case "AC-401 mutation: a frontmatter without its closing --- fails; so do a missing first line, a BOM, a nested key, a duplicate key and a stray line" {
+    foreach ($bad in @(
+            "---`nname: x`nmodel: sonnet`nbody text",
+            "name: x`n---`n",
+            ([string][char]0xFEFF + "---`nname: x`n---`n"),
+            " ---`nname: x`n---`n",
+            "---`nname: x`n  child: y`n---`n",
+            "---`nname: x`nname: y`n---`n",
+            "---`nname: x`njust some words`n---`n",
+            "---`n- item`n---`n")) {
+        $r = Read-Frontmatter $bad
+        Assert-True "must fail: [$($bad -replace "`n", '|')]" (-not $r.Ok)
+    }
+}
+
+Write-Host ""
+Write-Host "=== AC-401: the files of package A ===" -ForegroundColor Cyan
+
+Test-Case "AC-401 CLAUDE.md and .claude/settings.json exist and settings.json parses as JSON" {
+    Assert-True "CLAUDE.md exists" (Test-Path -LiteralPath $claudeMdPath -PathType Leaf)
+    Assert-True ".claude/settings.json exists" (Test-Path -LiteralPath $settingsPath -PathType Leaf)
+    $s = (Read-FileParts $settingsPath).Text | ConvertFrom-Json
+    Assert-True "permissions object" ($null -ne $s.permissions)
+    $claude = Read-FileParts $claudeMdPath
+    Assert-True "CLAUDE.md is not empty" ($claude.Text.Trim().Length -gt 0)
+}
+
+Test-Case "AC-401 CLAUDE.md and .claude/settings.json are tracked by git (skipped without git)" {
+    if ($null -eq $gitExe) {
+        Write-Host "       [SKIP] git is not available: tracking was not verified" -ForegroundColor Yellow
+        $script:skippedIds.Add("AC-401-tracked")
+        return
+    }
+    foreach ($rel in @("CLAUDE.md", ".claude/settings.json")) {
+        $null = Invoke-GitRead @("ls-files", "--error-unmatch", "--", $rel)
+        Assert-Equal "git ls-files $rel exit code" 0 $script:gitExit
+    }
+}
+
+Write-Host ""
+Write-Host "=== Matcher sanity (synthetic rules) ===" -ForegroundColor Cyan
+
+Test-Case "matcher: exact, wildcard, ' *' also bare, ':*' like ' *', compounds, deny before ask before allow" {
+    $s = '{"permissions":{"allow":["Bash(x a)","Bash(x b *)","Bash(y:*)","Bash(z*q)","PowerShell(Get-X *)"],"ask":["Bash(x b ask*)"],"deny":["Bash(x b deny *)","Read(/top/**)","Read(**/k*)"]}}' | ConvertFrom-Json
+    $want = @(
+        @("Bash", "x a", "allow"), @("Bash", "x a b", "none"), @("Bash", "x b", "allow"), @("Bash", "x b 1", "allow"),
+        @("Bash", "y", "allow"), @("Bash", "y 1", "allow"), @("Bash", "yy", "none"), @("Bash", "zq", "allow"), @("Bash", "zabcq", "allow"),
+        @("Bash", "x b deny 1", "deny"), @("Bash", "x b ask1", "ask"), @("Bash", "x a && x b deny 1", "deny"),
+        @("Bash", "x a && x b ask", "ask"), @("Bash", "x a | y", "allow"), @("Bash", "x a | w", "none"),
+        @("Bash", "X A", "none"), @("PowerShell", "get-x 1", "allow"), @("PowerShell", "GET-X", "allow"),
+        @("Read", "top/a/b", "deny"), @("Read", "sub/top/a", "none"), @("Read", "a/b/key.txt", "deny"), @("Read", "a/b/lock.txt", "none"),
+        @("Edit", "top/a", "deny"), @("Edit", "a/b/key.txt", "deny"))
+    foreach ($w in $want) {
+        Assert-Equal "$($w[0]) [$($w[1])]" $w[2] (Get-PermissionDecision $s $w[0] $w[1])
+    }
+}
+
+Write-Host ""
+Write-Host "=== AC-405: the permission decisions of .claude/settings.json ===" -ForegroundColor Cyan
+
+$settingsText = ""
+$settings = $null
+try {
+    $settingsText = (Read-FileParts $settingsPath).Text
+    $settings = $settingsText | ConvertFrom-Json
+}
+catch { Write-Host "       settings.json could not be read: $($_.Exception.Message)" -ForegroundColor Red }
+
+function New-SettingsClone { return ($settingsText | ConvertFrom-Json) }
+
+Test-Case "AC-405 the decision table ($($commandSamples.Count) commands x 2 tools, $($readSamples.Count + $readNotDenied.Count) Read paths, $($editSamples.Count) Edit paths) gives the expected decisions" {
+    Assert-True "settings.json was parsed" ($null -ne $settings)
+    Assert-NoFindings "decision table" (Get-DecisionFindings $settings)
+}
+
+Test-Case "AC-405 the structure: only FR-404 keys, allow, ask and deny equal the D-403, D-404, D-407, D-408 lists, no editing allow, no git commit rule, no command deny, every rule has its twin" {
+    Assert-True "settings.json was parsed" ($null -ne $settings)
+    Assert-NoFindings "structure" (Get-SettingsFindings $settings)
+    Assert-Equal "allow count" 20 @($settings.permissions.allow).Count
+    Assert-Equal "ask count" 24 @($settings.permissions.ask).Count
+    Assert-Equal "deny count" 18 @($settings.permissions.deny).Count
+}
+
+Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 'specify *' fails it too (both tools)" {
+    foreach ($extra in @("$canon doctor *", "$canon specify *")) {
+        foreach ($tool in @("Bash", "PowerShell")) {
+            $m = New-SettingsClone
+            $m.permissions.allow = @($m.permissions.allow) + "$tool($extra)"
+            $mutantAsk = @($m.permissions.ask)
+            if ($extra -like "*specify*") { $m.permissions.ask = @($mutantAsk | Where-Object { $_ -cne "$tool($extra)" }) }
+            Assert-HasFindings "allow $tool($extra) in the structure check" (Get-SettingsFindings $m)
+        }
+    }
+    # The decision table alone catches doctor -LoadCheck (an allow of "doctor *" is moved above nothing: ask has no doctor rule).
+    $m = New-SettingsClone
+    $m.permissions.allow = @($m.permissions.allow) + "Bash($canon doctor *)" + "PowerShell($canon doctor *)"
+    Assert-HasFindings "doctor * in the decision table" (Get-DecisionFindings $m)
+}
+
+Test-Case "AC-405 mutations: a removed deny pattern, an extra editing allow, a missing twin, a git commit rule and a defaultMode key each fail" {
+    $m = New-SettingsClone
+    $m.permissions.deny = @($m.permissions.deny | Where-Object { $_ -cne "Read(**/.netrc)" })
+    Assert-HasFindings "removed deny pattern, table" (Get-DecisionFindings $m)
+    Assert-HasFindings "removed deny pattern, structure" (Get-SettingsFindings $m)
+
+    $m = New-SettingsClone
+    $m.permissions.allow = @($m.permissions.allow) + "Edit(specs/**)"
+    Assert-HasFindings "editing allow" (Get-SettingsFindings $m)
+
+    $m = New-SettingsClone
+    $m.permissions.allow = @($m.permissions.allow | Where-Object { $_ -cne "PowerShell($canon stages)" })
+    Assert-HasFindings "missing twin" (Get-SettingsFindings $m)
+
+    $m = New-SettingsClone
+    $m.permissions.ask = @($m.permissions.ask) + "Bash(git commit *)"
+    Assert-HasFindings "git commit rule" (Get-SettingsFindings $m)
+
+    $m = New-SettingsClone
+    $m.permissions | Add-Member -NotePropertyName "defaultMode" -NotePropertyValue "acceptEdits"
+    Assert-HasFindings "defaultMode" (Get-SettingsFindings $m)
+
+    $m = New-SettingsClone
+    $m | Add-Member -NotePropertyName "hooks" -NotePropertyValue ([pscustomobject]@{})
+    Assert-HasFindings "hooks key" (Get-SettingsFindings $m)
+}
+
+Write-Host ""
+Write-Host "=== AC-406: CLAUDE.md ===" -ForegroundColor Cyan
+
+$claudeParts = $null
+try { $claudeParts = Read-FileParts $claudeMdPath } catch { Write-Host "       CLAUDE.md could not be read: $($_.Exception.Message)" -ForegroundColor Red }
+
+Test-Case "AC-406 CLAUDE.md has the import, the invocation, the protocol lines, the exit codes, the labels, the F-01 sentence and the commit sentence" {
+    Assert-True "CLAUDE.md was read" ($null -ne $claudeParts)
+    Assert-NoFindings "CLAUDE.md content" (Get-ClaudeMdFindings $claudeParts.Text)
+}
+
+Test-Case "AC-406 mutation: no @AGENTS.md line, or one only inside a fence or a code span, fails; so does a missing exit code or F-01 sentence" {
+    Assert-True "CLAUDE.md was read" ($null -ne $claudeParts)
+    $text = $claudeParts.Text
+    $noImport = ($text -split "\r?\n" | Where-Object { $_ -notmatch '^@AGENTS\.md\s*$' }) -join "`n"
+    Assert-HasFindings "import line removed" (Get-ClaudeMdFindings $noImport)
+    Assert-HasFindings "import in a fence" (Get-ClaudeMdFindings ($noImport + "`n``````text`n@AGENTS.md`n```````n"))
+    Assert-HasFindings "import in a code span" (Get-ClaudeMdFindings ($noImport + "`nSee ``@AGENTS.md`` here.`n"))
+    Assert-HasFindings "exit code 4 removed" (Get-ClaudeMdFindings ($text -replace '4 unsupported', '4'))
+    Assert-HasFindings "F-01 sentence removed" (Get-ClaudeMdFindings ($text -replace 'harness root', 'repository'))
+    $table = ((1..21) | ForEach-Object { "| a | b |" }) -join "`n"
+    Assert-HasFindings "command table copied" (Get-ClaudeMdFindings ($text + "`n" + $table + "`n"))
+}
+
+Write-Host ""
+Write-Host "=== AC-408: encoding, project-agnostic, size ===" -ForegroundColor Cyan
+
+Test-Case "AC-408 CLAUDE.md and settings.json: no BOM, no drive letter or user path, CLAUDE.md within 120 lines and 8192 bytes" {
+    Assert-True "CLAUDE.md was read" ($null -ne $claudeParts)
+    Assert-NoFindings "CLAUDE.md" (Get-EncodingFindings "CLAUDE.md" $claudeParts.Bytes $claudeParts.Text 120 8192)
+    $settingsParts = Read-FileParts $settingsPath
+    Assert-NoFindings "settings.json" (Get-EncodingFindings ".claude/settings.json" $settingsParts.Bytes $settingsParts.Text)
+}
+
+Test-Case "AC-408 mutation: adding C:\Users\x fails; adding https://code.claude.com/docs passes; a BOM, //c/ and /Users/ fail" {
+    Assert-True "CLAUDE.md was read" ($null -ne $claudeParts)
+    $bytes = $claudeParts.Bytes
+    $text = $claudeParts.Text
+    $withPath = $text + "`nC:\Users\x`n"
+    Assert-HasFindings "C:\Users\x" (Get-EncodingFindings "CLAUDE.md" ($utf8Strict.GetBytes($withPath)) $withPath 120 8192)
+    $withUrl = $text + "`nhttps://code.claude.com/docs`n"
+    Assert-NoFindings "https URL (F-09)" (Get-EncodingFindings "CLAUDE.md" ($utf8Strict.GetBytes($withUrl)) $withUrl 0 0)
+    foreach ($bad in @("see //c/dir", "see /Users/x", "see D:/x", "see c:\x")) {
+        Assert-HasFindings "[$bad]" (Get-EncodingFindings "x" ($utf8Strict.GetBytes($bad)) $bad)
+    }
+    $bom = [byte[]](@(0xEF, 0xBB, 0xBF) + [byte[]]$bytes)
+    Assert-HasFindings "BOM" (Get-EncodingFindings "CLAUDE.md" $bom ([string][char]0xFEFF + $text))
+    $long = ((1..130) | ForEach-Object { "line" }) -join "`n"
+    Assert-HasFindings "130 lines" (Get-EncodingFindings "CLAUDE.md" ($utf8Strict.GetBytes($long)) $long 120 8192)
+}
+
+Test-Case ".gitignore lists .claude/worktrees/ (D-413) and keeps .claude/settings.local.json ignored and .claude/settings.json tracked" {
+    $lines = @((Read-FileParts $gitignorePath).Text -split "\r?\n" | ForEach-Object { $_.Trim() })
+    Assert-True ".claude/worktrees/ is listed" ($lines -ccontains ".claude/worktrees/")
+    Assert-True ".claude/settings.local.json is still listed" ($lines -ccontains ".claude/settings.local.json")
+    Assert-True ".claude/settings.json is not ignored by a line" (-not ($lines -ccontains ".claude/settings.json") -and -not ($lines -ccontains ".claude/") -and -not ($lines -ccontains ".claude"))
+}
+
+Write-Host ""
+Write-Host "=== AC-410: footprint against the tag phase4-base ===" -ForegroundColor Cyan
+
+Test-Case "AC-410 the footprint check finds AGENTS.md, .ai, a golden, scripts\lib, another script, a test fixture, a rename and an unlisted file" {
+    foreach ($bad in @("M`tAGENTS.md", "M`t.ai/config.json", "M`ttests/golden/x.txt", "M`tscripts/lib/cli.ps1", "M`tscripts/harness.ps1", "A`tscripts/new-tool.ps1",
+            "M`ttests/fixtures/minimal-valid-spec.md", "R100`tscripts/a.ps1`tscripts/test-claude-integration.ps1", "A`tnotes.txt", "D`tCLAUDE.md", "M`tscripts/test-all.ps1")) {
+        Assert-HasFindings "[$bad]" (Get-FootprintFindings @($bad))
+    }
+    foreach ($good in @("A`tCLAUDE.md", "A`t.claude/settings.json", "A`t.claude/skills/harness/SKILL.md", "A`t.claude/agents/harness-reviewer.md", "A`tscripts/test-claude-integration.ps1",
+            "M`tscripts/test-harness-unattended.ps1", "M`tspecs/harness-phase-3-unified-cli.md", "A`tspecs/harness-phase-4-claude-code-integration.md", "M`tREADME.md", "M`t.gitignore",
+            "A`tdocs/audits/2026-12-02-phase4-a.md")) {
+        Assert-NoFindings "[$good]" (Get-FootprintFindings @($good))
+    }
+}
+
+Test-Case "AC-410 git diff --name-status phase4-base (and untracked files) lists only the Affected Files of Phase 4 (skipped without git or the tag)" {
+    $lines = $null
+    if ($null -ne $gitExe) {
+        $tag = Invoke-GitRead @("rev-parse", "--verify", "--quiet", "refs/tags/phase4-base")
+        if ($script:gitExit -eq 0 -and $tag.Count -gt 0) {
+            $diff = Invoke-GitRead @("diff", "--name-status", "refs/tags/phase4-base")
+            if ($script:gitExit -eq 0) {
+                $untracked = Invoke-GitRead @("ls-files", "--others", "--exclude-standard")
+                if ($script:gitExit -eq 0) {
+                    $lines = @($diff) + @($untracked | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { "A`t$_" })
+                }
+            }
+        }
+    }
+    if ($null -eq $lines) {
+        Write-Host "       [SKIP] git or the tag phase4-base is not available: AC-410 was not verified" -ForegroundColor Yellow
+        $script:skippedIds.Add("AC-410")
+        return
+    }
+    Assert-NoFindings "files outside the allowed list" (Get-FootprintFindings $lines)
+}
+
+Write-Host ""
+Write-Host ("Passed: {0}" -f $script:passed)
+Write-Host ("Failed: {0}" -f $script:failed)
+if ($script:skippedIds.Count -gt 0) { Write-Host ("SKIPPED_TESTS: " + ($script:skippedIds -join ", ")) }
+if ($script:failed -eq 0) {
+    Write-Host "STATUS: PASS" -ForegroundColor Green
+    exit 0
+}
+Write-Host "STATUS: FAIL" -ForegroundColor Red
+exit 1

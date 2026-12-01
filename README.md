@@ -88,7 +88,7 @@ Value rules:
 * `-Mode` is `requirements`, `baseline` or `documentation` (default `requirements`). `-Revision` is a number (default 0 for `review`). `-Last` is a positive integer. `-Model` and `-Profile` cannot be used together.
 * Exactly one of `-Task` (text) or `-TaskFile` (a UTF-8 file) is given.
 * `-TargetPath` must be an existing folder that is not a reparse point (junction or symbolic link) and does not equal or contain the harness root. Relative paths are resolved against the PowerShell location, 8.3 short names are expanded.
-* `-Name` starts with a letter or digit and holds letters, digits, dots, underscores and hyphens. It cannot end in `.review`, `.revised-v<number>` or a dot, cannot contain `.revised-v<number>.`, and cannot start with a Windows device name (`CON`, `NUL`, `COM1`, ...).
+* `-Name` starts with a letter or digit and holds letters, digits, dots, underscores and hyphens. It cannot end in `.review`, `.revised-v<number>` or a dot, cannot contain `.revised-v<number>.`, and the text before the first dot is not a Windows device name (`CON`, `NUL`, `COM1`, ...; `con` and `nul.txt` are refused, `console` and `com1x` are accepted).
 * `-RunId` is 1 to 64 characters, starts with a letter or digit and holds letters, digits, `_`, `-` and dots (not a trailing dot); the text before the first dot is not a device name.
 
 ### Exit codes, categories and output lines

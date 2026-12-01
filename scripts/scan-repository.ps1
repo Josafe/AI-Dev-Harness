@@ -22,9 +22,35 @@ $rootPrefix = $rootFullPath.TrimEnd('\') + '\'
 # Phase 3 FR-313: a target that equals or contains the harness root is refused, so the
 # harness's own runs\ folder is never scanned. The harness root is the parent of the
 # folder this script lives in.
-$harnessRootFullPath = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+# Both sides of the comparison are expanded to their long (non 8.3) names first, as the
+# CLI does for -TargetPath, so a short spelling cannot get past the rule. Only the
+# comparison uses the expanded paths; the paths used for the scan are not changed.
+function Expand-ScanShortPath {
+    param([string]$Path)
+
+    if ($Path.IndexOf('~') -lt 0) { return $Path }
+    $pathRoot = [System.IO.Path]::GetPathRoot($Path)
+    if ([string]::IsNullOrEmpty($pathRoot) -or $Path.Length -le $pathRoot.Length) { return $Path }
+    $current = $pathRoot
+    foreach ($part in $Path.Substring($pathRoot.Length).Split([char]'\')) {
+        if ($part.Length -eq 0) { continue }
+        $next = $current.TrimEnd([char]'\') + '\' + $part
+        if ($part.IndexOf('~') -ge 0) {
+            try {
+                $found = @([System.IO.Directory]::GetFileSystemEntries($current, $part))
+                if ($found.Count -ge 1) { $next = $found[0] }
+            }
+            catch { $next = $current.TrimEnd([char]'\') + '\' + $part }
+        }
+        $current = $next
+    }
+    return $current
+}
+
+$harnessRootFullPath = Expand-ScanShortPath ([System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)))
 $harnessRootPrefix = $harnessRootFullPath.TrimEnd('\') + '\'
-if ($harnessRootPrefix.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+$rootLongPrefix = (Expand-ScanShortPath $rootFullPath).TrimEnd('\') + '\'
+if ($harnessRootPrefix.StartsWith($rootLongPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Repository directory must not be the harness root or contain it: $RootPath"
 }
 

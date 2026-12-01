@@ -398,6 +398,57 @@ try {
         Assert-True "the parent: no output file" (-not $parent.Written)
     }
 
+    # B9 (B8 leftover a): an 8.3 spelling of the target, or of the scanner's own folder,
+    # does not get past the harness-root rule. Where the volume has no 8.3 names the case
+    # reports a skip (a NOTE) and passes without asserting.
+    function Get-ShortPathOrNull {
+        param([string]$Path)
+        $short = $null
+        try { $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($Path).ShortPath } catch { $short = $null }
+        if ([string]::IsNullOrEmpty($short) -or $short -ceq $Path) { return $null }
+        return $short
+    }
+
+    Test-Case "AC-320 (B9) a short (8.3) spelling of the target that equals or contains the harness root, or of the scanner's own folder, is refused like the long spelling; skipped where the volume has no 8.3 names" {
+        $container = Join-Path $tempRoot "container-with-a-long-name"
+        $innerHarness = Join-Path $container "inner-harness-with-a-long-name"
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $innerHarness "scripts"))
+        Copy-Item -LiteralPath $scanScript -Destination (Join-Path $innerHarness "scripts\scan-repository.ps1")
+        $innerScanner = Join-Path $innerHarness "scripts\scan-repository.ps1"
+        $shortInner = Get-ShortPathOrNull $innerHarness
+        $shortContainer = Get-ShortPathOrNull $container
+        if ($null -eq $shortInner -or $null -eq $shortContainer) {
+            Write-Host "       [SKIP] 8.3 names are not available on this volume: the short spelling was not exercised" -ForegroundColor Yellow
+            return
+        }
+        $scannerThrew = {
+            param([string]$Script, [string]$Root)
+            $output = Join-Path $tempRoot ("scan-outputs\short-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".json")
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $tempRoot "scan-outputs"))
+            $threw = $false
+            $text = ""
+            try { & $Script -RootPath $Root -OutputFile $output 6>$null | Out-Null }
+            catch { $threw = $true; $text = "$_" }
+            return [pscustomobject]@{ Threw = $threw; Text = $text; Written = (Test-Path -LiteralPath $output) }
+        }
+        $longEqual = & $scannerThrew $innerScanner $innerHarness
+        Assert-True "the long spelling of the harness root is refused" $longEqual.Threw
+        $equal = & $scannerThrew $innerScanner $shortInner
+        Assert-True "the short spelling of the harness root is refused" $equal.Threw
+        Assert-True "the short spelling: the message names the harness root" ($equal.Text.Contains("harness root"))
+        Assert-True "the short spelling: no output file" (-not $equal.Written)
+        $parent = & $scannerThrew $innerScanner $shortContainer
+        Assert-True "the short spelling of a folder that contains the harness root is refused" $parent.Threw
+        Assert-True "the short parent: no output file" (-not $parent.Written)
+        $shortScripts = Get-ShortPathOrNull (Join-Path $innerHarness "scripts")
+        if ($null -ne $shortScripts) {
+            $viaShortScript = & $scannerThrew (Join-Path $shortScripts "scan-repository.ps1") $innerHarness
+            Assert-True "the scanner started from its short folder spelling refuses the long spelling of the harness root" $viaShortScript.Threw
+        }
+        $inside = & $scannerThrew $innerScanner (Join-Path $shortInner "scripts")
+        Assert-True "a short spelling of a folder inside the harness root is still scanned" (-not $inside.Threw)
+    }
+
     Test-Case "AC-320 a folder inside the harness root, or beside it, is not refused by the harness-root rule (only an equal or a containing target is)" {
         $inside = Invoke-FakeScan (Join-Path $fakeHarness "scripts")
         Assert-True "the scripts folder of the harness is scanned" (-not $inside.Threw)

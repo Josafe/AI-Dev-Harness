@@ -1,7 +1,7 @@
 # Specification
 
 **Title:** Harness modernization, Phase 4: Claude Code integration (`CLAUDE.md`, the `/harness` skill, the read-only `harness-reviewer` subagent, project permission settings)
-**Status:** Revision 2 (2026-12-02), owner decisions D-401 to D-415; ready for implementation. Revision 1 notes: `docs/audits/2026-12-02-phase4-spec-rev1-notes.md`; independent review: `docs/audits/2026-12-02-phase4-spec-review.md` (findings F-01 to F-13, applied here). OQ-416 is decided by D-416 (the owner accepted the recommendation, 2026-12-02). Package A is implemented (report `docs/audits/2026-12-02-phase4-a.md`); the CC table was re-checked for it (AC-403). Package B is implemented (report `docs/audits/2026-12-02-phase4-b.md`).
+**Status:** Revision 2 (2026-12-02), owner decisions D-401 to D-415; ready for implementation. Revision 1 notes: `docs/audits/2026-12-02-phase4-spec-rev1-notes.md`; independent review: `docs/audits/2026-12-02-phase4-spec-review.md` (findings F-01 to F-13, applied here). OQ-416 is decided by D-416 (the owner accepted the recommendation, 2026-12-02). Package A is implemented (report `docs/audits/2026-12-02-phase4-a.md`); the CC table was re-checked for it (AC-403). Package B is implemented (report `docs/audits/2026-12-02-phase4-b.md`). Package C is done (report `docs/audits/2026-12-02-phase4-c.md`): AC-402 and AC-409 ran live in the CLI; the desktop app is PARTIAL. Findings F-C1 (skill: never propose the harness root as target; fixed) and F-C3 (ask prompts need permission mode `default`; recorded in `CLAUDE.md` and the README); F-C2 is OQ-417, open.
 **Applies to:** AI-Dev-Harness master `fbcafd2` (the tag `phase3-done` is an ancestor; the follow-ups OQ-322, OQ-323 and OQ-315 to OQ-318 are merged). The owner sets the tag `phase4-base` on `fbcafd2` (D-409).
 **IDs:** `FR-4nn`, `NFR-4nn`, `AC-4nn`, `D-4nn` (owner decisions; D-4nn decides OQ-4nn of the same number), `OQ-4nn`, `RK-4nn`, `A-4nn`. FR-401 to FR-406 and AC-401 to AC-403 keep the numbers of roadmap Phase 4. XR-nn, O-nn, R-nn and "roadmap FR-4nn" are `docs/roadmap/modernization-roadmap.md`; "Phase 3 FR-3nn" is `specs/harness-phase-3-unified-cli.md`; "CC-nn" is a row of the table "Claude Code mechanisms" in Context; "F-nn" is a finding of the review.
 
@@ -359,13 +359,13 @@ Inverse of the `Verifies:` lines; the two must stay identical.
 
 | File | Change | Requirements |
 |---|---|---|
-| `CLAUDE.md` (new; done, package A) | Orchestrator rules, CLI summary, labels, the D-416 rule | FR-401, FR-407 |
+| `CLAUDE.md` (new; done, package A; package C: one sentence on permission mode `default`, F-C3) | Orchestrator rules, CLI summary, labels, the D-416 rule | FR-401, FR-407 |
 | `.claude/settings.json` (new; done, package A) | allow, ask, deny | FR-404 |
-| `.claude/skills/harness/SKILL.md` (new; done, package B) | The eight steps | FR-402, FR-407 |
+| `.claude/skills/harness/SKILL.md` (new; done, package B; package C: step 1 says the harness root is never a valid target, F-C1) | The eight steps | FR-402, FR-407 |
 | `.claude/agents/harness-reviewer.md` (new; done, package B) | Read-only reviewer | FR-403 |
-| `scripts/test-claude-integration.ps1` (new; package A: AC-401 settings and `CLAUDE.md` part, AC-405, AC-406, AC-408, AC-410; package B: AC-401 rest, AC-404, AC-407, AC-408 for the skill and subagent, AC-411, and an ordinal BOM comparison in the AC-408 helper) | Offline checker | FR-409 |
+| `scripts/test-claude-integration.ps1` (new; package A: AC-401 settings and `CLAUDE.md` part, AC-405, AC-406, AC-408, AC-410; package B: AC-401 rest, AC-404, AC-407, AC-408 for the skill and subagent, AC-411, and an ordinal BOM comparison in the AC-408 helper; package C: the F-C1 sentences in AC-407 and their mutations) | Offline checker | FR-409 |
 | `scripts/test-harness-unattended.ps1`, `specs/harness-phase-3-unified-cli.md` (modified, D-409, applied with this revision) | AC-325 compares the two Phase 3 tags; its AC text | FR-409 |
-| `README.md` (modified; done, package B) | Section "Claude Code" | FR-408 |
+| `README.md` (modified; done, package B; package C: one paragraph on permission mode `default`, F-C3) | Section "Claude Code" | FR-408 |
 | `.gitignore` (modified, D-413; done, package A) | `.claude/worktrees/` | NFR-402 |
 | This spec (package A: D-416, OQ-416, the CC table of AC-403, this table), `docs/audits/*phase4*` (the notes, the review, one report per package `docs/audits/<date>-phase4-<pkg>.md`) | Traceability | all |
 
@@ -380,7 +380,7 @@ One package per session. After each: the checker, `scripts\test-all.ps1` offline
 | 0 | Owner decisions D-401 to D-415; Revision 2; D-409 applied to AC-325; the owner sets `phase4-base` on `fbcafd2`; OQ-416 decided | Revision 1 | owner | recorded (done; OQ-416 decided by D-416) |
 | 1 | **A** Checker skeleton with the frontmatter reader, the matcher, AC-408 and AC-410; `.claude/settings.json` and AC-405; `CLAUDE.md` and AC-406; `.gitignore`; AC-403 re-check of the CC table | 0 | S / O | AC-403, AC-405, AC-406, AC-408, AC-410 (for A's files), AC-401 (settings and `CLAUDE.md` part) |
 | 2 | **B** Skill and subagent with AC-401 (rest), AC-404, AC-407; README section and AC-411 | 1 | O / O | AC-401, AC-404, AC-407, AC-410, AC-411 |
-| 3 | **C** Manual checks in real sessions (CLI and desktop app): AC-409 and the AC-402 dry run (D-410); report | 2 | owner with O | AC-402, AC-409 |
+| 3 | **C** Manual checks in real sessions (CLI and desktop app): AC-409 and the AC-402 dry run (D-410); report | 2 | owner with O | AC-402, AC-409 (done 2026-12-01: CLI complete; desktop app partial, see Not Verified; report `docs/audits/2026-12-02-phase4-c.md`) |
 | 4 | Final QA by an independent session; AC-410 and AC-325 run, not SKIP; approval; tag `phase4-done` (owner) | all | O | AC-401 to AC-411 |
 
 ## Edge Cases
@@ -437,6 +437,8 @@ OQ-401 to OQ-415 are decided (section "Owner decisions"); their text is kept for
 - **OQ-415:** the package split. Decided by D-415.
 - **OQ-416 (F-05), decided by D-416:** may a desktop-app session that runs workflow commands use Worktree? With Worktree on, the harness root is the worktree: `runs\` and `logs\` are written there and are lost when the worktree is removed, and the owner's untracked `settings.local.json` is not present. Decision (D-416): Worktree off for any session that runs `specify`, `review`, `revise`, `scan` or `context`; Worktree on stays fine for sessions that only edit the harness (specs, packages). `CLAUDE.md` and the README say so; no check enforces it.
 
+- **OQ-417 (F-C2), open, owner decides (it would change D-412):** the subagent's output starts with `[HARNESS-REVIEWER]`, and Claude Code's subagent-output filter `marker-prefix-forgery` rewrites it to `[\HARNESS-REVIEWER]` and flags the hand-back. It is harmless but noisy and confusing. Options: (a) keep as is; (b) the subagent starts with a plain first line, `Reviewer report (harness-reviewer)`, and the main session writes `[HARNESS-REVIEWER]` when it relays the findings (skill step 5); (c) another label. **RECOMMENDATION: (b).** The filter exists to stop an output from posing as a trusted marker, so a trust label is better written by the main session, which is the one that decides how much to trust the report; the label text of D-412 does not change, only who writes it. Cost: edit `harness-reviewer.md` (first-line rule; it must still mention the label, because the checker looks for it, AC-404 area) and skill step 5, re-run the checker, and re-check live once.
+
 ## Assumptions
 
 - **A-401:** the CC rows marked ASSUMPTION (CC-04, CC-07, CC-09 last sentence, CC-12, CC-18, CC-19 "not stated" part) hold until AC-403 and AC-409 say otherwise.
@@ -452,3 +454,4 @@ OQ-401 to OQ-415 are decided (section "Owner decisions"); their text is kept for
 - The CC table was gathered by documentation agents from the pages named, not by a live Claude Code session. AC-403 (package A, 2026-12-01) re-read every row against the docs of Claude Code 2.1.333; the local CLI is 2.1.329; the desktop app version was not recorded; the worktrees page was not read.
 - Whether the PowerShell tool and the Bash tool spell the CLI command identically in practice (CC-18); how an allow rule treats redirection or `$(...)` (CC-09).
 - Everything about the desktop app beyond what `desktop.md` states (A-405).
+- Package C (report `docs/audits/2026-12-02-phase4-c.md`, owner's live sessions of 2026-12-01, CLI 2.1.329 then 2.1.333, Windows 11, Ollama 0.40.13): AC-402 PASS for C1 to C10 except that the `context -Include ".env"` refusal was not exercised in the session (F-C1 is the finding that came out of it); AC-409 PASS or RECORDED for every item in the CLI, valid only for the last session in `default` mode (the earlier ones ran in `auto`, where the ask rules give no prompt, F-C3). RK-408: Claude refused to `cd` citing `CLAUDE.md`; whether the allow rule still matches after a `cd` was not observed, so the risk stays. **Desktop app (A-405): PARTIAL.** Only observed: `harness-reviewer` listed as an available agent and `CLAUDE.md` re-read. NOT VERIFIED there: `/harness` availability, "Add folder" loading, the ask prompts, the `.env` denials. The desktop app version was not recorded. The skill's `disallowed-tools` effect on the first turn was not observed separately. The local `specify` took about 5 minutes. The checker proves the F-C1 text only; that Claude no longer proposes the harness root was not re-run live.

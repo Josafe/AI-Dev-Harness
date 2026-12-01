@@ -151,7 +151,7 @@ function Write-HarnessCliError {
 function ConvertTo-HarnessCliJson {
     param([Parameter(Mandatory = $true)]$Value)
 
-    return (ConvertTo-Json -InputObject $Value -Depth 8 -Compress)
+    return (ConvertTo-Json -InputObject $Value -Depth 10 -Compress)
 }
 
 # ---------------------------------------------------------------------------
@@ -1195,7 +1195,7 @@ function Invoke-HarnessCommandDoctor {
             $execution = $null
             try { $execution = Resolve-HarnessExecution -Agent $agent -Registry $registry }
             catch { Write-HarnessCliError -Token 'registry_invalid' -Text (Get-HarnessCliTokenText -Message $_.Exception.Message -Token 'registry_invalid'); $Context.ExitCode = 2; return }
-            $key = ([string]$execution.model).ToLowerInvariant() + '|' + (ConvertTo-Json -InputObject $execution.options -Compress)
+            $key = ([string]$execution.model).ToLowerInvariant() + '|' + (ConvertTo-Json -InputObject $execution.options -Compress -Depth 10)
             if ($seen.ContainsKey($key)) { $seen[$key].agents += $agent; continue }
             $seen[$key] = @{ execution = $execution; agents = @($agent); order = $seen.Count }
         }
@@ -1643,7 +1643,7 @@ function Invoke-HarnessCliLoadCheck {
     $seen = New-Object 'System.Collections.Generic.List[string]'
     $failure = $null
     foreach ($execution in $Executions) {
-        $key = ([string]$execution.model).ToLowerInvariant() + '|' + (ConvertTo-Json -InputObject $execution.options -Compress -Depth 5)
+        $key = ([string]$execution.model).ToLowerInvariant() + '|' + (ConvertTo-Json -InputObject $execution.options -Compress -Depth 10)
         if ($seen.Contains($key)) { continue }
         $seen.Add($key)
         $load = Test-OllamaModelLoad -Execution $execution -Registry $Registry

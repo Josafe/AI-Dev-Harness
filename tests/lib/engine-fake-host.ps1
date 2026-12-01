@@ -382,6 +382,66 @@ function New-Step {
     return $step
 }
 
+# One Windows argument, quoted for CommandLineToArgvW.
+function ConvertTo-WindowsArgument {
+    param([string]$Value)
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)\z', '$1$1')
+    return ('"' + $escaped + '"')
+}
+
+# powershell.exe as a child process with redirected streams (Phase 3 B9: AC-326). Stdin is
+# an empty stream closed at once ("Closed") or a pipe that stays open and idle until the
+# child exits ("Open"): a child that reads stdin waits on it and is killed at the limit.
+# Returns { ExitCode (null after a timeout), Lines, StdErr, TimedOut, ElapsedMs }.
+function Invoke-ProcessWithStdin {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$ArgumentList,
+        [ValidateSet("Closed", "Open")][string]$Stdin = "Closed",
+        [int]$TimeoutSec = 120
+    )
+
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $powerShellExe
+    $info.Arguments = (@($ArgumentList | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join " ")
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.CreateNoWindow = $true
+    $info.StandardOutputEncoding = $utf8NoBom
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        if ($Stdin -ceq "Closed") { $process.StandardInput.Close() }
+        $outTask = $process.StandardOutput.ReadToEndAsync()
+        $errTask = $process.StandardError.ReadToEndAsync()
+        $timedOut = $false
+        if (-not $process.WaitForExit($TimeoutSec * 1000)) {
+            $timedOut = $true
+            try { $process.Kill() } catch { }
+            [void]$process.WaitForExit(10000)
+        }
+        else { $process.WaitForExit() }
+        if ($Stdin -ceq "Open") { try { $process.StandardInput.Close() } catch { } }
+        $watch.Stop()
+        $text = ""
+        $errorText = ""
+        if ($outTask.Wait(10000)) { $text = [string]$outTask.Result }
+        if ($errTask.Wait(10000)) { $errorText = [string]$errTask.Result }
+        $exitCode = $null
+        if (-not $timedOut) { $exitCode = [int]$process.ExitCode }
+        return [pscustomobject]@{
+            ExitCode  = $exitCode
+            Lines     = @($text -split "`r?`n" | Where-Object { $_ -ne "" })
+            StdErr    = $errorText
+            TimedOut  = $timedOut
+            ElapsedMs = [int]$watch.ElapsedMilliseconds
+        }
+    }
+    finally { $process.Dispose() }
+}
+
 function Invoke-Case {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -395,7 +455,9 @@ function Invoke-Case {
         [switch]$TypedExceptions,
         [string]$RunId = "",
         [object[]]$VersionSteps = @(),
-        [string[]]$ArgumentList = @()
+        [string[]]$ArgumentList = @(),
+        [switch]$ClosedStdin,
+        [int]$TimeoutSec = 120
     )
 
     [System.IO.File]::WriteAllText($harnessConfig, $ConfigText, $utf8NoBom)
@@ -443,16 +505,28 @@ function Invoke-Case {
     [System.IO.File]::WriteAllText($scenarioFile, ($scenario | ConvertTo-Json -Depth 8), $utf8NoBom)
 
     # stderr error records are PowerShell text: dropped, never asserted on.
-    $ErrorActionPreference = "Continue"
-    try {
-        $raw = @(& $powerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $fakeHost -ScenarioFile $scenarioFile 2>&1)
-        $exitCode = $LASTEXITCODE
+    $timedOut = $false
+    $elapsedMs = $null
+    if ($ClosedStdin) {
+        # B9 (AC-326): stdin is an empty stream, closed at once; the case has a time limit.
+        $child = Invoke-ProcessWithStdin -ArgumentList @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $fakeHost, "-ScenarioFile", $scenarioFile) -Stdin "Closed" -TimeoutSec $TimeoutSec
+        $exitCode = $child.ExitCode
+        $lines = @($child.Lines | ForEach-Object { [string]$_ })
+        $timedOut = $child.TimedOut
+        $elapsedMs = $child.ElapsedMs
     }
-    finally {
-        $ErrorActionPreference = "Stop"
-    }
+    else {
+        $ErrorActionPreference = "Continue"
+        try {
+            $raw = @(& $powerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $fakeHost -ScenarioFile $scenarioFile 2>&1)
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = "Stop"
+        }
 
-    $lines = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+        $lines = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+    }
 
     $calls = @()
     if (Test-Path -LiteralPath $callLog -PathType Leaf) {
@@ -473,6 +547,8 @@ function Invoke-Case {
         OutputFile = $outputFile
         Output     = $(if (Test-Path -LiteralPath $outputFile -PathType Leaf) { [System.IO.File]::ReadAllText($outputFile) } else { $null })
         FakeActive = ($lines -ccontains "FAKE-HOST: fake Invoke-RestMethod active")
+        TimedOut   = $timedOut
+        ElapsedMs  = $elapsedMs
     }
 }
 

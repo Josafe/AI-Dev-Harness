@@ -128,12 +128,12 @@ Other roadmap lines that still mention `-Background`, `cancel` or `console.log` 
 
 | Run | Result |
 |---|---|
-| `scripts\test-all.ps1` (one, idle clean tree, commit `88f0ada` plus this report not yet present) | 31 discovered, 30 executed, 30 PASS, 0 PASS WITH SKIPS, 0 FAIL, 1 skipped; `STATUS: PASS WITH SKIPS`; exit 0; tripwire clean (329 before and after) in all 30 |
+| `scripts\test-all.ps1` (one, idle clean tree, at commit `88f0ada`, before this report existed) | 31 discovered, 30 executed, 30 PASS, 0 PASS WITH SKIPS, 0 FAIL, 1 skipped; `STATUS: PASS WITH SKIPS`; exit 0; tripwire clean (329 before and after) in all 30 |
 | Suite counts that changed | `test-harness-e2e` 112, `test-harness-review-status` 73, `test-harness-concurrency` 26 |
 | Suite counts equal to the final control | the other 27 executed suites (for example `harness-cli` 175, `harness-manifest` 31, `harness-unattended` 63) |
 | `tests\lib\compare-engine-case-names.ps1 -RunSuites` | fixture 152 names (143 cases, 9 guard proofs), 3 suites, `[PASS]: 170 (expected 170)`, `STATUS: PASS`, exit 0, 97 s |
 
-After the report was committed, `test-harness-unattended.ps1` was run once more (it holds AC-325, the footprint check that allows `docs/audits/*phase3*`): see the last line of this section.
+After the report was committed (`57a614a`), `test-harness-unattended.ps1` was run once more, because it holds AC-325, the footprint check that allows `docs/audits/*phase3*`: 63 passed, 0 failed, `STATUS: PASS`. The report is the only change after the full run, and no code changed.
 
 ## 8. Live evidence (recorded from the owner's run on master `28f1463`)
 

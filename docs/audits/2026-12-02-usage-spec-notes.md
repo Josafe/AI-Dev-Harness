@@ -20,8 +20,8 @@ It reads two logs the machine already keeps: the harness's own record of every l
 - **OQ-U08 Odd local records:** failed calls count as calls with no tokens; test models (`synthetic-test`) are excluded and reported. Recommended: yes.
 - **OQ-U09 Packages:** two. A: reading, de-duplication, totals, prices, text and JSON (already gives the baseline). B: periods, phases, README. Recommended: two.
 
-## What I need from you
-Decide OQ-U01 to OQ-U09 (one word each is enough), fill the prices and reference model or leave them empty (costs then show "n/a", never 0).
+## Decided
+The owner accepted all nine recommendations (2026-12-02); the spec is now Revision 2 with D-U01 to D-U09. Still open for the owner: fill the prices and the reference model in `.ai/usage-report.json` (package A creates it as a template), or leave them empty (costs then show "n/a", never 0).
 
 ## Not checked
 No code was run. The duplicate pattern was seen in one sample session; the real frequency is measured in AC-U11. Local log count is 122 now (117 in the brief; the log grows).

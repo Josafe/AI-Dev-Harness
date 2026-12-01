@@ -1,9 +1,9 @@
 # Specification
 
 **Title:** Harness usage report: how much of the work the local Ollama models do compared with Claude Code (read-only baseline before Phase 5)
-**Status:** Revision 1 (2026-12-02), draft for owner decisions. Spec only: no code, no config file and no fixture exists yet. Notes: `docs/audits/2026-12-02-usage-spec-notes.md`.
+**Status:** Revision 2 (2026-12-02), owner decisions D-U01 to D-U09 (the owner accepted every Revision 1 recommendation); ready for package A once the owner fills the prices and the reference model (OQ-U06), or leaves them `null`. Spec only: no code, no config file and no fixture exists yet. Notes: `docs/audits/2026-12-02-usage-spec-notes.md`.
 **Applies to:** AI-Dev-Harness master `5bf90f1` (tag `phase4-done` is an ancestor).
-**IDs:** `FR-Unn`, `NFR-Unn`, `AC-Unn`, `OQ-Unn` (open question, with a RECOMMENDATION), `RK-Unn`, `A-Unn` (assumption). "Phase 3 NFR-303" is `specs/harness-phase-3-unified-cli.md`; "Phase 4 CC-nn" is `specs/harness-phase-4-claude-code-integration.md`.
+**IDs:** `FR-Unn`, `NFR-Unn`, `AC-Unn`, `D-Unn` (owner decision; D-Unn decides OQ-Unn of the same number), `OQ-Unn` (open question, with a RECOMMENDATION), `RK-Unn`, `A-Unn` (assumption). "Phase 3 NFR-303" is `specs/harness-phase-3-unified-cli.md`; "Phase 4 CC-nn" is `specs/harness-phase-4-claude-code-integration.md`.
 
 ## Goal
 
@@ -19,9 +19,13 @@ A read-only report that answers: how many tokens did the local models and Claude
 
 **Prices** are not in the repository and are not decided here (FR-U06).
 
-## Open Questions
+## Owner decisions
 
-Each has a RECOMMENDATION; the spec text below follows it. The owner's decision turns an OQ into a `D-Unn` in Revision 2.
+The owner accepted every Revision 1 recommendation as written (2026-12-02); the spec text follows them. Each D-Unn decides the OQ-Unn of the same number: **D-U01** standalone script; **D-U02** allowlist scope; **D-U03** `-Since/-Until/-GroupBy/-ByPhase`, windows approximate; **D-U04** text and `-Json`, HTML later; **D-U05** headline shares are output tokens and cost; **D-U06** the owner fills the prices and picks the reference model before or after package A (`null` gives `n/a`); **D-U07** electricity and time cost out of scope; **D-U08** error records count as failed calls, `synthetic-test` excluded; **D-U09** packages A and B as in Execution Order.
+
+## Open Questions (all decided; text kept for traceability)
+
+Each has a RECOMMENDATION that the owner accepted.
 
 - **OQ-U01 (form):** a standalone `scripts/usage-report.ps1` or a new CLI command `harness usage`. A CLI command changes the Phase 3 contract (parser, exit codes, manifest, tests); this report needs no run, no manifest and no Ollama. **RECOMMENDATION:** standalone script, with its own suite; the CLI may wrap it later.
 - **OQ-U02 (scope):** which Claude project keys count. **RECOMMENDATION:** an allowlist: the harness root's key and its worktree keys by default; `-IncludeProject <path>` (repeatable) adds a target project; a key that is not listed is never opened. Sensitive projects are excluded by construction.
@@ -207,7 +211,7 @@ One package per session; after each, the suite, `scripts\test-all.ps1` offline o
 
 | Step | Package | Needs | Exit check |
 |---|---|---|---|
-| 0 | Owner decisions on OQ-U01 to OQ-U09; Revision 2; the owner fills the prices and the reference model, or leaves them `null` | Revision 1 | recorded |
+| 0 | Owner decisions D-U01 to D-U09 (done); Revision 2; the owner fills the prices and the reference model, or leaves them `null` | Revision 1 | recorded |
 | 1 | **A** Script (ingest, dedupe, totals, prices, shares, text and JSON, `-OutFile`), template config, fixtures, golden, suite | 0 | AC-U01 to AC-U06, AC-U08, AC-U09, AC-U10, AC-U12 |
 | 2 | **B** Periods, phases, `-BySession`, README; AC-U11 run on real data | 1 | AC-U07, AC-U11, AC-U12 |
 

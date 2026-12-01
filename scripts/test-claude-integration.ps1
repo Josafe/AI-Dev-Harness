@@ -12,7 +12,7 @@
       - AC-406 (the content of CLAUDE.md; the mutation "no @AGENTS.md line" is found);
       - AC-408 (no BOM, no absolute path or user name, size limits of NFR-404; the mutations
         "C:\Users\x" fails and an https URL passes);
-      - AC-410 (git diff --name-status phase4-base lists only the Affected Files of Phase 4;
+      - AC-410 (git diff --name-status phase4-base phase4-done lists only the Affected Files of Phase 4;
         the mutation "AGENTS.md touched" is found; skipped, and reported as SKIPPED_TESTS,
         where git or the tag is absent).
     Package B adds:
@@ -1211,7 +1211,7 @@ Test-Case ".gitignore lists .claude/worktrees/ (D-413) and keeps .claude/setting
 }
 
 Write-Host ""
-Write-Host "=== AC-410: footprint against the tag phase4-base ===" -ForegroundColor Cyan
+Write-Host "=== AC-410: footprint phase4-base..phase4-done ===" -ForegroundColor Cyan
 
 Test-Case "AC-410 the footprint check finds AGENTS.md, .ai, a golden, scripts\lib, another script, a test fixture, a rename and an unlisted file" {
     foreach ($bad in @("M`tAGENTS.md", "M`t.ai/config.json", "M`ttests/golden/x.txt", "M`tscripts/lib/cli.ps1", "M`tscripts/harness.ps1", "A`tscripts/new-tool.ps1",
@@ -1225,25 +1225,26 @@ Test-Case "AC-410 the footprint check finds AGENTS.md, .ai, a golden, scripts\li
     }
 }
 
-Test-Case "AC-410 git diff --name-status phase4-base (and untracked files) lists only the Affected Files of Phase 4 (skipped without git or the tag)" {
+# D-409 precedent (as AC-325 of Phase 3): the closed phase's two tags, not the working tree, so the
+# files of later work (the usage report) are not in this diff; the allowlist is unchanged.
+Test-Case "AC-410 git diff --name-status phase4-base phase4-done lists only the Affected Files of Phase 4 (skipped without git or a tag)" {
     $lines = $null
     if ($null -ne $gitExe) {
-        $tag = Invoke-GitRead @("rev-parse", "--verify", "--quiet", "refs/tags/phase4-base")
-        if ($script:gitExit -eq 0 -and $tag.Count -gt 0) {
-            $diff = Invoke-GitRead @("diff", "--name-status", "refs/tags/phase4-base")
-            if ($script:gitExit -eq 0) {
-                $untracked = Invoke-GitRead @("ls-files", "--others", "--exclude-standard")
-                if ($script:gitExit -eq 0) {
-                    $lines = @($diff) + @($untracked | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { "A`t$_" })
-                }
-            }
+        $tagFrom = Invoke-GitRead @("rev-parse", "--verify", "--quiet", "refs/tags/phase4-base")
+        $fromFound = ($script:gitExit -eq 0 -and $tagFrom.Count -gt 0)
+        $tagTo = Invoke-GitRead @("rev-parse", "--verify", "--quiet", "refs/tags/phase4-done")
+        $toFound = ($script:gitExit -eq 0 -and $tagTo.Count -gt 0)
+        if ($fromFound -and $toFound) {
+            $diff = Invoke-GitRead @("diff", "--name-status", "refs/tags/phase4-base", "refs/tags/phase4-done")
+            if ($script:gitExit -eq 0) { $lines = @($diff) }
         }
     }
     if ($null -eq $lines) {
-        Write-Host "       [SKIP] git or the tag phase4-base is not available: AC-410 was not verified" -ForegroundColor Yellow
+        Write-Host "       [SKIP] git or the tag phase4-base or phase4-done is not available: AC-410 was not verified" -ForegroundColor Yellow
         $script:skippedIds.Add("AC-410")
         return
     }
+    Assert-True "the diff is not empty" ($lines.Count -ge 5)
     Assert-NoFindings "files outside the allowed list" (Get-FootprintFindings $lines)
 }
 

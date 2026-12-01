@@ -246,6 +246,9 @@ function Resolve-HarnessCliFile {
 # Value rules (FR-302, FR-319, FR-304)
 # ---------------------------------------------------------------------------
 
+# FR-319 (OQ-315): a -Name is at most 64 characters (checked in the parser, before any run).
+$script:HarnessCliNameMaxLength = 64
+
 # FR-319: the name of a specification written by the CLI.
 function Test-HarnessCliName {
     param([AllowNull()][AllowEmptyString()][string]$Name)
@@ -358,6 +361,9 @@ function Test-HarnessCliInvocation {
     if ($normalized.Contains('Last')) {
         if ([string]$normalized['Last'] -cnotmatch '\A[0-9]{1,9}\z' -or [int]$normalized['Last'] -lt 1) { return (& $failure "'-Last' must be a positive integer.") }
         $normalized['Last'] = [int]$normalized['Last']
+    }
+    if ($normalized.Contains('Name') -and ([string]$normalized['Name']).Length -gt $script:HarnessCliNameMaxLength) {
+        return (& $failure "'-Name' is longer than $($script:HarnessCliNameMaxLength) characters.")
     }
     if ($normalized.Contains('Name') -and -not (Test-HarnessCliName -Name ([string]$normalized['Name']))) {
         return (& $failure "'-Name' is not a valid specification name.")

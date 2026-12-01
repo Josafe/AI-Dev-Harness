@@ -195,6 +195,8 @@ Each command rule exists for the Bash tool and for the PowerShell tool.
 | ask | `specify`, `review`, `revise`, `scan`, `context`, `architecture`, `plan`, `qa`, `code-review`, `develop`; `git push` |
 | deny | reading `.env*`, `*.pem`, `*.key`, `.credentials.json`, `*.p12`, `*.pfx`, `*.ppk`, `id_rsa*`, `id_ed25519*`, `credentials`, `credentials.*`, `secrets`, `secrets.*`, `.npmrc`, `.pypirc`, `.netrc` (as `**/` and `//**/`); editing `runs/` and `logs/` |
 
+The ask rules give a prompt only in permission mode `default`; in `auto` a classifier decides and no prompt appears. Workflow runs that need the prompts must use `default` (CLI: `--permission-mode default`; desktop app: the mode picker).
+
 `doctor -LoadCheck` prompts, because it loads models. A command with a redirection, `$(...)` or `;` gets no allow. Deny rules are a second line of defense, not a boundary: the text of `CLAUDE.md` and of the skill is the first.
 
 ### Labels and "verified"

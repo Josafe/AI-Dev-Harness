@@ -287,6 +287,17 @@ function Get-AgentRetryDelaySec {
     return [int]$delay
 }
 
+# OQ-323 (FR-317 as changed by the owner): the bounded retry of a model-load failure.
+# Constants of the engine, not registry keys: at most 3 attempts in total, waiting 5 s
+# after the first failed attempt and 15 s after the second; after the third the call
+# fails with model_load_failed (never a loop). Only model_load_failed uses it; http_5xx
+# and transport_reset keep ollama.maxAttempts and Get-AgentRetryDelaySec (FR-212).
+# Pure: nothing is read and nothing sleeps. Returns { maxAttempts, delaysSec }, where
+# delaysSec[k - 1] is the wait before attempt k + 1.
+function Get-AgentLoadRetrySchedule {
+    return [pscustomobject][ordered]@{ maxAttempts = 3; delaysSec = @(5, 15) }
+}
+
 # Phase 3 A4 (FR-317, RN-4): the one place where the engine reads text to pick a
 # category. True when the Ollama JSON "error" string of a 5xx answer contains (ordinal,
 # case-sensitive) one of the three literal markers of a model that did not load. It
@@ -316,7 +327,10 @@ function Test-OllamaLoadFailureText {
 #                         empty_response, format_invalid, model_not_installed, or
 #                         any other category), so every hint has one home.
 # Returns { category, retryable, hint, detail }; retryable is true for http_5xx
-# and transport_reset only (model_load_failed is never retried). detail is Ollama's JSON "error" string (at most 500
+# and transport_reset only: the ollama.maxAttempts rule of FR-212. model_load_failed
+# has its own bounded schedule (OQ-323, Get-AgentLoadRetrySchedule) and stays false:
+# when it reaches a caller its retries are exhausted and the hint says to reboot.
+# detail is Ollama's JSON "error" string (at most 500
 # characters) when there is one, else the exception type name and webStatus.
 function Get-AgentErrorCategory {
     [CmdletBinding(DefaultParameterSetName = 'ByFailure')]
@@ -338,7 +352,7 @@ function Get-AgentErrorCategory {
         'empty_response'            = 'The model returned an empty answer. Try again, or use a shorter input.'
         'format_invalid'            = 'The answer did not have the expected format.'
         'model_not_installed'       = 'The model is not installed on the Ollama server. Pull it with ollama pull, or choose another profile.'
-        'model_load_failed'         = 'The model could not be loaded by the Ollama server. Retrying at once does not help. Restarting the Ollama server has not cleared this fault; rebooting the machine does.'
+        'model_load_failed'         = 'The model could not be loaded by the Ollama server after 3 attempts. Rebooting the machine usually clears this fault.'
     }
 
     if ($PSCmdlet.ParameterSetName -eq 'ByName') {
@@ -689,20 +703,26 @@ function Test-OllamaModel {
 # the model and generates nothing: the body of the warm-up request (FR-213), that is
 # only model, the options of the execution (which carry num_ctx = the profile's
 # contextWindow, so the model is not reloaded later) and stream false; no prompt and
-# no keep_alive (FR-207). One attempt, no wait, no retry, no telemetry, no cache, and
-# the timeout of the execution. A failure is classified like any call
-# (Get-AgentErrorCategory). Returns { loaded, category, hint, durationMs }; category
-# and hint are $null when loaded. It never throws for a transport failure; a missing
-# or malformed argument is a programmer error (invalid_arguments).
+# no keep_alive (FR-207). No telemetry, no cache, and the timeout of the execution. A
+# failure is classified like any call (Get-AgentErrorCategory). One attempt, except for
+# model_load_failed, which follows the bounded schedule of the engine (OQ-323,
+# Get-AgentLoadRetrySchedule: at most 3 attempts, waits of 5 s then 15 s); every other
+# category is not repeated here. Returns { loaded, category, hint, durationMs }
+# (durationMs includes the waits); category and hint are $null when loaded. It never
+# throws for a transport failure; a missing or malformed argument is a programmer error
+# (invalid_arguments).
 #   -Execution  a record of Resolve-HarnessExecution (model, timeoutSec, options)
 #   -Registry   a normalized registry (ollama.url)
 #   -Transport  script block or function taking -Request (FR-204); default
 #               Invoke-OllamaHttp.
+#   -Sleep      script block called with the seconds to wait (default Start-Sleep),
+#               contained like the hook of Invoke-AgentModel.
 function Test-OllamaModelLoad {
     param(
         [Parameter(Mandatory = $true)]$Execution,
         [Parameter(Mandatory = $true)]$Registry,
-        [AllowNull()]$Transport = $null
+        [AllowNull()]$Transport = $null,
+        [AllowNull()][scriptblock]$Sleep = $null
     )
 
     foreach ($member in @('model', 'timeoutSec', 'options')) {
@@ -733,33 +753,53 @@ function Test-OllamaModelLoad {
         Purpose    = 'warmup'
     }
 
-    # The transport may throw or return something that is not a record: both are
-    # failure records, as in Invoke-AgentModel (FR-204).
-    $record = $null
-    $thrown = $null
-    $completed = $false
-    foreach ($once in 1) {
-        try {
-            $returned = @(if ($null -eq $Transport) { Invoke-OllamaHttp -Request $request } else { & $Transport -Request $request })
-            if ($returned.Count -gt 0) { $record = $returned[$returned.Count - 1] }
-            $completed = $true
+    $loadSchedule = Get-AgentLoadRetrySchedule
+    $loadTries = 0
+    $classification = $null
+    while ($true) {
+        $loadTries++
+        # The transport may throw or return something that is not a record: both are
+        # failure records, as in Invoke-AgentModel (FR-204).
+        $record = $null
+        $thrown = $null
+        $completed = $false
+        foreach ($once in 1) {
+            try {
+                $returned = @(if ($null -eq $Transport) { Invoke-OllamaHttp -Request $request } else { & $Transport -Request $request })
+                if ($returned.Count -gt 0) { $record = $returned[$returned.Count - 1] }
+                $completed = $true
+            }
+            catch {
+                $thrown = [pscustomobject][ordered]@{
+                    ok         = $false
+                    response   = $null
+                    httpStatus = $null
+                    failure    = [pscustomobject][ordered]@{ exceptionType = $_.Exception.GetType().FullName; webStatus = $null; body = $null }
+                }
+            }
         }
-        catch {
-            $thrown = [pscustomobject][ordered]@{
+        if ($null -ne $thrown) { $record = $thrown }
+        elseif (-not $completed -or $null -eq $record -or $null -eq $record.PSObject.Properties['ok']) {
+            $record = [pscustomobject][ordered]@{
                 ok         = $false
                 response   = $null
                 httpStatus = $null
-                failure    = [pscustomobject][ordered]@{ exceptionType = $_.Exception.GetType().FullName; webStatus = $null; body = $null }
+                failure    = [pscustomobject][ordered]@{ exceptionType = 'invalid_transport_result'; webStatus = $null; body = $null }
             }
         }
-    }
-    if ($null -ne $thrown) { $record = $thrown }
-    elseif (-not $completed -or $null -eq $record -or $null -eq $record.PSObject.Properties['ok']) {
-        $record = [pscustomobject][ordered]@{
-            ok         = $false
-            response   = $null
-            httpStatus = $null
-            failure    = [pscustomobject][ordered]@{ exceptionType = 'invalid_transport_result'; webStatus = $null; body = $null }
+        if ($record.ok) { break }
+
+        # OQ-323: only a model-load failure is repeated, at most maxAttempts in total.
+        $classification = Get-AgentErrorCategory -Failure $record.failure -HttpStatus $record.httpStatus
+        if (-not ($classification.category -ceq 'model_load_failed' -and $loadTries -lt [int]$loadSchedule.maxAttempts)) { break }
+        $loadWait = [int]$loadSchedule.delaysSec[$loadTries - 1]
+        if ($loadWait -gt 0) {
+            foreach ($once in 1) {
+                try {
+                    if ($null -ne $Sleep) { $null = & $Sleep $loadWait } else { Start-Sleep -Seconds $loadWait }
+                }
+                catch { $null = $_ }
+            }
         }
     }
 
@@ -772,7 +812,6 @@ function Test-OllamaModelLoad {
             durationMs = [long]$stopwatch.ElapsedMilliseconds
         }
     }
-    $classification = Get-AgentErrorCategory -Failure $record.failure -HttpStatus $record.httpStatus
     return [pscustomobject][ordered]@{
         loaded     = $false
         category   = $classification.category
@@ -792,7 +831,9 @@ function Test-OllamaModelLoad {
 #   -Sleep         script block called with the seconds to wait (default
 #                  Start-Sleep); not called for a wait of 0 seconds.
 #   -OnRetry       script block called before each wait with: the number of the
-#                  attempt about to be made, maxAttempts, the category, the wait.
+#                  attempt about to be made, the attempt limit of the category
+#                  (ollama.maxAttempts, or 3 for model_load_failed), the category,
+#                  the wait.
 #   -ResponseCheck script block called with the answer text (non-empty text only);
 #                  returns nothing (or only blank values) when it is acceptable,
 #                  else a short code (format_invalid). It fails closed: a throw,
@@ -862,6 +903,7 @@ function Invoke-AgentModel {
     $url = ([string]$Registry.ollama.url).TrimEnd('/')
     $maxAttempts = [math]::Max(1, [int]$Registry.ollama.maxAttempts)
     $backoffSec = [math]::Max(0, [int]$Registry.ollama.retryBackoffSec)
+    $loadSchedule = Get-AgentLoadRetrySchedule
     $stripThinking = [bool]$Registry.defaults.stripThinking
     $promptChars = $System.Length + $Prompt.Length
 
@@ -918,6 +960,9 @@ function Invoke-AgentModel {
 
     # Attempts with the retry rule of FR-212: only a retryable category is repeated,
     # at most maxAttempts in total, waiting Get-AgentRetryDelaySec between them.
+    # OQ-323: a model-load failure has its own bounded schedule instead (at most
+    # loadSchedule.maxAttempts in total, waiting loadSchedule.delaysSec); the attempt
+    # number counts every attempt of the request, whatever its category.
     $sendWithRetry = {
         param($Req)
 
@@ -928,13 +973,17 @@ function Invoke-AgentModel {
             $classification = $null
             if (-not $record.ok) {
                 $classification = Get-AgentErrorCategory -Failure $record.failure -HttpStatus $record.httpStatus
-                if ($classification.retryable -and $tries -lt $maxAttempts) {
-                    $wait = Get-AgentRetryDelaySec -Attempt $tries -BackoffSec $backoffSec
+                $isLoadFailure = ($classification.category -ceq 'model_load_failed')
+                $limit = $maxAttempts
+                if ($isLoadFailure) { $limit = [int]$loadSchedule.maxAttempts }
+                if (($classification.retryable -or $isLoadFailure) -and $tries -lt $limit) {
+                    if ($isLoadFailure) { $wait = [int]$loadSchedule.delaysSec[$tries - 1] }
+                    else { $wait = Get-AgentRetryDelaySec -Attempt $tries -BackoffSec $backoffSec }
                     # A display hook or a sleep must never lose the call: a throw, an
                     # output object, a break or a continue is contained (M-3).
                     if ($null -ne $OnRetry) {
                         foreach ($once in 1) {
-                            try { $null = & $OnRetry ($tries + 1) $maxAttempts $classification.category $wait } catch { $null = $_ }
+                            try { $null = & $OnRetry ($tries + 1) $limit $classification.category $wait } catch { $null = $_ }
                         }
                     }
                     if ($wait -gt 0) {

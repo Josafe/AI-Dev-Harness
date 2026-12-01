@@ -775,6 +775,106 @@ exit ([int]$result.exitCode)
     }
 
     # -----------------------------------------------------------------------
+    # AC-313, m-1 of the final control: after RUN_ID every exit, internal errors included,
+    # leaves a valid failed/internal_error manifest and prints MANIFEST: last. The failures
+    # are injected in process by shadowing functions of the temporary harness copy (dynamic
+    # scope: a function defined in the calling block wins over the dot-sourced one).
+    # -----------------------------------------------------------------------
+
+    $m1RealWrite = Get-Command -Name Write-HarnessManifest -CommandType Function
+    $m1RealClaim = Get-Command -Name New-HarnessRunClaim -CommandType Function
+
+    # An in-process run of any command with the mock stages. Returns the same shape as Invoke-Specify.
+    function Invoke-M1Command {
+        param([string]$Command, [hashtable]$Options = @{})
+        Set-StageEnvironment -Scenario "reviewer=pass"
+        $result = @{}
+        $lines = @(Invoke-HarnessCli -Command $Command -Options $Options -StageScripts $cliStages -Result $result 6>$null)
+        $run = [pscustomobject]@{ ExitCode = $result.exitCode; Lines = @($lines | ForEach-Object { [string]$_ }); Record = @(Read-RecordLines) }
+        Add-ManifestFields $run
+        return $run
+    }
+
+    function Assert-InternalErrorManifest {
+        param($Run)
+        Assert-Protocol $Run 2 "internal_error"
+        Assert-Equal "manifest status" "failed" $Run.Manifest.status
+        Assert-Equal "manifest error category" "internal_error" $Run.Manifest.error.category
+        Assert-True "the manifest has a pid and an end time" (($null -ne $Run.Manifest.process.pid) -and ($null -ne $Run.Manifest.endedAtUtc))
+    }
+
+    Test-Case "AC-313 m-1 unsupported stage: the manifest write fails once, the fallback writes a valid failed/internal_error manifest; exit 2, ERROR: internal_error, MANIFEST: last" {
+        $script:m1WriteCalls = 0
+        $run = & {
+            function Write-HarnessManifest { param($Path, $Manifest) $script:m1WriteCalls++; if ($script:m1WriteCalls -eq 1) { throw "internal_error: injected manifest write failure" }; & $m1RealWrite -Path $Path -Manifest $Manifest }
+            Invoke-M1Command -Command "develop"
+        }
+        Assert-True "the write was retried by the fallback" ($script:m1WriteCalls -ge 2)
+        Assert-InternalErrorManifest $run
+        Assert-Equal "workflow" "develop" $run.Manifest.workflow
+        Assert-Equal "no stage" 0 @($run.Manifest.stages).Count
+        Assert-True "the error line names the injected failure" (@($run.Lines | Where-Object { $_.StartsWith("ERROR: internal_error: ", [System.StringComparison]::Ordinal) -and $_.Contains("injected manifest write failure") }).Count -eq 1)
+    }
+
+    Test-Case "AC-313 m-1 unsupported stage: New-HarnessCliManifest throws, the fallback manifest is written; the same protocol" {
+        $run = & {
+            function New-HarnessCliManifest { throw "injected skeleton failure" }
+            Invoke-M1Command -Command "plan"
+        }
+        Assert-InternalErrorManifest $run
+        Assert-Equal "workflow" "plan" $run.Manifest.workflow
+        Assert-True "the error line names the injected failure" (@($run.Lines | Where-Object { $_.Contains("injected skeleton failure") }).Count -eq 1)
+    }
+
+    foreach ($m1Command in @("specify", "scan")) {
+        Test-Case "AC-313 m-1 $m1Command : New-HarnessCliManifest throws before the manifest is set; a minimal failed/internal_error manifest is written; no stage runs; exit 2, MANIFEST: last" {
+            $target = New-Target
+            $options = @{ TargetPath = $target }
+            if ($m1Command -ceq "specify") { $options.Name = "demo"; $options.Task = $task }
+            $run = & {
+                function New-HarnessCliManifest { throw "injected skeleton failure" }
+                Invoke-M1Command -Command $m1Command -Options $options
+            }
+            Assert-InternalErrorManifest $run
+            Assert-Equal "workflow" $m1Command $run.Manifest.workflow
+            Assert-Equal "no stage calls" 0 $run.Record.Count
+            Assert-True "no spec written" (-not (Test-Path -LiteralPath (Get-SpecDirectory $target)))
+            Assert-True "the error line names the injected failure" (@($run.Lines | Where-Object { $_.Contains("injected skeleton failure") }).Count -eq 1)
+        }
+    }
+
+    Test-Case "AC-313 m-1 specify: the write of inputs\task.md fails (inputs is a file); a minimal failed/internal_error manifest is written; the task text is nowhere" {
+        $target = New-Target
+        $run = & {
+            function New-HarnessRunClaim {
+                [CmdletBinding()] param($HarnessRoot, $RunId, $EnvRunId)
+                $claim = & $m1RealClaim @PSBoundParameters
+                [System.IO.File]::WriteAllText((Join-Path $claim.RunPath "inputs"), "not a directory")
+                return $claim
+            }
+            Invoke-M1Command -Command "specify" -Options @{ TargetPath = $target; Name = "demo"; Task = $task }
+        }
+        Assert-InternalErrorManifest $run
+        Assert-Equal "workflow" "specify" $run.Manifest.workflow
+        Assert-Equal "no stage calls" 0 $run.Record.Count
+        Assert-True "the manifest does not hold the task text" (-not $run.ManifestText.Contains($task))
+    }
+
+    Test-Case "AC-313 m-1 known limitation: when the final manifest write fails too, specify still prints ERROR: internal_error and MANIFEST: last, but the manifest file does not exist" {
+        $target = New-Target
+        $run = & {
+            function New-HarnessCliManifest { throw "injected skeleton failure" }
+            function Write-HarnessManifest { param($Path, $Manifest) throw "internal_error: injected manifest write failure" }
+            Invoke-M1Command -Command "specify" -Options @{ TargetPath = $target; Name = "demo"; Task = $task }
+        }
+        Assert-Equal "exit" 2 $run.ExitCode
+        Assert-Equal "first line" "RUN_ID:" $run.Lines[0].Substring(0, 7)
+        Assert-True "last line is MANIFEST:" ($run.Lines[$run.Lines.Count - 1].StartsWith("MANIFEST: ", [System.StringComparison]::Ordinal))
+        Assert-Equal "ERROR: internal_error lines" 1 @($run.Lines | Where-Object { $_.StartsWith("ERROR: internal_error: ", [System.StringComparison]::Ordinal) }).Count
+        Assert-True "no manifest file" (-not [System.IO.File]::Exists($run.Lines[$run.Lines.Count - 1].Substring(10)))
+    }
+
+    # -----------------------------------------------------------------------
     # AC-321 (B4 part): real scripts in the engine fake host; AC-327 on the same run
     # -----------------------------------------------------------------------
 

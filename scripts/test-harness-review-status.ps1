@@ -941,6 +941,20 @@ try {
         return (ConvertTo-Json -InputObject $copy -Depth 10)
     }
 
+    foreach ($m1Command in @("review", "revise")) {
+        Test-Case "AC-313 m-1 $m1Command : New-HarnessCliManifest throws before the manifest is set; a minimal failed/internal_error manifest is written; no stage runs; exit 2, MANIFEST: last" {
+            $run = & {
+                function New-HarnessCliManifest { throw "injected skeleton failure" }
+                Invoke-Cmd $m1Command -Scenario "reviewer=pass"
+            }
+            Assert-Protocol $run 2 "internal_error"
+            Assert-Equal "manifest status" "failed" $run.Manifest.status
+            Assert-Equal "workflow" $m1Command $run.Manifest.workflow
+            Assert-Equal "stage calls" 0 $run.Record.Count
+            Assert-True "the error line names the injected failure" (@($run.Lines | Where-Object { $_.Contains("injected skeleton failure") }).Count -eq 1)
+        }
+    }
+
     Test-Case "AC-315 status of a finished run shows the recorded status (recordedStatus equals status), exit code, stages, warnings, error and the manifest path (-Json: one parsable line)" {
         $run = New-FinishedRun "b5-fin-ok"
         $json = Invoke-Reader "status" @{ RunId = "b5-fin-ok"; Json = $true }

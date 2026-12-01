@@ -654,6 +654,43 @@ function New-HarnessCliManifest {
     }
 }
 
+# m-1 (final control): the skeleton of New-HarnessCliManifest without git, the registry or
+# the process start time, for a run that failed with an internal error before its first
+# manifest. It depends on nothing that could have caused that failure.
+function New-HarnessCliFallbackManifest {
+    param(
+        [Parameter(Mandatory = $true)][string]$RunId,
+        [Parameter(Mandatory = $true)][string]$Workflow,
+        [Parameter(Mandatory = $true)][string]$HarnessRoot,
+        [AllowNull()][string]$TargetPath = $null,
+        [string[]]$Warnings = @()
+    )
+
+    $now = Get-HarnessUtcTimestamp
+    $artifactDirectory = $null
+    if (-not [string]::IsNullOrEmpty($TargetPath)) { $artifactDirectory = Join-Path (Join-Path $TargetPath '.ai-harness') 'specs' }
+    return [ordered]@{
+        schemaVersion = 1
+        runId         = $RunId
+        workflow      = $Workflow
+        status        = 'running'
+        exitCode      = $null
+        createdAtUtc  = $now
+        startedAtUtc  = $now
+        endedAtUtc    = $null
+        warnings      = @($Warnings)
+        error         = $null
+        harness       = [ordered]@{ root = $HarnessRoot; gitCommit = $null; gitDirty = $null; registrySchemaVersion = $null; registrySha256 = $null; ollamaUrl = $null }
+        target        = [ordered]@{ root = $TargetPath; artifactDir = $artifactDirectory }
+        process       = [ordered]@{ pid = [int]$PID; processStartUtc = $null; background = $false }
+        request       = [ordered]@{ name = $null; mode = $null; maxRevisions = $null; taskSha256 = $null; taskFile = $null; include = @(); revision = $null; overrides = [ordered]@{ model = $null; profile = $null } }
+        context       = $null
+        stages        = @()
+        artifacts     = @()
+        verification  = @()
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Specification names, family and overwrite policy (FR-319, D-305, D-307; B4)
 # ---------------------------------------------------------------------------
@@ -1284,41 +1321,62 @@ function Invoke-HarnessCommandUnsupported {
 
     Write-Output ('RUN_ID: ' + $claim.RunId)
     $message = "No local agent implements '" + $Command + "'; perform it in Claude Code or manually."
-    $manifest = New-HarnessCliManifest -RunId $claim.RunId -Workflow $Command -HarnessRoot $root -TargetPath $targetPath -Warnings @($claim.Warnings)
-    $now = Get-HarnessUtcTimestamp
-    $manifest.status = 'failed'
-    $manifest.exitCode = 4
-    $manifest.endedAtUtc = $now
-    $manifest.error = [ordered]@{ category = 'unsupported_stage'; message = $message }
-    $manifest.stages = @([ordered]@{
-            id           = $Command
-            kind         = 'unsupported'
-            agent        = $null
-            attempt      = 1
-            status       = 'unsupported'
-            reason       = $message
-            startedAtUtc = $null
-            durationMs   = $null
-            exitCode     = $null
-            warnings     = @()
-            error        = [ordered]@{ category = 'unsupported_stage'; message = $message }
-        })
 
-    $check = Test-HarnessManifest -Manifest (ConvertTo-HarnessCliJson -Value $manifest)
-    if (-not $check.valid) {
-        Write-HarnessCliError -Token 'internal_error' -Text ('the manifest is not valid: ' + (@($check.errors) -join '; '))
-        $Context.ExitCode = 2
-        return
+    # m-1 (final control): after RUN_ID every exit prints MANIFEST: last and leaves a valid
+    # manifest (the same try shape as specify). Known limitation: when the fallback write
+    # fails too, MANIFEST: still names the path, which then holds only the claim.
+    $internalRun = @{
+        Root         = $root
+        RunId        = [string]$claim.RunId
+        RunPath      = [string]$claim.RunPath
+        ManifestPath = [string]$claim.ManifestPath
+        TargetPath   = $targetPath
+        Warnings     = @($claim.Warnings)
+        Manifest     = $null
+        Stages       = (New-Object 'System.Collections.Generic.List[object]')
+        Replaced     = (New-Object 'System.Collections.Generic.List[object]')
+        ExitCode     = 4
+        Error        = $null
     }
-    try { Write-HarnessManifest -Path $claim.ManifestPath -Manifest $manifest }
+    try {
+        $manifest = New-HarnessCliManifest -RunId $claim.RunId -Workflow $Command -HarnessRoot $root -TargetPath $targetPath -Warnings @($claim.Warnings)
+        $now = Get-HarnessUtcTimestamp
+        $manifest.status = 'failed'
+        $manifest.exitCode = 4
+        $manifest.endedAtUtc = $now
+        $manifest.error = [ordered]@{ category = 'unsupported_stage'; message = $message }
+        $manifest.stages = @([ordered]@{
+                id           = $Command
+                kind         = 'unsupported'
+                agent        = $null
+                attempt      = 1
+                status       = 'unsupported'
+                reason       = $message
+                startedAtUtc = $null
+                durationMs   = $null
+                exitCode     = $null
+                warnings     = @()
+                error        = [ordered]@{ category = 'unsupported_stage'; message = $message }
+            })
+
+        $check = Test-HarnessManifest -Manifest (ConvertTo-HarnessCliJson -Value $manifest)
+        if (-not $check.valid) { throw ('internal_error: the manifest is not valid: ' + (@($check.errors) -join '; ')) }
+        Write-HarnessManifest -Path $claim.ManifestPath -Manifest $manifest
+    }
     catch {
-        Write-HarnessCliError -Token 'internal_error' -Text (Get-HarnessCliTokenText -Message $_.Exception.Message -Token 'internal_error')
-        $Context.ExitCode = 2
-        return
+        $internal = New-HarnessCliError -Category 'internal_error' -Message (Get-HarnessCliTokenText -Message ([string]$_.Exception.Message) -Token 'internal_error')
+        $internalRun.ExitCode = 2
+        $internalRun.Error = $internal
+        try { Complete-HarnessCliInternalError -Run $internalRun -Workflow $Command -RunError $internal }
+        catch { $internalRun.Error = New-HarnessCliError -Category 'internal_error' -Message (Get-HarnessCliTokenText -Message ([string]$_.Exception.Message) -Token 'internal_error') }
     }
-    Write-HarnessCliError -Token 'unsupported_stage' -Text $message
+
+    if ($internalRun.ExitCode -ne 4) {
+        Write-HarnessCliError -Token ([string]$internalRun.Error.category) -Text ([string]$internalRun.Error.message)
+    }
+    else { Write-HarnessCliError -Token 'unsupported_stage' -Text $message }
     Write-Output ('MANIFEST: ' + $claim.ManifestPath)
-    $Context.ExitCode = 4
+    $Context.ExitCode = [int]$internalRun.ExitCode
 }
 
 # ---------------------------------------------------------------------------
@@ -1625,6 +1683,20 @@ function Complete-HarnessCliSpecifyRun {
     Save-HarnessCliRun -Run $Run
 }
 
+# m-1 (final control): the end of a run that threw. When the run has no manifest yet (the
+# throw came before it was set: the task write, New-HarnessCliManifest), a minimal one is
+# written first, so every exit after RUN_ID leaves a valid failed/internal_error manifest.
+# Throws when the last write fails: the caller keeps the manifest at its last checkpoint
+# (a known limitation, nothing more can be written).
+function Complete-HarnessCliInternalError {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)][string]$Workflow, [Parameter(Mandatory = $true)]$RunError)
+
+    if ($null -eq $Run.Manifest) {
+        $Run.Manifest = New-HarnessCliFallbackManifest -RunId $Run.RunId -Workflow $Workflow -HarnessRoot $Run.Root -TargetPath $Run.TargetPath -Warnings @($Run.Warnings)
+    }
+    Complete-HarnessCliSpecifyRun -Run $Run -Status 'failed' -ExitCode 2 -RunError $RunError
+}
+
 # A failure before the first stage (registry_invalid, agent_not_found, artifact_exists):
 # no stage ran; every planned stage is skipped with not reached: <category>.
 function Stop-HarnessCliSpecifyRun {
@@ -1912,10 +1984,9 @@ function Invoke-HarnessCommandSpecify {
         $internal = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message)
         $harnessSpecifyRun.ExitCode = 2
         $harnessSpecifyRun.Error = $internal
-        if ($null -ne $harnessSpecifyRun.Manifest) {
-            try { Complete-HarnessCliSpecifyRun -Run $harnessSpecifyRun -Status 'failed' -ExitCode 2 -RunError $internal }
-            catch { $harnessSpecifyRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
-        }
+        # m-1: also when the throw came before the manifest was set (a minimal one is written).
+        try { Complete-HarnessCliInternalError -Run $harnessSpecifyRun -Workflow 'specify' -RunError $internal }
+        catch { $harnessSpecifyRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
     }
     finally {
         $env:AI_HARNESS_RUN_ID = $previousRunId
@@ -2167,10 +2238,8 @@ function Invoke-HarnessCliSingleCommand {
         $internal = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message)
         $harnessSpecifyRun.ExitCode = 2
         $harnessSpecifyRun.Error = $internal
-        if ($null -ne $harnessSpecifyRun.Manifest) {
-            try { Complete-HarnessCliSpecifyRun -Run $harnessSpecifyRun -Status 'failed' -ExitCode 2 -RunError $internal }
-            catch { $harnessSpecifyRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
-        }
+        try { Complete-HarnessCliInternalError -Run $harnessSpecifyRun -Workflow $Command -RunError $internal }
+        catch { $harnessSpecifyRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
     }
     finally {
         $env:AI_HARNESS_RUN_ID = $previousRunId
@@ -2516,10 +2585,8 @@ function Invoke-HarnessCliScanCommand {
         $internal = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message)
         $scanRun.ExitCode = 2
         $scanRun.Error = $internal
-        if ($null -ne $scanRun.Manifest) {
-            try { Complete-HarnessCliSpecifyRun -Run $scanRun -Status 'failed' -ExitCode 2 -RunError $internal }
-            catch { $scanRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
-        }
+        try { Complete-HarnessCliInternalError -Run $scanRun -Workflow $Command -RunError $internal }
+        catch { $scanRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
     }
     finally {
         $env:AI_HARNESS_RUN_ID = $previousRunId

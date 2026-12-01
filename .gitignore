@@ -23,3 +23,6 @@ specs/model-validation-*
 
 # Run directories and manifests of the unified CLI (Phase 3, FR-304)
 /runs/
+
+# Claude Code worktrees of the desktop app (Phase 4, D-413)
+.claude/worktrees/

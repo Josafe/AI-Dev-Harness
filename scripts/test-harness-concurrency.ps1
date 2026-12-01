@@ -567,6 +567,34 @@ exit 3
         }
     }
 
+    Test-Case "AC-316 m-2 the lock is released when a run ends, not only when the process ends: after an in-process specify run of a name, a child process run on the same target and name, started while this process is still alive, is not refused (exit 0)" {
+        $target = New-Target
+        $child = $null
+        # This process keeps a second handle on the mutex of the name before the first run. A
+        # lock that a run does not release stays owned by this thread, and the kernel mutex
+        # stays alive even when the garbage collector finalizes the run's own, unreachable
+        # handle; without the keeper the outcome would depend on when the collector runs.
+        $keeper = New-Object System.Threading.Mutex -ArgumentList $false, (Get-HarnessArtifactMutexName -TargetPath $target -Name "demo")
+        try {
+            $first = Invoke-Cmd "specify" -Target $target
+            Assert-Protocol $first 0
+            Assert-True "the first run wrote demo.md" (Test-Path -LiteralPath (Join-Path $target ".ai-harness\specs\demo.md"))
+            # The family is removed so that the child does not meet artifact_exists; the lock
+            # key (target and name) is the same.
+            Remove-Item -LiteralPath (Join-Path $target ".ai-harness\specs") -Recurse -Force
+            $environment = @{ AI_HARNESS_TEST_RECORD_FILE = (Join-Path $tempRoot "record-m2-second.txt"); AI_HARNESS_TEST_SCENARIO = "reviewer=pass"; AI_HARNESS_TEST_TELEMETRY_FILE = $null }
+            $child = Start-Driver -Tag "m2-second" -Command "specify" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Task = $task; RunId = "b6-m2-second" }) -Stages $cliStages -Environment $environment
+            $second = Wait-Driver $child
+        }
+        finally {
+            Stop-Driver $child
+            $keeper.Dispose()
+        }
+        Assert-Protocol $second 0
+        Assert-Equal "second run status" "succeeded" $second.Manifest.status
+        Assert-True "demo.md written by the child" (Test-Path -LiteralPath (Join-Path $target ".ai-harness\specs\demo.md"))
+    }
+
     Test-Case "AC-316 a Global\ artifact mutex name the process may not open gives artifact_in_use (nothing touched); once it is gone the same command succeeds" {
         $target = New-Target
         $blocker = New-RefusedMutex (Get-HarnessArtifactMutexName -TargetPath $target -Name "refused")

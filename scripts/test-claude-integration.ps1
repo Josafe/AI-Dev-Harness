@@ -670,6 +670,9 @@ function Get-SkillBodyFindings {
     }
     $sentences = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
     if (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'directory' }).Count -eq 0) { $found.Add("skill lacks one sentence with 'harness root' and 'directory' (F-01)") }
+    # F-C1: a live run showed Claude proposing the harness root as the target, which the CLI refuses.
+    if (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'never a valid target' }).Count -eq 0) { $found.Add("skill lacks one sentence saying the harness root is never a valid target (F-C1)") }
+    if (@($sentences | Where-Object { $_ -match 'never propose one' }).Count -eq 0) { $found.Add("skill lacks the sentence 'never propose one' for a missing target (F-C1)") }
     if ($Text.Contains("scripts\harness.ps1")) { $found.Add("skill spells scripts\harness.ps1 with a backslash (CC-18)") }
 
     $readOnlySeen = 0
@@ -997,7 +1000,7 @@ Test-Case "AC-407 the skill has exactly eight steps in order, the phrases, the F
     Assert-NoFindings "skill body" (Get-SkillBodyFindings $skillParts.Text $settings)
 }
 
-Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a backslash spelling, another option order, a read-only line with a redirection, no run_in_background each fail" {
+Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a backslash spelling, another option order, a read-only line with a redirection, no run_in_background, the F-C1 target sentences removed each fail" {
     Assert-True "the skill was read" ($null -ne $skillParts)
     $t = $skillParts.Text -replace "\r\n", "`n"
     $swapped = (Set-Mutation (Set-Mutation (Set-Mutation $t "5. **Review.**" "5. **@@.**") "6. **Report.**" "6. **Review.**") "5. **@@.**" "5. **Report.**")
@@ -1011,6 +1014,8 @@ Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a
             @{ What = "option order"; Text = (Set-Mutation $t $statusLine ($statusLine.Replace("-NoProfile -ExecutionPolicy Bypass", "-ExecutionPolicy Bypass -NoProfile"))) },
             @{ What = "redirection"; Text = (Set-Mutation $t $statusLine "$statusLine > out.txt") },
             @{ What = "no run_in_background"; Text = $t.Replace("run_in_background", "background") },
+            @{ What = "F-C1 sentence 'never a valid target' removed"; Text = (Set-Mutation $t "is never a valid target" "is a valid target") },
+            @{ What = "F-C1 sentence 'never propose one' removed"; Text = (Set-Mutation $t "never propose one" "propose one") },
             @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
         if ($m.What -ceq "doctor -LoadCheck line") {
             # a -LoadCheck line is not read-only: it must not get allow, and it does not (no finding)

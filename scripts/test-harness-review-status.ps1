@@ -1063,6 +1063,33 @@ exit ([int]$result.exitCode)
         Assert-Equal "a finished run shows its recorded status" "succeeded" $finished.status
     }
 
+    Test-Case "AC-315 Edge Case: a running run whose start time cannot be read is running with liveness_unverified in the text and livenessUnverified true in -Json; a verified or finished run shows neither" {
+        $run = New-FinishedRun "b5-live-base"
+        $self = [System.Diagnostics.Process]::GetCurrentProcess()
+        $ownStart = $self.StartTime.ToUniversalTime()
+        $self.Dispose()
+        New-ManifestRun "b5-live-unreadable" (Get-EditedManifestText $run "b5-live-unreadable" "running" $PID (Get-HarnessUtcTimestamp -At $ownStart))
+        New-ManifestRun "b5-live-verified" (Get-EditedManifestText $run "b5-live-verified" "running" $PID (Get-HarnessUtcTimestamp -At $ownStart))
+        & {
+            # The same shadow as FR-309 in test-harness-manifest.ps1: the pid exists, its start time cannot be read.
+            function Get-HarnessProcessInfo { param([int]$ProcessId) return [pscustomobject]@{ Exists = $true; StartUtc = $null } }
+            $doc = (Invoke-Reader "status" @{ RunId = "b5-live-unreadable"; Json = $true }).Lines[0] | ConvertFrom-Json
+            Assert-Equal "unreadable: recordedStatus" "running" $doc.recordedStatus
+            Assert-Equal "unreadable: status" "running" $doc.status
+            Assert-True "unreadable: livenessUnverified (-Json)" ($doc.livenessUnverified -eq $true)
+            $text = Invoke-Reader "status" @{ RunId = "b5-live-unreadable" }
+            Assert-True "unreadable: text status line" ($text.Lines -ccontains "status: running")
+            Assert-True "unreadable: text liveness_unverified line" ($text.Lines -ccontains "liveness_unverified: true")
+        }
+        $verified = (Invoke-Reader "status" @{ RunId = "b5-live-verified"; Json = $true }).Lines[0] | ConvertFrom-Json
+        Assert-Equal "verified: status" "running" $verified.status
+        Assert-True "verified: livenessUnverified is false (-Json)" ($verified.livenessUnverified -eq $false)
+        $verifiedText = Invoke-Reader "status" @{ RunId = "b5-live-verified" }
+        Assert-True "verified: no liveness_unverified line" (@($verifiedText.Lines | Where-Object { $_ -like "liveness_unverified*" }).Count -eq 0)
+        $finished = (Invoke-Reader "status" @{ RunId = "b5-live-base"; Json = $true }).Lines[0] | ConvertFrom-Json
+        Assert-True "finished: livenessUnverified is false (-Json)" ($finished.livenessUnverified -eq $false)
+    }
+
     Test-Case "AC-315 list -Last 2 returns the two newest runs in order (newest first); -Last above the count returns all; list without -Last returns every run" {
         $run = New-FinishedRun "b5-seed"
         $base = [datetime]::UtcNow.AddHours(1)

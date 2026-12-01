@@ -134,7 +134,7 @@ A failure before the claim (a bad argument, a taken `-RunId`) prints only the `E
 
 ### `status` and `list`
 
-`status -RunId <id>` and `list [-Last N]` read the manifests and write nothing. A manifest that is recorded as `running` is reported as `abandoned` when its process no longer exists (or its start time differs by more than 2 seconds from the recorded one). A manifest that cannot be read or does not match the schema is listed as `unreadable` by `list` and is `manifest_invalid` for `status`. An unknown run id is `invalid_arguments`.
+`status -RunId <id>` and `list [-Last N]` read the manifests and write nothing. A manifest that is recorded as `running` is reported as `abandoned` when its process no longer exists (or its start time differs by more than 2 seconds from the recorded one). A manifest that cannot be read or does not match the schema is listed as `unreadable` by `list` and is `manifest_invalid` for `status`. If the start time of the recorded process cannot be read (another user's process), the run stays `running` and `status` prints `liveness_unverified: true` (`-Json`: `"livenessUnverified": true`). An unknown run id is `invalid_arguments`.
 
 ### Concurrent runs and the artifact lock
 

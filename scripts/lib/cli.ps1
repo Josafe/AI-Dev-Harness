@@ -2252,6 +2252,7 @@ function Invoke-HarnessCommandStatus {
                     workflow       = [string]$manifest.workflow
                     recordedStatus = $derived.recordedStatus
                     status         = $derived.status
+                    livenessUnverified = [bool]$derived.livenessUnverified
                     exitCode       = $manifest.exitCode
                     stages         = $stages
                     warnings       = @($manifest.warnings)
@@ -2264,6 +2265,8 @@ function Invoke-HarnessCommandStatus {
         Write-Output ('workflow: ' + [string]$manifest.workflow)
         Write-Output ('recordedStatus: ' + $derived.recordedStatus)
         Write-Output ('status: ' + $derived.status)
+        # Edge Case "start time unreadable": still running, but the pid could not be checked against the start time.
+        if ($derived.livenessUnverified) { Write-Output 'liveness_unverified: true' }
         $exitText = '-'
         if ($null -ne $manifest.exitCode) { $exitText = [string]$manifest.exitCode }
         Write-Output ('exitCode: ' + $exitText)

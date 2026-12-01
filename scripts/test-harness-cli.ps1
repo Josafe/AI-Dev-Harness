@@ -408,17 +408,19 @@ try {
         }
     }
 
-    # B4 implemented 'specify' (scripts\test-harness-e2e.ps1 covers it) and B5 review, revise, status, list (scripts\test-harness-review-status.ps1); the stubs that remain:
+    # B4 implemented 'specify' (scripts	est-harness-e2e.ps1 covers it), B5 review, revise, status, list (scripts	est-harness-review-status.ps1) and B8 scan and context (scripts	est-harness-scan-context.ps1 covers them in depth); here only that the valid option set reaches the handler.
     foreach ($case in @(
             @{ Label = "scan"; Args = (New-ArgumentList "scan" @("TargetPath")) },
             @{ Label = "context"; Args = (New-ArgumentList "context" @("TargetPath", "Include")) })) {
-        Test-Case "AC-301 a valid '$($case.Label)' reaches its handler in harness.ps1 (a stub until B8): exit 2, internal_error, no run" {
+        Test-Case "AC-301 a valid '$($case.Label)' reaches its handler in harness.ps1: RUN_ID first, MANIFEST last, one run, no 'not implemented'" {
             Clear-Runs
             $run = Invoke-Harness -Arguments $case.Args
-            Assert-Equal "exit code" 2 $run.ExitCode
-            Assert-Equal "output lines" 1 $run.Lines.Count
-            Assert-True "stub line ($($run.Lines[0]))" ($run.Lines[0].StartsWith("ERROR: internal_error:", [System.StringComparison]::Ordinal) -and $run.Lines[0].Contains("not implemented"))
-            Assert-NoRuns
+            Assert-True "first line RUN_ID ($($run.Lines[0]))" ($run.Lines[0].StartsWith("RUN_ID: ", [System.StringComparison]::Ordinal))
+            Assert-True "last line MANIFEST ($($run.Lines[$run.Lines.Count - 1]))" ($run.Lines[$run.Lines.Count - 1].StartsWith("MANIFEST: ", [System.StringComparison]::Ordinal))
+            Assert-True "no 'not implemented' line" (@($run.Lines | Where-Object { $_.Contains("not implemented") }).Count -eq 0)
+            $entries = @(Get-ChildItem -LiteralPath (Join-Path $harnessRoot "runs") -Force)
+            Assert-Equal "run directories" 1 $entries.Count
+            Clear-Runs
         }
     }
 

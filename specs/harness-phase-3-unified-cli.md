@@ -577,8 +577,9 @@ Inverse of the `Verifies:` lines above; the two must stay identical (the final Q
 | `tests/fixtures/`, `tests/mocks/` (new files); `.gitignore`, `README.md`, `specs/harness-phase-2-shared-engine.md` (modified); this spec, its notes, one report per package | Frozen baselines and mock stages; `runs/`, commands, exit codes; Phase 2 notes (FR-314, FR-317, DF-202, DF-203); traceability | FR-304, FR-308, FR-314, FR-317 |
 | `scripts/test-harness-review-status.ps1`, `scripts/test-harness-scan-context.ps1`, `scripts/test-harness-unattended.ps1`, `docs/phase3-context.md` (new) | New suites of B5, B8 and B9 (not named in the first rows above) and the Phase 3 context pack | FR-309, FR-313, FR-319, NFR-301, NFR-302, NFR-304 |
 | OQ-323 package (after the tag): `scripts/lib/agent-exec.ps1`, `tests/lib/engine-fake-host.ps1`, `scripts/test-engine-signals.ps1`, `test-harness-cli.ps1`, `test-harness-e2e.ps1`, `test-agent-prompts.ps1`, `test-agent-exec.ps1` (modified); `specs/harness-phase-2-shared-engine.md`, `docs/phase3-context.md`, this spec (modified); `docs/audits/2026-12-02-phase3-oq323-load-retry.md` (new) | Bounded retry of `model_load_failed` and its hint (`Get-AgentLoadRetrySchedule`, `Test-OllamaModelLoad -Sleep`); opt-in fake `Start-Sleep` of the fake host (`-FakeSleep`); updated and new cases; one pinned function list and the NFR-203 sleep count; notes | FR-317, FR-318 |
+| `docs/roadmap/modernization-roadmap.md` (modified after the tag by OQ-322, commit `893e0dc`, owner-approved) | XR-03, XR-04, XR-06 and Phase 3 AC-302 aligned with the built Phase 3; Phase 2 and 3 status | OQ-322 |
 
-Not modified: `validate-spec.ps1`, `build-context.ps1`, `benchmark-models.ps1`, `.ai/*`, `AGENTS.md`, `tests/golden/*`, Phase 0 to 2 fixtures, the roadmap (OQ-322), every other suite.
+Not modified: `validate-spec.ps1`, `build-context.ps1`, `benchmark-models.ps1`, `.ai/*`, `AGENTS.md`, `tests/golden/*`, Phase 0 to 2 fixtures, every other suite.
 
 ## Execution Order
 

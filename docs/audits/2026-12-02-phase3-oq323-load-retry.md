@@ -10,9 +10,9 @@
 - Unchanged: `http_5xx` and `transport_reset` keep `ollama.maxAttempts` / `retryBackoffSec`; every other category is not retried; exit codes, telemetry columns, manifest mapping and the manifest `retryable` flag are as before. `attempts` / `engineAttempts` show the real count (3). `OnRetry` prints "Retrying (attempt 2 of 3) after model_load_failed, waiting 5 s." and "... 3 of 3 ... 15 s.".
 - **Design choice (settled): constants in the engine**, as recommended: a pure function `Get-AgentLoadRetrySchedule` returns `{ maxAttempts = 3; delaysSec = @(5, 15) }`. No registry key, no schema change, one place to edit.
 
-**Commits** (on the branch, after `1f67897`): `c2e4fd6` feat(engine), `8e8e3d0` test(engine,cli), `0188ca4` docs(specs), then one commit with the NFR-203 static-check fix, the Affected Files row and this report.
+**Commits** (on the branch, after `1f67897`): `c2e4fd6` feat(engine), `8e8e3d0` test(engine,cli), `0188ca4` docs(specs), `8734904` NFR-203 static-check fix, Affected Files row and this report, then one commit for the AC-325 roadmap row (spec and test allowlist) and the final results.
 
-**Files.** `scripts/lib/agent-exec.ps1` (engine); `tests/lib/engine-fake-host.ps1` (opt-in fake `Start-Sleep`, `-FakeSleep`); `scripts/test-engine-signals.ps1`, `test-harness-cli.ps1`, `test-harness-e2e.ps1`, `test-agent-prompts.ps1`, `test-agent-exec.ps1` (tests); `specs/harness-phase-3-unified-cli.md`, `specs/harness-phase-2-shared-engine.md` (one note), `docs/phase3-context.md` (one line); this report.
+**Files.** `scripts/lib/agent-exec.ps1` (engine); `tests/lib/engine-fake-host.ps1` (opt-in fake `Start-Sleep`, `-FakeSleep`); `scripts/test-engine-signals.ps1`, `test-harness-cli.ps1`, `test-harness-e2e.ps1`, `test-agent-prompts.ps1`, `test-agent-exec.ps1`, `test-harness-unattended.ps1` (tests); `specs/harness-phase-3-unified-cli.md`, `specs/harness-phase-2-shared-engine.md` (one note), `docs/phase3-context.md` (one line); this report.
 
 **Tests (offline, fake host, no real sleep).**
 
@@ -25,7 +25,8 @@
 | `test-agent-prompts.ps1` | 27 PASS (pinned function list +1) |
 | First `test-all.ps1` | 27 PASS, 3 FAIL of 30 run, 1 skipped: (a) `test-agent-exec` NFR-203 counted 2 `Start-Sleep` (fixed, deliberate); (b) `test-engine-callsites-review-spec` 58/58 PASS but tripwire, because I wrote this report during the run (my error, no code issue); (c) `test-harness-unattended` AC-325, pre-existing on master, see below |
 | AC-323 name check `compare-engine-case-names.ps1 -RunSuites` | PASS, 170 of 170 (call-site suites untouched) |
-| Final `test-all.ps1` (re-run after the fix, tree idle) | TEST_ALL_RESULT |
+| Final `test-all.ps1` (re-run at `8734904`, tree idle) | 31 discovered, 30 run: 29 PASS, 1 FAIL (`test-harness-unattended.ps1`, only AC-325 on `docs/roadmap/modernization-roadmap.md`), 1 skipped (`test-spec-integration.ps1`, live); tripwire clean |
+| AC-325 fix verified alone (no third full run, orchestrator's instruction) | `test-harness-unattended.ps1`: 63 PASS, 0 FAIL (both AC-325 cases PASS); AC-323 name check: not re-run: the checker reads no spec and the three call-site suites are unchanged since its PASS (170 of 170) at `0188ca4` |
 
 **Mutations** (temporary edit of `agent-exec.ps1`, suite `test-engine-signals.ps1`, sha256 of the file checked after each revert: `a46a97ab0c5ffe0d...`).
 
@@ -44,7 +45,7 @@
 - A-2 The attempt number counts every attempt of one request. A mixed sequence (a plain 5xx, then load failures) stops at 3 in total; with `maxAttempts` above 3 a load failure at attempt 4 or later is not repeated, and the hint's "after 3 attempts" is then approximate. RECOMMENDATION: accept (rare, bounded).
 - A-3 In the load check only `model_load_failed` is repeated; a plain 5xx stays one attempt (as AC-333 had it).
 - Worst case is longer: for the 35b model, 3 loads of about 35 s plus 20 s of waits, about 2 minutes per call before the reboot hint. `doctor` prints nothing while it waits (no `OnRetry` there; JSON output must stay one line).
-- **Pre-existing failure, not from this package:** AC-325 (`test-harness-unattended.ps1`) fails because `git diff phase2-calibrated` lists `docs/roadmap/modernization-roadmap.md`, changed by the owner's OQ-322 commit `893e0dc` on master (`git diff --name-status phase2-calibrated 1f67897` shows it; Affected Files says the roadmap is not modified). Owner decision needed: allow the roadmap in AC-325 (one Affected Files row) or accept the failure. Not touched here.
+- **AC-325 (pre-existing on master, resolved here):** the full runs failed AC-325 because `git diff phase2-calibrated` lists `docs/roadmap/modernization-roadmap.md`, changed by the owner-approved OQ-322 commit `893e0dc` (`git diff --name-status phase2-calibrated 1f67897` shows it). On the orchestrator's instruction, Affected Files now lists the roadmap (changed by OQ-322 after the tag) and the "Not modified" line no longer names it. AC-325 does not read the spec: `test-harness-unattended.ps1` keeps a hard-coded copy of Affected Files (`$allowedPatterns`), so **that test file changed too** (one row, status `M`), in the same commit, to keep the two in sync. Verified by running that suite alone (table above), not by a third full run.
 - Not verified: anything against a real Ollama (the owner's live check below).
 
 ## 1. What the engine does now
@@ -72,6 +73,7 @@ The hint table holds the new text as a literal, like the other hints.
 | test-harness-e2e | AC-321 (OQ-323) runner CUDA error | 1 generate request | 3 requests, waits 5,15, `engineAttempts` 3, exit 2 |
 | test-harness-e2e | AC-310/AC-311 mapping of `model_load_failed` | hint "Restarting", "rebooting" | hint "after 3 attempts", "Rebooting" |
 | test-agent-prompts | NFR-203 function list | 14 functions | 15 (adds `Get-AgentLoadRetrySchedule`) |
+| test-harness-unattended | AC-325 `$allowedPatterns` (copy of Affected Files) | no roadmap row | `^docs/roadmap/modernization-roadmap\.md$`, status `M` (OQ-322, after the tag) |
 | test-agent-exec | NFR-203 static: one Invoke-RestMethod ... no sleep outside the default of -Sleep | 1 `Start-Sleep`, inside `Invoke-AgentModel` | 2, one inside `Invoke-AgentModel` and one inside `Test-OllamaModelLoad` (each the default of its `-Sleep`) |
 
 New cases: engine fail, fail, succeed; schedule independent of `ollama.maxAttempts` (1) plus the mixed sequence; load check fail, fail, succeed (library); doctor fail, fail, succeed (exit 0, 4 requests).

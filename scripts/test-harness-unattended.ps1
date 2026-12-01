@@ -609,6 +609,8 @@ try {
         @{ Pattern = '^specs/harness-phase-3-unified-cli\.md$'; Status = "AM" },
         @{ Pattern = '^docs/audits/[^/]*phase3[^/]*$'; Status = "AM" },
         @{ Pattern = '^docs/phase3-context\.md$'; Status = "AM" },
+        # OQ-322 (after the tag, commit 893e0dc): the roadmap row of Affected Files.
+        @{ Pattern = '^docs/roadmap/modernization-roadmap\.md$'; Status = "M" },
         @{ Pattern = '^scripts/(harness|specify|review-spec|revise-spec|run-agent|scan-repository)\.ps1$'; Status = "AM" },
         @{ Pattern = '^scripts/lib/(cli|workflow|manifest|agent-exec|telemetry)\.ps1$'; Status = "AM" },
         @{ Pattern = '^scripts/lib/run-manifest\.schema\.json$'; Status = "AM" },

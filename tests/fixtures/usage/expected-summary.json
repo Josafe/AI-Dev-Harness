@@ -1,0 +1,49 @@
+{
+  "_comment": "Hand-computed expected values for the fixtures in this folder and config.test.json (prices per million tokens: sonnet in 2, out 10, cache write 5m 2.5, 1h 4, cache read 0.2; opus exact in 10, out 50, read 1; local equivalent = sonnet in 2, out 10). Never produced by the script.",
+  "default": {
+    "range": {
+      "local": { "first": "2026-02-27T08:00:00Z", "last": "2026-03-02T12:00:00Z" },
+      "claude": { "first": "2026-03-01T10:00:00Z", "last": "2026-03-03T09:30:00Z" }
+    },
+    "versions": [ "1.0.0", "9.9.9" ],
+    "rows": {
+      "local|qwen2.5-coder:7b": { "calls": 1, "failed_calls": 0, "calls_without_counts": 0, "in": 100, "out": 50, "wall_ms": 1000, "cost": 0.0007 },
+      "local|qwen3.5:9b": { "calls": 4, "failed_calls": 0, "calls_without_counts": 1, "in": 3500, "out": 607, "wall_ms": 6600, "cost": 0.01307 },
+      "local|qwen3.6:35b": { "calls": 2, "failed_calls": 1, "calls_without_counts": 1, "in": 3000, "out": 500, "wall_ms": 4500, "cost": 0.011 },
+      "claude|claude-sonnet-test": { "calls": 7, "in": 195, "cache_write_5m": 1400, "cache_write_1h": 1500, "cache_read": 2600, "out": 155, "thinking": 20, "cost": 0.01196 },
+      "claude|claude-opus-test": { "calls": 2, "in": 201, "cache_write_5m": 0, "cache_write_1h": 0, "cache_read": 4000, "out": 101, "thinking": 20, "cost": 0.01106 },
+      "claude|claude-unknown-9": { "calls": 1, "in": 1000, "cache_write_5m": 0, "cache_write_1h": 0, "cache_read": 0, "out": 500, "thinking": 0, "cost": null },
+      "claude|claude-nullprice-1": { "calls": 1, "in": 1000, "cache_write_5m": 0, "cache_write_1h": 0, "cache_read": 0, "out": 100, "thinking": 0, "cost": null }
+    },
+    "totals": {
+      "local": { "calls": 7, "failed_calls": 1, "calls_without_counts": 2, "in": 6600, "out": 1157, "wall_ms": 12100, "equivalent": 0.02477, "rows_left_out": 0 },
+      "claude": { "calls": 11, "in": 2396, "cache_write_5m": 1400, "cache_write_1h": 1500, "cache_read": 6600, "out": 856, "thinking": 40, "in_all": 11896, "cost": 0.02302, "rows_left_out": 2 }
+    },
+    "shares": { "out_share": 57.5, "cost_share": 51.8, "all_tokens_share": 37.8 },
+    "counters": {
+      "local": { "files_read": 2, "records_counted": 7, "failed_calls": 1, "calls_without_counts": 2, "skipped_lines": 2, "excluded_records": 1, "no_call_records": 1, "duplicates_dropped": 2 },
+      "claude": { "files_read": 4, "records_counted": 11, "duplicates_dropped": 5, "snapshots_replaced": 1, "records_with_missing_fields": 1, "cache_write_unsplit_records": 1, "skipped_lines": 1, "skipped_synthetic_or_zero": 2, "records_without_version": 1, "lines_over_limit": 0 }
+    },
+    "warning_counts": {
+      "local_log_missing": 1, "local_models_excluded": 1, "duplicates_dropped": 1, "skipped_lines": 1,
+      "records_with_missing_fields": 1, "cache_write_unsplit": 1, "price_missing": 2, "unknown_version": 1
+    }
+  },
+  "include_other_project": {
+    "range": { "claude": { "first": "2026-03-01T10:00:00Z", "last": "2026-03-04T00:00:00Z" } },
+    "rows": {
+      "claude|claude-sonnet-test": { "calls": 8, "in": 1195, "cache_write_5m": 1400, "cache_write_1h": 1500, "cache_read": 2600, "out": 1155, "thinking": 20, "cost": 0.02396 }
+    },
+    "totals": {
+      "claude": { "calls": 12, "in": 3396, "cache_write_5m": 1400, "cache_write_1h": 1500, "cache_read": 6600, "out": 1856, "thinking": 40, "in_all": 12896, "cost": 0.03502, "rows_left_out": 2 }
+    },
+    "shares": { "out_share": 38.4, "cost_share": 41.4, "all_tokens_share": 34.5 },
+    "counters": { "claude": { "files_read": 5, "records_counted": 12 } }
+  },
+  "share_cases": {
+    "no_local_calls": { "out_share": 0.0, "cost_share": 0.0, "all_tokens_share": 0.0 },
+    "no_claude_rows": { "out_share": 100.0, "cost_share": 100.0, "all_tokens_share": 100.0 },
+    "neither": { "out_share": null, "cost_share": null, "all_tokens_share": null },
+    "unknown_cost": { "out_share": 57.5, "cost_share": null, "all_tokens_share": 37.8 }
+  }
+}

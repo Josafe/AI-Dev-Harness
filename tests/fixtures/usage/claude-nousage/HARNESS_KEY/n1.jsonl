@@ -1,0 +1,2 @@
+{"type":"assistant","uuid":"u-n1","timestamp":"2026-03-01T10:00:00.000Z","sessionId":"s-nousage","version":"7.7.7","message":{"id":"msg_n1","model":"claude-sonnet-test","role":"assistant","content":[{"type":"text","text":"SENTINEL-CONTENT the usage object moved elsewhere"}],"tokens":{"in":5,"out":5}}}
+{"type":"assistant","uuid":"u-n2","timestamp":"2026-03-01T10:01:00.000Z","sessionId":"s-nousage","version":"7.7.7","message":{"id":"msg_n2","model":"claude-sonnet-test","role":"assistant","content":[],"tokens":{"in":6,"out":6}}}

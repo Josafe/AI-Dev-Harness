@@ -1,0 +1,17 @@
+{
+  "prices": {
+    "source_url": "https://example.invalid/test-pricing",
+    "retrieved": "2026-01-01",
+    "currency": "USD",
+    "models": [
+      { "match": "claude-opus-*", "input": 99, "output": 99, "cache_write_5m": 99, "cache_write_1h": 99, "cache_read": 99 },
+      { "match": "claude-opus-test", "input": 10, "output": 50, "cache_write_5m": 12.5, "cache_write_1h": 20, "cache_read": 1 },
+      { "match": "claude-sonnet-*", "input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": 0.2 },
+      { "match": "claude-nullprice-*", "input": 1, "output": null, "cache_write_5m": null, "cache_write_1h": null, "cache_read": null }
+    ]
+  },
+  "referenceModel": "claude-sonnet-ref",
+  "excludeKeys": [ "C--fake-excluded" ],
+  "excludeLocalModels": [ "synthetic-test" ],
+  "knownVersions": [ "1.0.0" ]
+}

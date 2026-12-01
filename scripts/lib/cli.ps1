@@ -747,9 +747,11 @@ function Get-HarnessCliSpecFamily {
 
 # -Overwrite (FR-319): moves each file to -Destination (runs\<id>\replaced\), copy then
 # delete when the volumes differ. Returns { name, path, sha256 } per moved file (path is
-# the new location). Throws on an I/O failure (the caller reports internal_error).
+# the new location). Throws on an I/O failure (the caller reports internal_error). m-5:
+# -OnMoved (a script block) is called with each record as soon as its move is complete, so
+# that a failure mid-way still lets the caller list the files that already moved.
 function Move-HarnessCliSpecFamily {
-    param([Parameter(Mandatory = $true)][string[]]$Files, [Parameter(Mandatory = $true)][string]$Destination)
+    param([Parameter(Mandatory = $true)][string[]]$Files, [Parameter(Mandatory = $true)][string]$Destination, [AllowNull()][scriptblock]$OnMoved = $null)
 
     [void][System.IO.Directory]::CreateDirectory($Destination)
     $moved = New-Object 'System.Collections.Generic.List[object]'
@@ -762,7 +764,9 @@ function Move-HarnessCliSpecFamily {
             [System.IO.File]::Copy($file, $to, $false)
             [System.IO.File]::Delete($file)
         }
-        $moved.Add([pscustomobject][ordered]@{ name = $leaf; path = $to; sha256 = (Get-HarnessFileSha256 -Path $to) })
+        $record = [pscustomobject][ordered]@{ name = $leaf; path = $to; sha256 = (Get-HarnessFileSha256 -Path $to) }
+        $moved.Add($record)
+        if ($null -ne $OnMoved) { & $OnMoved $record }
     }
     return @($moved.ToArray())
 }
@@ -1840,9 +1844,10 @@ function Invoke-HarnessCliSpecifyRun {
             return
         }
         $replacedDirectory = Join-Path $Run.RunPath 'replaced'
-        foreach ($moved in @(Move-HarnessCliSpecFamily -Files $family -Destination $replacedDirectory)) {
-            $Run.Replaced.Add([ordered]@{ role = 'replaced'; root = 'run'; path = ('replaced\' + $moved.name); sha256 = [string]$moved.sha256; trust = 'untrusted-draft' })
-        }
+        # m-5: each file is listed as replaced as soon as it has moved, so a failure mid-way
+        # still lists what moved (the final manifest of the internal error holds it).
+        $listMoved = { param($moved) $Run.Replaced.Add([ordered]@{ role = 'replaced'; root = 'run'; path = ('replaced\' + $moved.name); sha256 = [string]$moved.sha256; trust = 'untrusted-draft' }) }.GetNewClosure()
+        [void](Move-HarnessCliSpecFamily -Files $family -Destination $replacedDirectory -OnMoved $listMoved)
         Save-HarnessCliRun -Run $Run
     }
 
@@ -2119,9 +2124,8 @@ function Invoke-HarnessCliSingleRun {
             Stop-HarnessCliSpecifyRun -Run $Run -Category 'artifact_exists' -Message ("The output file '" + $leaf + "' already exists in <target>\.ai-harness\specs; use -Overwrite to replace it.")
             return
         }
-        foreach ($moved in @(Move-HarnessCliSpecFamily -Files @($outputFile) -Destination (Join-Path $Run.RunPath 'replaced'))) {
-            $Run.Replaced.Add([ordered]@{ role = 'replaced'; root = 'run'; path = ('replaced\' + $moved.name); sha256 = [string]$moved.sha256; trust = 'untrusted-draft' })
-        }
+        $listMoved = { param($moved) $Run.Replaced.Add([ordered]@{ role = 'replaced'; root = 'run'; path = ('replaced\' + $moved.name); sha256 = [string]$moved.sha256; trust = 'untrusted-draft' }) }.GetNewClosure()
+        [void](Move-HarnessCliSpecFamily -Files @($outputFile) -Destination (Join-Path $Run.RunPath 'replaced') -OnMoved $listMoved)
         Save-HarnessCliRun -Run $Run
     }
 

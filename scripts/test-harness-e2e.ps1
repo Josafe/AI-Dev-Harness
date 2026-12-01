@@ -1067,6 +1067,32 @@ exit ([int]$result.exitCode)
         Assert-ArtifactHashes $run
     }
 
+    Test-Case "AC-328 m-5 -Overwrite whose second move fails (that file is open without sharing): exit 2 internal_error; the file that moved is in replaced\ and listed as a replaced artifact with its SHA-256; the three others stay in the specs folder; no stage ran" {
+        $target = New-Target
+        $specs = Get-SpecDirectory $target
+        [void][System.IO.Directory]::CreateDirectory($specs)
+        $family = @("demo.md", "demo.review.md", "demo.revised-v1.md", "demo.revised-v2.review.md")
+        $hashes = @{}
+        foreach ($leaf in $family) { [System.IO.File]::WriteAllText((Join-Path $specs $leaf), "old $leaf", $utf8NoBom); $hashes[$leaf] = Get-Sha (Join-Path $specs $leaf) }
+        # The family is moved in ordinal order: demo.md moves, demo.review.md cannot.
+        $hold = New-Object System.IO.FileStream -ArgumentList (Join-Path $specs "demo.review.md"), ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::ReadWrite), ([System.IO.FileShare]::None)
+        try { $run = Invoke-Specify -Target $target -Options @{ Overwrite = $true } -Scenario "reviewer=pass" -Stages $scenarioStages }
+        finally { $hold.Dispose() }
+        Assert-Protocol $run 2 "internal_error"
+        Assert-Equal "stage calls" 0 $run.Record.Count
+        $replaced = Join-Path (Join-Path $runsDirectory $run.RunId) "replaced"
+        Assert-Equal "replaced folder" "demo.md" (@(Get-ChildItem -LiteralPath $replaced -Force | ForEach-Object { $_.Name }) -join "|")
+        $listed = @($run.Manifest.artifacts | Where-Object { $_.role -ceq "replaced" })
+        Assert-Equal "replaced artifacts" 1 $listed.Count
+        Assert-Equal "path" "replaced\demo.md" $listed[0].path
+        Assert-Equal "root" "run" $listed[0].root
+        Assert-Equal "sha256" $hashes["demo.md"] $listed[0].sha256
+        Assert-Equal "bytes in replaced" $hashes["demo.md"] (Get-Sha (Join-Path $replaced "demo.md"))
+        Assert-Equal "specs now" "demo.review.md|demo.revised-v1.md|demo.revised-v2.review.md" (@(Get-ChildItem -LiteralPath $specs -Force | ForEach-Object { $_.Name } | Sort-Object) -join "|")
+        foreach ($leaf in @("demo.review.md", "demo.revised-v1.md", "demo.revised-v2.review.md")) { Assert-Equal "bytes of $leaf" $hashes[$leaf] (Get-Sha (Join-Path $specs $leaf)) }
+        Assert-ArtifactHashes $run
+    }
+
     foreach ($level in @(".ai-harness", ".ai-harness\specs")) {
         Test-Case "AC-328 a junction as '$level' exits 2 invalid_arguments; nothing is written through it and no run exists" {
             $target = New-Target

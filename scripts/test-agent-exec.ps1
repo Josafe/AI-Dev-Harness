@@ -2248,14 +2248,19 @@ public class HarnessEndlessResponse : WebResponse
             Assert-Equal "calls to $name" 0 @($commands | Where-Object { [string]$_.GetCommandName() -ieq $name }).Count
         }
         $sleeps = @($commands | Where-Object { @("Start-Sleep", "sleep") -contains [string]$_.GetCommandName() })
-        Assert-Equal "Start-Sleep calls" 1 $sleeps.Count
-        $sleepInside = $false
-        $parent = $sleeps[0].Parent
-        while ($null -ne $parent) {
-            if ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $parent.Name -ceq "Invoke-AgentModel") { $sleepInside = $true }
-            $parent = $parent.Parent
-        }
-        Assert-True "the only Start-Sleep is the default of -Sleep in Invoke-AgentModel" $sleepInside
+        # OQ-323: Test-OllamaModelLoad has its own -Sleep for the bounded load retry, so
+        # the library holds two defaults: one per function, nowhere else.
+        Assert-Equal "Start-Sleep calls" 2 $sleeps.Count
+        $owners = @(foreach ($sleep in $sleeps) {
+                $owner = ""
+                $parent = $sleep.Parent
+                while ($null -ne $parent) {
+                    if ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $owner = $parent.Name; break }
+                    $parent = $parent.Parent
+                }
+                $owner
+            })
+        Assert-Equal "the Start-Sleep calls are the defaults of -Sleep in Test-OllamaModelLoad and Invoke-AgentModel" "Invoke-AgentModel,Test-OllamaModelLoad" ((@($owners) | Sort-Object) -join ",")
     }
 
     Test-Case "FR-204 static: the Invoke-RestMethod call takes only the splatted hashtable, whose members are Uri, Method, TimeoutSec, ContentType and Body (no -ErrorAction, -Headers or other parameter)" {

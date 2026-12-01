@@ -461,7 +461,7 @@ Verifies: NFR-301, NFR-303.
 
 Verifies: NFR-304.
 
-`git diff --name-status phase2-calibrated` of the final tree lists only the files of "Affected Files" and `docs/audits/*phase3*`; none of `.ai\`, `AGENTS.md`, `tests\golden\` or a Phase 0 to 2 fixture; the case counts of the unchanged suites equal their Phase 2 counts.
+`git diff --name-status phase2-calibrated phase3-done` (the two tags; until Phase 4 D-409 it compared the working tree with `phase2-calibrated`) lists only the files of "Affected Files" and `docs/audits/*phase3*`; none of `.ai\`, `AGENTS.md`, `tests\golden\` or a Phase 0 to 2 fixture; the case counts of the unchanged suites equal their Phase 2 counts.
 
 ### AC-326 - Unattended behavior
 

@@ -2,7 +2,8 @@
 .SYNOPSIS
     Offline suite for the last package of Phase 3 (B9): AC-306 (write boundaries of every
     command), AC-326 (unattended behavior), AC-324 (static scan of the four CLI files and
-    of the new suites) and AC-325 (footprint of the whole phase against phase2-calibrated).
+    of the new suites) and AC-325 (footprint of the whole phase: phase2-calibrated to
+    phase3-done, Phase 4 D-409).
 
 .DESCRIPTION
     One temporary harness from the engine fake host (tests\lib\engine-fake-host.ps1, its
@@ -21,9 +22,10 @@
         for the NFR-301 commands (the scan itself is proven on constructs it must find),
         JSON depth, and .Exception.Message in an assertion of a new suite; every .ps1
         under scripts\ and tests\ parses;
-      - AC-325: git diff --name-status phase2-calibrated lists only the files of "Affected
-        Files" and docs\audits\*phase3* (skipped, and reported as SKIPPED_TESTS, where git
-        or the tag is absent).
+      - AC-325: git diff --name-status phase2-calibrated phase3-done (the two tags, not the
+        working tree: Phase 4 D-409) lists only the files of "Affected Files" and
+        docs\audits\*phase3* (skipped, and reported as SKIPPED_TESTS, where git or a tag
+        is absent).
     No Ollama, no network. PATH is one empty folder for the children. Expected values are
     literals worked out from the spec, or hashes from Get-FileHash.
 #>
@@ -598,7 +600,7 @@ try {
     # -----------------------------------------------------------------------
 
     Write-Host ""
-    Write-Host "=== AC-325: git diff --name-status phase2-calibrated ===" -ForegroundColor Cyan
+    Write-Host "=== AC-325: git diff --name-status phase2-calibrated phase3-done ===" -ForegroundColor Cyan
 
     # The files of "Affected Files" (spec) and the Phase 3 notes; a pattern with a status
     # restriction lists the statuses allowed.
@@ -652,17 +654,22 @@ try {
         }
     }
 
-    Test-Case "AC-325 git diff --name-status phase2-calibrated lists only the files of Affected Files and docs\audits\*phase3*, none of .ai\, AGENTS.md, tests\golden\ or a Phase 0 to 2 fixture or mock (skipped without git or the tag)" {
+    # Phase 4 D-409: the two Phase 3 tags, not the working tree, so later phases' files are
+    # not in this diff; the allowlist is unchanged.
+    Test-Case "AC-325 git diff --name-status phase2-calibrated phase3-done lists only the files of Affected Files and docs\audits\*phase3*, none of .ai\, AGENTS.md, tests\golden\ or a Phase 0 to 2 fixture or mock (skipped without git or a tag)" {
         $lines = $null
         if ($null -ne $gitExe) {
-            $tag = & $gitExe -C $root --no-optional-locks rev-parse --verify --quiet "refs/tags/phase2-calibrated" 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$tag)) {
-                $lines = @(& $gitExe -C $root --no-optional-locks diff --name-status "phase2-calibrated" 2>$null)
+            $tagFrom = & $gitExe -C $root --no-optional-locks rev-parse --verify --quiet "refs/tags/phase2-calibrated" 2>$null
+            $fromFound = ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$tagFrom))
+            $tagTo = & $gitExe -C $root --no-optional-locks rev-parse --verify --quiet "refs/tags/phase3-done" 2>$null
+            $toFound = ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$tagTo))
+            if ($fromFound -and $toFound) {
+                $lines = @(& $gitExe -C $root --no-optional-locks diff --name-status "refs/tags/phase2-calibrated" "refs/tags/phase3-done" 2>$null)
                 if ($LASTEXITCODE -ne 0) { $lines = $null }
             }
         }
         if ($null -eq $lines) {
-            Write-Host "       [SKIP] git or the tag phase2-calibrated is not available: AC-325 was not verified" -ForegroundColor Yellow
+            Write-Host "       [SKIP] git or the tag phase2-calibrated or phase3-done is not available: AC-325 was not verified" -ForegroundColor Yellow
             $script:skippedAc325 = $true
             return
         }

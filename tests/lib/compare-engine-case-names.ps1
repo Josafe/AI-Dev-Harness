@@ -85,7 +85,14 @@ foreach ($name in $reference) {
     if ($seen.ContainsKey($name)) { $problems.Add("fixture: duplicated name: $name") }
     $seen[$name] = $true
 }
-$referenceGuards = @($reference | Where-Object { $_.StartsWith("guard ", [System.StringComparison]::Ordinal) })
+# The guard 4 proof names the number of scripts copied into the temporary harness, which
+# grows with scripts\lib (Phase 3 B1 to B3). That one number is replaced by a placeholder
+# on both sides; every other name is compared exactly.
+function ConvertTo-GuardKey {
+    param([string]$Name)
+    return [regex]::Replace($Name, '\A(guard 4: no other HTTP route in the )[0-9]+( copied scripts;)', '${1}<N>${2}')
+}
+$referenceGuards = @($reference | Where-Object { $_.StartsWith("guard ", [System.StringComparison]::Ordinal) } | ForEach-Object { ConvertTo-GuardKey $_ })
 $referenceCases = @($reference | Where-Object { -not $_.StartsWith("guard ", [System.StringComparison]::Ordinal) })
 
 # --- the logs ---
@@ -103,7 +110,7 @@ foreach ($suite in $logs.Keys) {
     if ($null -eq $passedLine) { $problems.Add("${suite}: no 'Passed: n' line") }
     elseif ([int]($passedLine -replace '^Passed: ', '') -ne $pass.Count) { $problems.Add("${suite}: '$passedLine' but $($pass.Count) [PASS] lines") }
 
-    $guards = @($pass | Where-Object { $_.StartsWith("guard ", [System.StringComparison]::Ordinal) })
+    $guards = @($pass | Where-Object { $_.StartsWith("guard ", [System.StringComparison]::Ordinal) } | ForEach-Object { ConvertTo-GuardKey $_ })
     foreach ($guard in $referenceGuards) {
         $times = @($guards | Where-Object { $_ -ceq $guard }).Count
         if ($times -ne 1) { $problems.Add("${suite}: guard proof printed $times times (must be once): $guard") }

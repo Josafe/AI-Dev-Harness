@@ -53,6 +53,8 @@ foreach ($path in @(
         (Join-Path $mocksDirectory "cli-runner.ps1"),
         (Join-Path $mocksDirectory "cli-reviewer.ps1"),
         (Join-Path $mocksDirectory "cli-reviser.ps1"),
+        (Join-Path $mocksDirectory "cli-scan.ps1"),
+        (Join-Path $mocksDirectory "cli-context.ps1"),
         (Join-Path $mocksDirectory "cli-stage-extras.ps1"))) {
     if (-not (Test-Path -LiteralPath $path)) { throw "Required path not found: $path" }
 }
@@ -143,6 +145,8 @@ try {
         validator = (Join-Path $mocksDirectory "scenario-validator.ps1")
         reviewer  = (Join-Path $mocksDirectory "cli-reviewer.ps1")
         reviser   = (Join-Path $mocksDirectory "cli-reviser.ps1")
+        scan      = (Join-Path $mocksDirectory "cli-scan.ps1")
+        context   = (Join-Path $mocksDirectory "cli-context.ps1")
     }
     $familyTexts = [ordered]@{
         "demo.md"                   = $validSpecText
@@ -439,14 +443,14 @@ try {
         }
     }
 
-    Test-Case "FR-313 -Include is still refused until B8 (exit 2, no run, no stage call); a context file passed to the parser as an option is not an option" {
+    Test-Case "FR-313 -Include is no longer refused (B8): it starts a run whose scan and context stages come first (a file that is not in the empty target's scan is context_invalid before any agent stage); a context file passed to the parser as an option is not an option" {
         $runsBefore = 0
         if (Test-Path -LiteralPath $runsDirectory) { $runsBefore = @(Get-ChildItem -LiteralPath $runsDirectory -Directory -Force).Count }
         $run = Invoke-Cmd "specify" -Target (New-Target) -Options @{ Include = "a.md" }
-        Assert-Equal "exit" 2 $run.ExitCode
-        Assert-Equal "stage calls" 0 $run.Record.Count
+        Assert-Protocol $run 2 "context_invalid"
+        Assert-Equal "stage calls" "scan context" ((@($run.Record | ForEach-Object { $_.Split('|')[0] })) -join " ")
         $runsAfter = @(Get-ChildItem -LiteralPath $runsDirectory -Directory -Force).Count
-        Assert-Equal "runs" $runsBefore $runsAfter
+        Assert-Equal "runs" ($runsBefore + 1) $runsAfter
         $parsed = ConvertFrom-HarnessCliArguments -Arguments @("specify", "-TargetPath", (New-Target), "-Name", "demo", "-Task", "t", "-ContextFile", "x.md")
         Assert-True "-ContextFile is not an option of the CLI" (-not $parsed.ok)
     }

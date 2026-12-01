@@ -1378,14 +1378,15 @@ function Find-HarnessCliStage {
 # FR-313 (B7): the repository context of a run. Called after the artifact lock is held and
 # before the workflow (B6 lock order), so a run refused with artifact_in_use touches
 # nothing. $Context.ContextFile is the file to use: B7 takes it from -ContextFile of
-# Invoke-HarnessCli (the seam for tests); B8 fills it from the scan and context stages
-# of -Include. The bytes are copied to runs\<id>\inputs\context.txt (the file the stages
+# Invoke-HarnessCli (the seam for tests); B8 fills it (and $Context.ContextFiles, the
+# per-file records of manifest.context.files) from the scan and context stages of
+# -Include (Invoke-HarnessCliContextStage). The bytes are copied to runs\<id>\inputs\context.txt (the file the stages
 # get), hashed there, and the run records $Run.ContextFile and $Run.ContextSha256: every
 # agent stage that begins gets contextSha256 (Invoke-HarnessCliSpecifyEvent) and the
 # workflow gets -ContextFile. Without a context file nothing is written or passed. A
 # missing, unreadable or blank file is context_invalid before any model call; the other
-# guards (extensions, sizes, sensitive names, scan membership) are B8. Returns $false
-# when the run was completed here.
+# guards (extensions, sizes, sensitive names, scan membership) are those of
+# build-context.ps1 in the context stage. Returns $false when the run was completed here.
 function Initialize-HarnessCliRunContext {
     param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)]$Context)
 
@@ -1408,11 +1409,16 @@ function Initialize-HarnessCliRunContext {
     $inputs = Join-Path $Run.RunPath 'inputs'
     [void][System.IO.Directory]::CreateDirectory($inputs)
     $destination = Join-Path $inputs 'context.txt'
-    [System.IO.File]::Copy($source, $destination, $true)
+    # B8: the context stage of -Include already wrote runs\<id>\inputs\context.txt.
+    if (-not [string]::Equals([System.IO.Path]::GetFullPath($source), [System.IO.Path]::GetFullPath($destination), [System.StringComparison]::OrdinalIgnoreCase)) {
+        [System.IO.File]::Copy($source, $destination, $true)
+    }
     $sha = Get-HarnessFileSha256 -Path $destination
     $Run.ContextFile = $destination
     $Run.ContextSha256 = $sha
-    $Run.Manifest.context = [ordered]@{ file = 'inputs\context.txt'; sha256 = $sha; chars = [int]$text.Length; files = @() }
+    $files = @()
+    if ($null -ne $Context.ContextFiles) { $files = @($Context.ContextFiles) }
+    $Run.Manifest.context = [ordered]@{ file = 'inputs\context.txt'; sha256 = $sha; chars = [int]$text.Length; files = $files }
     Save-HarnessCliRun -Run $Run
     return $true
 }
@@ -1696,6 +1702,13 @@ function Invoke-HarnessCliSpecifyRun {
         revision     = $null
         overrides    = [ordered]@{ model = $modelOverride; profile = $profileOverride }
     }
+    # FR-313 (B8): -Include plans the scan and context stages first (they run before any
+    # model call, the load check included).
+    if ($Options.Contains('Include')) {
+        $manifest.request.include = @(Get-HarnessCliIncludeEntries -Include ([string]$Options['Include']))
+        $Run.Stages.Add((New-HarnessCliStage -Id 'scan' -Kind 'deterministic'))
+        $Run.Stages.Add((New-HarnessCliStage -Id 'context' -Kind 'deterministic'))
+    }
     $Run.Manifest = $manifest
     if ($Options.Contains('LoadCheck')) { $Run.Stages.Add((New-HarnessCliStage -Id 'load-check' -Kind 'deterministic')) }
     $Run.Stages.Add((New-HarnessCliStage -Id 'spec-generate' -Kind 'agent' -Agent 'spec'))
@@ -1736,7 +1749,14 @@ function Invoke-HarnessCliSpecifyRun {
         }
     }
 
-    # FR-313: the repository context, after the lock and before any artifact is moved.
+    # FR-313: with -Include the scan and context stages run first (after the lock, before any
+    # model call); a rejection is context_invalid and ends the run here. Then the repository
+    # context, after the lock and before any artifact is moved.
+    if ($Options.Contains('Include')) {
+        $includeOutcome = @{}
+        Invoke-HarnessCliIncludeStages -Run $Run -Context $Context -Include ([string]$Options['Include']) -Outcome $includeOutcome
+        if (-not $includeOutcome.ok) { return }
+    }
     if (-not (Initialize-HarnessCliRunContext -Run $Run -Context $Context)) { return }
 
     # FR-319: the family of the name is refused, or moved to runs\<id>\replaced\ first.
@@ -1832,11 +1852,6 @@ function Invoke-HarnessCommandSpecify {
     $targetPath = [string]$Options['TargetPath']
 
     # Before the claim: one ERROR line, exit 2, nothing written (FR-308).
-    if ($Options.Contains('Include')) {
-        Write-HarnessCliError -Token 'internal_error' -Text "'-Include' (repository context, B8) is not implemented in this build."
-        $Context.ExitCode = 2
-        return
-    }
     $unsafe = Test-HarnessCliArtifactDirectory -TargetPath $targetPath
     if ($null -ne $unsafe) {
         Write-HarnessCliError -Token 'invalid_arguments' -Text $unsafe
@@ -2308,19 +2323,217 @@ function Invoke-HarnessCommandList {
 }
 
 # ---------------------------------------------------------------------------
-# Stubs: the commands whose logic belongs to later packages (B8 scan, context). They accept
-# the validated options and do nothing else.
+# Handlers: scan and context, and the -Include stages of specify (B8; FR-313, AC-319,
+# AC-320, RN-11)
+#
+#   'scan' runs scan-repository.ps1 on the target into runs\<id>\inputs\scan.json;
+#   'context' runs it and then build-context.ps1 (its default limits, 24000 characters
+#   and 20000 bytes per file, and all of its guards) into runs\<id>\inputs\context.txt.
+#   Both write only under runs\<id>\, have their own manifest stages (scan, context) and
+#   never take the artifact lock (RN-11). 'specify -Include' runs the same two stages
+#   after its lock and before any model call (Invoke-HarnessCliSpecifyRun), then passes
+#   the file on through Initialize-HarnessCliRunContext. A rejection of the include list
+#   is context_invalid: stage 'context' failed, every later stage skipped.
 # ---------------------------------------------------------------------------
 
-function Write-HarnessCliNotImplemented {
-    param([string]$Command, $Context)
+# The entries of an -Include value: one string, split at each comma, nothing trimmed or
+# dropped, so an empty entry stays visible (FR-313).
+function Get-HarnessCliIncludeEntries {
+    param([AllowNull()][string]$Include)
 
-    Write-HarnessCliError -Token 'internal_error' -Text ("the command '" + $Command + "' is not implemented in this build.")
-    $Context.ExitCode = 2
+    if ($null -eq $Include) { return @() }
+    return @($Include.Split(','))
 }
 
-function Invoke-HarnessCommandScan { param($Command, $Options, $Context) Write-HarnessCliNotImplemented -Command $Command -Context $Context }
-function Invoke-HarnessCommandContext { param($Command, $Options, $Context) Write-HarnessCliNotImplemented -Command $Command -Context $Context }
+# Ends a run whose stage failed: the stage keeps the message as its reason and error, the
+# run is failed (exit 2) with the same error, the stages after it are skipped.
+function Stop-HarnessCliStageRun {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)][string]$StageId, [Parameter(Mandatory = $true)][string]$Category, [AllowNull()][string]$Message)
+
+    $runError = New-HarnessCliError -Category $Category -Message $Message
+    $stage = Find-HarnessCliStage -Run $Run -Id $StageId
+    if ($null -ne $stage) {
+        $stage.reason = [string]$runError.message
+        $stage.error = $runError
+    }
+    Complete-HarnessCliSpecifyRun -Run $Run -Status 'failed' -ExitCode 2 -RunError $runError
+}
+
+# The scan stage and, unless -ScanOnly, the context stage of a run (planned stages 'scan'
+# and 'context' of $Run.Stages). -Outcome.ok is $true when both succeeded. Otherwise the
+# run was completed here: a failed scan is stage_failed, a rejected include list is
+# context_invalid (the stage's own guard message), exit 2, later stages skipped. On
+# success $Context.ContextFile is runs\<id>\inputs\context.txt and $Context.ContextFiles
+# the per-file records (path, sha256, sizeBytes) computed here, not by the scripts.
+function Invoke-HarnessCliIncludeStages {
+    param(
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)]$Context,
+        [AllowNull()][string]$Include = $null,
+        [switch]$ScanOnly,
+        [Parameter(Mandatory = $true)][hashtable]$Outcome
+    )
+
+    $Outcome.ok = $false
+    $inputs = Join-Path $Run.RunPath 'inputs'
+    [void][System.IO.Directory]::CreateDirectory($inputs)
+    $scanFile = Join-Path $inputs 'scan.json'
+    $contextPath = Join-Path $inputs 'context.txt'
+    # The hook finds the run through the call stack ($Run of this function, dynamic scope), as
+    # the hooks of the workflows do; a closure would not see the functions of this file when
+    # harness.ps1 dot-sources it inside its own script scope.
+    $hook = { param($EventName, $Data) Invoke-HarnessCliSpecifyEvent -Run $Run -EventName $EventName -Data $Data }
+    $scripts = $Context.StageScripts
+
+    $state = @{}
+    Invoke-HarnessFileStage -Id 'scan' -Script ([string]$scripts['scan']) -Arguments @{ RootPath = [string]$Run.TargetPath; OutputFile = $scanFile } -OutputPath $scanFile -Hook $hook -State $state
+    if ($state.hookFailed) { throw ("internal_error: the stage hook failed at " + [string]$state.hookEvent + " of stage 'scan'.") }
+    if ($state.status -cne 'succeeded') {
+        $detail = [string]$state.message
+        if ($state.threw -and $null -ne $state.stageError) { $detail = $detail + ' ' + [string]$state.stageError.Exception.Message }
+        Stop-HarnessCliStageRun -Run $Run -StageId 'scan' -Category 'stage_failed' -Message $detail
+        return
+    }
+    if ($ScanOnly) { $Outcome.ok = $true; return }
+
+    # The include list: an empty entry is refused here (the context stage fails without a
+    # call); every other rule is a guard of build-context.ps1.
+    $entries = @(Get-HarnessCliIncludeEntries -Include $Include)
+    $emptyEntries = 0
+    foreach ($entry in $entries) { if ([string]::IsNullOrWhiteSpace([string]$entry)) { $emptyEntries++ } }
+    if ($emptyEntries -gt 0 -or $entries.Count -eq 0) {
+        $message = '-Include has an empty entry: a path is required between commas, and a path cannot contain a comma.'
+        Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_begin' -Data @{ id = 'context'; kind = 'deterministic'; agent = $null; attempt = 1 }
+        Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_end' -Data @{ id = 'context'; status = 'failed'; exitCode = $null; outputPath = $null; verdict = $null; reason = $message }
+        Stop-HarnessCliStageRun -Run $Run -StageId 'context' -Category 'context_invalid' -Message $message
+        return
+    }
+
+    $state = @{}
+    Invoke-HarnessFileStage -Id 'context' -Script ([string]$scripts['context']) -Arguments @{ ManifestFile = $scanFile; Include = [string[]]$entries; OutputFile = $contextPath } -OutputPath $contextPath -Hook $hook -State $state
+    if ($state.hookFailed) { throw ("internal_error: the stage hook failed at " + [string]$state.hookEvent + " of stage 'context'.") }
+    if ($state.status -cne 'succeeded') {
+        $detail = [string]$state.message
+        if ($state.threw -and $null -ne $state.stageError) { $detail = [string]$state.stageError.Exception.Message }
+        Stop-HarnessCliStageRun -Run $Run -StageId 'context' -Category 'context_invalid' -Message $detail
+        return
+    }
+
+    $records = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($entry in $entries) {
+        $relative = ([string]$entry).Replace('\', '/')
+        $absolute = Join-Path ([string]$Run.TargetPath) ($relative.Replace('/', '\'))
+        $length = (New-Object System.IO.FileInfo($absolute)).Length
+        $records.Add([ordered]@{ path = $relative; sha256 = (Get-HarnessFileSha256 -Path $absolute); sizeBytes = [long]$length })
+    }
+    $Context.ContextFile = $contextPath
+    $Context.ContextFiles = @($records.ToArray())
+    $Outcome.ok = $true
+}
+
+# The run of 'scan' or 'context' after the claim. Fills $Run.ExitCode and $Run.Error.
+function Invoke-HarnessCliScanRun {
+    param(
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)]$Options,
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)][string]$Command
+    )
+
+    $manifest = New-HarnessCliManifest -RunId $Run.RunId -Workflow $Command -HarnessRoot $Run.Root -TargetPath $Run.TargetPath -Warnings @($Run.Warnings)
+    $include = $null
+    if ($Command -ceq 'context') {
+        $include = [string]$Options['Include']
+        $manifest.request.include = @(Get-HarnessCliIncludeEntries -Include $include)
+    }
+    $Run.Manifest = $manifest
+    $Run.Stages.Add((New-HarnessCliStage -Id 'scan' -Kind 'deterministic'))
+    if ($Command -ceq 'context') { $Run.Stages.Add((New-HarnessCliStage -Id 'context' -Kind 'deterministic')) }
+    Save-HarnessCliRun -Run $Run
+
+    $outcome = @{}
+    if ($Command -ceq 'context') { Invoke-HarnessCliIncludeStages -Run $Run -Context $Context -Include $include -Outcome $outcome }
+    else { Invoke-HarnessCliIncludeStages -Run $Run -Context $Context -ScanOnly -Outcome $outcome }
+    if (-not $outcome.ok) { return }
+
+    if ($Command -ceq 'context') {
+        $contextPath = [string]$Context.ContextFile
+        $text = Read-HarnessTextFile -Path $contextPath
+        $Run.Manifest.context = [ordered]@{ file = 'inputs\context.txt'; sha256 = (Get-HarnessFileSha256 -Path $contextPath); chars = [int]$text.Length; files = @($Context.ContextFiles) }
+    }
+    Complete-HarnessCliSpecifyRun -Run $Run -Status 'succeeded' -ExitCode 0 -RunError $null
+}
+
+# The handler of scan and context: the protocol of specify (RUN_ID first, ERROR then
+# MANIFEST last, AI_HARNESS_RUN_ID set and restored) around Invoke-HarnessCliScanRun,
+# without the artifact lock: the commands write only under runs\<id>\ (RN-11).
+function Invoke-HarnessCliScanCommand {
+    param($Command, $Options, $Context)
+
+    $root = [string]$Context.HarnessRoot
+    $targetPath = [string]$Options['TargetPath']
+    $runIdArgument = $null
+    if ($Options.Contains('RunId')) { $runIdArgument = [string]$Options['RunId'] }
+    $previousRunId = $env:AI_HARNESS_RUN_ID
+    $claim = $null
+    try { $claim = New-HarnessRunClaim -HarnessRoot $root -RunId $runIdArgument -EnvRunId $previousRunId }
+    catch {
+        $message = [string]$_.Exception.Message
+        if ($message.StartsWith('invalid_arguments:', [System.StringComparison]::Ordinal)) { Write-HarnessCliError -Token 'invalid_arguments' -Text (Get-HarnessCliTokenText -Message $message -Token 'invalid_arguments') }
+        else { Write-HarnessCliError -Token 'internal_error' -Text (Get-HarnessCliTokenText -Message $message -Token 'internal_error') }
+        $Context.ExitCode = 2
+        return
+    }
+    Write-Output ('RUN_ID: ' + $claim.RunId)
+
+    $scanRun = @{
+        Root             = $root
+        RunId            = [string]$claim.RunId
+        RunPath          = [string]$claim.RunPath
+        ManifestPath     = [string]$claim.ManifestPath
+        TargetPath       = $targetPath
+        Warnings         = @($claim.Warnings)
+        Manifest         = $null
+        Stages           = (New-Object 'System.Collections.Generic.List[object]')
+        Replaced         = (New-Object 'System.Collections.Generic.List[object]')
+        Current          = $null
+        CurrentTelemetry = $null
+        Clock            = $null
+        ExternalHook     = $Context.Hook
+        ExitCode         = 2
+        Error            = $null
+        ContextFile      = $null
+        ContextSha256    = $null
+    }
+    try {
+        $env:AI_HARNESS_RUN_ID = $claim.RunId
+        Invoke-HarnessCliScanRun -Run $scanRun -Options $Options -Context $Context -Command $Command
+    }
+    catch {
+        $internal = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message)
+        $scanRun.ExitCode = 2
+        $scanRun.Error = $internal
+        if ($null -ne $scanRun.Manifest) {
+            try { Complete-HarnessCliSpecifyRun -Run $scanRun -Status 'failed' -ExitCode 2 -RunError $internal }
+            catch { $scanRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
+        }
+    }
+    finally {
+        $env:AI_HARNESS_RUN_ID = $previousRunId
+    }
+
+    if ($scanRun.ExitCode -ne 0) {
+        $category = 'internal_error'
+        $text = 'The run failed.'
+        if ($null -ne $scanRun.Error) { $category = [string]$scanRun.Error.category; $text = [string]$scanRun.Error.message }
+        Write-HarnessCliError -Token $category -Text $text
+    }
+    Write-Output ('MANIFEST: ' + $claim.ManifestPath)
+    $Context.ExitCode = [int]$scanRun.ExitCode
+}
+
+function Invoke-HarnessCommandScan { param($Command, $Options, $Context) Invoke-HarnessCliScanCommand -Command $Command -Options $Options -Context $Context }
+function Invoke-HarnessCommandContext { param($Command, $Options, $Context) Invoke-HarnessCliScanCommand -Command $Command -Options $Options -Context $Context }
 
 # ---------------------------------------------------------------------------
 # The entry point

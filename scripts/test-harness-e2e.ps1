@@ -46,6 +46,8 @@ foreach ($path in @(
         (Join-Path $mocksDirectory "cli-runner.ps1"),
         (Join-Path $mocksDirectory "cli-reviewer.ps1"),
         (Join-Path $mocksDirectory "cli-reviser.ps1"),
+        (Join-Path $mocksDirectory "cli-scan.ps1"),
+        (Join-Path $mocksDirectory "cli-context.ps1"),
         (Join-Path $mocksDirectory "cli-stage-extras.ps1"))) {
     if (-not (Test-Path -LiteralPath $path)) { throw "Required path not found: $path" }
 }
@@ -88,6 +90,8 @@ try {
         validator = (Join-Path $mocksDirectory "scenario-validator.ps1")
         reviewer  = (Join-Path $mocksDirectory "cli-reviewer.ps1")
         reviser   = (Join-Path $mocksDirectory "cli-reviser.ps1")
+        scan      = (Join-Path $mocksDirectory "cli-scan.ps1")
+        context   = (Join-Path $mocksDirectory "cli-context.ps1")
     }
 
     # Every manifest text the suite sees (finals and snapshots), for the AC-307 value sets.
@@ -988,13 +992,13 @@ exit ([int]$result.exitCode)
     # Value sets, -Include, the in-process guard
     # -----------------------------------------------------------------------
 
-    Test-Case "B4 -Include is refused before the claim (B8 implements it): one ERROR line, exit 2, no run" {
+    Test-Case "B8 -Include is no longer refused before the claim: a run exists, the scan stage ran and the context stage rejected the file that is not in the empty target's scan (exit 2 context_invalid), and no agent stage was called" {
         $before = Get-RunCount
         $run = Invoke-Specify -Options @{ Include = "a.md" } -Scenario "reviewer=pass"
         Assert-Equal "exit" 2 $run.ExitCode
-        Assert-Equal "lines" 1 $run.Lines.Count
-        Assert-True "ERROR line" ($run.Lines[0].StartsWith("ERROR: ", [System.StringComparison]::Ordinal))
-        Assert-Equal "runs" $before (Get-RunCount)
+        Assert-Equal "runs" ($before + 1) (Get-RunCount)
+        Assert-Equal "manifest error category" "context_invalid" $run.Manifest.error.category
+        Assert-Equal "stage calls" "scan context" ((@($run.Record | ForEach-Object { $_.Split('|')[0] })) -join " ")
     }
 
     Test-Case "AC-307 every run, stage and trust value in every manifest and checkpoint of this suite is in the set the CLI writes" {

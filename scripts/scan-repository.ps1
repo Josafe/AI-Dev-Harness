@@ -19,6 +19,15 @@ $rootFullPath = (Resolve-Path -LiteralPath $RootPath).Path
 $rootFullPath = [System.IO.Path]::GetFullPath($rootFullPath)
 $rootPrefix = $rootFullPath.TrimEnd('\') + '\'
 
+# Phase 3 FR-313: a target that equals or contains the harness root is refused, so the
+# harness's own runs\ folder is never scanned. The harness root is the parent of the
+# folder this script lives in.
+$harnessRootFullPath = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+$harnessRootPrefix = $harnessRootFullPath.TrimEnd('\') + '\'
+if ($harnessRootPrefix.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Repository directory must not be the harness root or contain it: $RootPath"
+}
+
 $outputFullPath = [System.IO.Path]::GetFullPath($OutputFile)
 $outputDirectory = Split-Path -Parent $outputFullPath
 
@@ -87,6 +96,13 @@ while ($directoryStack.Count -gt 0) {
         if ($item.PSIsContainer) {
 
             if ($excludedDirectories -contains $item.Name) {
+                continue
+            }
+
+            # Phase 3 FR-313: the top-level .ai-harness\ (the harness's own output folder
+            # of a target) is not part of the repository inventory.
+            if ([string]::Equals($item.Name, '.ai-harness', [System.StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($currentDirectory, $rootFullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
                 continue
             }
 

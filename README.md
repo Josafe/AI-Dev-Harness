@@ -197,7 +197,13 @@ Each command rule exists for the Bash tool and for the PowerShell tool.
 
 The ask rules give a prompt only in permission mode `default`; in `auto` a classifier decides and no prompt appears. Workflow runs that need the prompts must use `default` (CLI: `--permission-mode default`; desktop app: the mode picker).
 
-`doctor -LoadCheck` prompts, because it loads models. A command with a redirection, `$(...)` or `;` gets no allow. Deny rules are a second line of defense, not a boundary: the text of `CLAUDE.md` and of the skill is the first.
+`doctor -LoadCheck` prompts, because it loads models. Deny rules are a second line of defense, not a boundary: the text of `CLAUDE.md` and of the skill is the first.
+
+What is known about the allow rules, by source (Claude Code 2.1.333; details in the Phase 4 spec, CC-09, CC-10 and the follow-up report `docs/audits/2026-12-02-phase4-followups.md`):
+
+* **Observed live:** a read-only command with a redirection (`> out.txt`) prompts; `$(...)` in an argument prompts in the Bash tool; in the PowerShell tool every `powershell.exe ... harness.ps1` command prompts, even an allowed one, because a nested PowerShell process cannot be validated. So run harness commands with the Bash tool when it is available (QA-07).
+* **Documented:** a compound command is split on `;` and `|`, and every part must be allowed.
+* **Everything else** (for example a backtick) is only the offline checker's conservative model: it never gives allow to a command with `>`, `<`, `$(`, `@(`, a backtick or `;`.
 
 ### Labels and "verified"
 

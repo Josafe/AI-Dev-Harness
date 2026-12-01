@@ -1,7 +1,7 @@
 # Specification
 
 **Title:** Harness modernization, Phase 4: Claude Code integration (`CLAUDE.md`, the `/harness` skill, the read-only `harness-reviewer` subagent, project permission settings)
-**Status:** Revision 2 (2026-12-02), owner decisions D-401 to D-415; ready for implementation. Revision 1 notes: `docs/audits/2026-12-02-phase4-spec-rev1-notes.md`; independent review: `docs/audits/2026-12-02-phase4-spec-review.md` (findings F-01 to F-13, applied here). OQ-416 is decided by D-416 (the owner accepted the recommendation, 2026-12-02). Package A is implemented (report `docs/audits/2026-12-02-phase4-a.md`); the CC table was re-checked for it (AC-403).
+**Status:** Revision 2 (2026-12-02), owner decisions D-401 to D-415; ready for implementation. Revision 1 notes: `docs/audits/2026-12-02-phase4-spec-rev1-notes.md`; independent review: `docs/audits/2026-12-02-phase4-spec-review.md` (findings F-01 to F-13, applied here). OQ-416 is decided by D-416 (the owner accepted the recommendation, 2026-12-02). Package A is implemented (report `docs/audits/2026-12-02-phase4-a.md`); the CC table was re-checked for it (AC-403). Package B is implemented (report `docs/audits/2026-12-02-phase4-b.md`).
 **Applies to:** AI-Dev-Harness master `fbcafd2` (the tag `phase3-done` is an ancestor; the follow-ups OQ-322, OQ-323 and OQ-315 to OQ-318 are merged). The owner sets the tag `phase4-base` on `fbcafd2` (D-409).
 **IDs:** `FR-4nn`, `NFR-4nn`, `AC-4nn`, `D-4nn` (owner decisions; D-4nn decides OQ-4nn of the same number), `OQ-4nn`, `RK-4nn`, `A-4nn`. FR-401 to FR-406 and AC-401 to AC-403 keep the numbers of roadmap Phase 4. XR-nn, O-nn, R-nn and "roadmap FR-4nn" are `docs/roadmap/modernization-roadmap.md`; "Phase 3 FR-3nn" is `specs/harness-phase-3-unified-cli.md`; "CC-nn" is a row of the table "Claude Code mechanisms" in Context; "F-nn" is a finding of the review.
 
@@ -361,11 +361,11 @@ Inverse of the `Verifies:` lines; the two must stay identical.
 |---|---|---|
 | `CLAUDE.md` (new; done, package A) | Orchestrator rules, CLI summary, labels, the D-416 rule | FR-401, FR-407 |
 | `.claude/settings.json` (new; done, package A) | allow, ask, deny | FR-404 |
-| `.claude/skills/harness/SKILL.md` (new) | The eight steps | FR-402, FR-407 |
-| `.claude/agents/harness-reviewer.md` (new) | Read-only reviewer | FR-403 |
-| `scripts/test-claude-integration.ps1` (new; package A: AC-401 settings and `CLAUDE.md` part, AC-405, AC-406, AC-408, AC-410; package B adds the rest) | Offline checker | FR-409 |
+| `.claude/skills/harness/SKILL.md` (new; done, package B) | The eight steps | FR-402, FR-407 |
+| `.claude/agents/harness-reviewer.md` (new; done, package B) | Read-only reviewer | FR-403 |
+| `scripts/test-claude-integration.ps1` (new; package A: AC-401 settings and `CLAUDE.md` part, AC-405, AC-406, AC-408, AC-410; package B: AC-401 rest, AC-404, AC-407, AC-408 for the skill and subagent, AC-411, and an ordinal BOM comparison in the AC-408 helper) | Offline checker | FR-409 |
 | `scripts/test-harness-unattended.ps1`, `specs/harness-phase-3-unified-cli.md` (modified, D-409, applied with this revision) | AC-325 compares the two Phase 3 tags; its AC text | FR-409 |
-| `README.md` (modified) | Section "Claude Code" | FR-408 |
+| `README.md` (modified; done, package B) | Section "Claude Code" | FR-408 |
 | `.gitignore` (modified, D-413; done, package A) | `.claude/worktrees/` | NFR-402 |
 | This spec (package A: D-416, OQ-416, the CC table of AC-403, this table), `docs/audits/*phase4*` (the notes, the review, one report per package `docs/audits/<date>-phase4-<pkg>.md`) | Traceability | all |
 
@@ -447,7 +447,8 @@ OQ-401 to OQ-415 are decided (section "Owner decisions"); their text is kept for
 
 ## Not Verified
 
-- Package A is implemented and run offline (report `docs/audits/2026-12-02-phase4-a.md`): `CLAUDE.md`, `.claude/settings.json`, `.gitignore`, and the checker's AC-401 (settings and `CLAUDE.md` part), AC-405, AC-406, AC-408 and AC-410. FR-402, FR-403, FR-405, FR-408, AC-401 (rest), AC-404, AC-407 and AC-411 are package B; AC-402 and AC-409 are package C. The D-409 change to AC-325 was run.
+- Package A is implemented and run offline (report `docs/audits/2026-12-02-phase4-a.md`): `CLAUDE.md`, `.claude/settings.json`, `.gitignore`, and the checker's AC-401 (settings and `CLAUDE.md` part), AC-405, AC-406, AC-408 and AC-410. The D-409 change to AC-325 was run.
+- Package B is implemented and run offline (report `docs/audits/2026-12-02-phase4-b.md`): the skill, the subagent, the README section, and the checker's AC-401 (rest), AC-404, AC-407, AC-408 (skill, subagent) and AC-411. The checker proves the files' text and frontmatter only: that Claude Code loads the skill and subagent, enforces the subagent's `tools`, honors `disallowed-tools` (written as a YAML list) and that Claude follows the eight steps are not verified; AC-402 and AC-409 (package C) check them in real sessions. A documentation agent re-read `skills.md` and `sub-agents.md` on 2026-12-01 for CC-02, CC-03, CC-05 and CC-06 (no disagreement with the spec; answers partly model summaries).
 - The CC table was gathered by documentation agents from the pages named, not by a live Claude Code session. AC-403 (package A, 2026-12-01) re-read every row against the docs of Claude Code 2.1.333; the local CLI is 2.1.329; the desktop app version was not recorded; the worktrees page was not read.
 - Whether the PowerShell tool and the Bash tool spell the CLI command identically in practice (CC-18); how an allow rule treats redirection or `$(...)` (CC-09).
 - Everything about the desktop app beyond what `desktop.md` states (A-405).

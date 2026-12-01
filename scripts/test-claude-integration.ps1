@@ -215,7 +215,11 @@ function ConvertTo-PathRegex {
     param([string]$Pattern)
     $p = $Pattern.Trim().Replace("\", "/")
     $anchored = $false
-    if ($p.StartsWith("//")) { $anchored = $true }
+    if ($p.StartsWith("//")) {
+        # "//" is the file system root (every drive); "//**/x" therefore matches x anywhere.
+        $p = $p.Substring(2)
+        $anchored = -not $p.StartsWith("**/")
+    }
     elseif ($p.StartsWith("~/")) { $anchored = $true }
     elseif ($p.StartsWith("/")) { $anchored = $true; $p = $p.Substring(1) }
     elseif ($p.StartsWith("./")) { $anchored = $true; $p = $p.Substring(2) }
@@ -331,6 +335,7 @@ foreach ($tool in @("Bash", "PowerShell")) {
     foreach ($c in $expectedAskCommands) { $expectedAsk += "$tool($c)" }
 }
 foreach ($p in $expectedDenyPatterns) { $expectedDeny += "Read(**/$p)" }
+foreach ($p in $expectedDenyPatterns) { $expectedDeny += "Read(//**/$p)" }   # CC-12: reaches a target outside the cwd
 $expectedDeny += "Edit(/runs/**)"
 $expectedDeny += "Edit(/logs/**)"
 
@@ -389,7 +394,8 @@ $commandSamples = @(
 $readSamples = @(
     ".env", "config/.env.local", "a/b/server.pem", "x.key", ".env.production", "k.pem", "k.key", ".credentials.json",
     "k.p12", "k.pfx", "k.ppk", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "credentials", "credentials.json",
-    "secrets", "secrets.yml", ".npmrc", ".pypirc", ".netrc", "deep/dir/.netrc", "a\b\.env"
+    "secrets", "secrets.yml", ".npmrc", ".pypirc", ".netrc", "deep/dir/.netrc", "a\b\.env",
+    "D:\other\target\.env", "C:/Users/x/.ssh/id_rsa", "/home/x/proj/secrets.json"
 )
 $readNotDenied = @("README.md", "scripts/harness.ps1", "src/environment.ts", "docs/keyboard.txt", "docs/credentials-guide.md", "specs/secrets-policy.md")
 $editSamples = @(
@@ -691,7 +697,7 @@ Test-Case "AC-405 the structure: only FR-404 keys, allow, ask and deny equal the
     Assert-NoFindings "structure" (Get-SettingsFindings $settings)
     Assert-Equal "allow count" 20 @($settings.permissions.allow).Count
     Assert-Equal "ask count" 24 @($settings.permissions.ask).Count
-    Assert-Equal "deny count" 18 @($settings.permissions.deny).Count
+    Assert-Equal "deny count" 34 @($settings.permissions.deny).Count
 }
 
 Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 'specify *' fails it too (both tools)" {
@@ -712,9 +718,14 @@ Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 's
 
 Test-Case "AC-405 mutations: a removed deny pattern, an extra editing allow, a missing twin, a git commit rule and a defaultMode key each fail" {
     $m = New-SettingsClone
-    $m.permissions.deny = @($m.permissions.deny | Where-Object { $_ -cne "Read(**/.netrc)" })
+    $m.permissions.deny = @($m.permissions.deny | Where-Object { $_ -cne "Read(**/.netrc)" -and $_ -cne "Read(//**/.netrc)" })
     Assert-HasFindings "removed deny pattern, table" (Get-DecisionFindings $m)
     Assert-HasFindings "removed deny pattern, structure" (Get-SettingsFindings $m)
+
+    # one of the two spellings alone is still denied by the other, so only the structure sees it
+    $m = New-SettingsClone
+    $m.permissions.deny = @($m.permissions.deny | Where-Object { $_ -cne "Read(//**/.netrc)" })
+    Assert-HasFindings "removed //**/ form, structure" (Get-SettingsFindings $m)
 
     $m = New-SettingsClone
     $m.permissions.allow = @($m.permissions.allow) + "Edit(specs/**)"

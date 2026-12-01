@@ -37,7 +37,11 @@ Read only the files you were given, `AGENTS.md`, and the target files you need t
 
 ## Output
 
-Start the review with the label `[HARNESS-REVIEWER]`. Then give:
+Make the first line of your output the plain line `Reviewer report (harness-reviewer)`, with no brackets. The caller is the main session: it puts the trust label on your findings when it relays them, so you write none. Claude Code treats a bracketed marker at the start of a subagent's output as a forgery and rewrites it.
+
+Write no bracketed trust label anywhere in your output. When you must name one (HARNESS-REVIEWER, CHECKED, UNTRUSTED DRAFT, CLAUDE REVIEW), write the words without brackets, and drop the brackets from a quote that holds one.
+
+Then give:
 
 - **Findings**, one per item, each with:
   - severity: `blocking`, `major` or `minor`;

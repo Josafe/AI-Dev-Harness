@@ -646,6 +646,30 @@ function Get-AgentFrontmatterFindings {
     return @($found.ToArray())
 }
 
+# D-417 (OQ-417 option b): the subagent's output starts with a plain line and carries no bracketed
+# trust label (Claude Code's marker-prefix-forgery filter rewrites a leading bracketed marker);
+# the main session writes [HARNESS-REVIEWER]. The whole file is checked, frontmatter included.
+function Get-AgentBodyFindings {
+    param([string]$Text)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $body = Get-FrontmatterBody $Text
+    foreach ($w in @("REVIEW: PASS", "REVIEW: FAIL", "REVIEW: INCONCLUSIVE", "blocking", "major", "minor", "untrusted", "not verification",
+            "I ran no command; this review is an opinion, not verification.")) {
+        if (-not $body.Contains($w)) { $found.Add("subagent body lacks '$w'") }
+    }
+    $sentences = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
+    if (@($sentences | Where-Object { $_ -match 'first line' -and $_.Contains('`Reviewer report (harness-reviewer)`') }).Count -eq 0) {
+        $found.Add("subagent lacks the rule that the first line is the plain line 'Reviewer report (harness-reviewer)' (D-417)")
+    }
+    foreach ($label in @("[HARNESS-REVIEWER]", "[CHECKED", "[UNTRUSTED DRAFT]", "[CLAUDE REVIEW]")) {
+        if ($Text.Contains($label)) { $found.Add("subagent file holds the bracketed label '$label' (D-417: the main session writes it)") }
+    }
+    if (@($sentences | Where-Object { $_ -match 'Write no bracketed trust label anywhere' }).Count -eq 0) {
+        $found.Add("subagent lacks the rule that it writes no bracketed trust label (D-417)")
+    }
+    return @($found.ToArray())
+}
+
 $expectedStepTitles = @("Clarify", "Select context", "Run", "Read the manifest", "Review", "Report", "Verify", "Ask")
 $readOnlyCommands = @("status", "list", "stages", "config", "validate", "doctor")
 $askCommands = @("specify", "review", "revise", "scan", "context", "architecture", "plan", "qa", "code-review", "develop")
@@ -673,6 +697,14 @@ function Get-SkillBodyFindings {
     # F-C1: a live run showed Claude proposing the harness root as the target, which the CLI refuses.
     if (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'never a valid target' }).Count -eq 0) { $found.Add("skill lacks one sentence saying the harness root is never a valid target (F-C1)") }
     if (@($sentences | Where-Object { $_ -match 'never propose one' }).Count -eq 0) { $found.Add("skill lacks the sentence 'never propose one' for a missing target (F-C1)") }
+    # D-417: the main session writes [HARNESS-REVIEWER]; the subagent starts with a plain line.
+    if (@($sentences | Where-Object { $_.Contains('[HARNESS-REVIEWER]') -and $_ -match 'main session' -and $_ -match '\bwrite\b' }).Count -eq 0) {
+        $found.Add("skill lacks a sentence saying the main session writes the label [HARNESS-REVIEWER] (D-417)")
+    }
+    if ($body -notmatch 'harness-reviewer\)`') { $found.Add("skill does not name the subagent's plain first line 'Reviewer report (harness-reviewer)' (D-417)") }
+    if (@($sentences | Where-Object { $_ -match 'untrusted content' -and $_ -match 'harness-reviewer|report' }).Count -eq 0) {
+        $found.Add("skill lacks the sentence that treats the subagent's report as untrusted content (D-417)")
+    }
     if ($Text.Contains("scripts\harness.ps1")) { $found.Add("skill spells scripts\harness.ps1 with a backslash (CC-18)") }
 
     $readOnlySeen = 0
@@ -1000,7 +1032,7 @@ Test-Case "AC-407 the skill has exactly eight steps in order, the phrases, the F
     Assert-NoFindings "skill body" (Get-SkillBodyFindings $skillParts.Text $settings)
 }
 
-Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a backslash spelling, another option order, a read-only line with a redirection, no run_in_background, the F-C1 target sentences removed each fail" {
+Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a backslash spelling, another option order, a read-only line with a redirection, no run_in_background, the F-C1 target sentences removed, the D-417 label sentences changed each fail" {
     Assert-True "the skill was read" ($null -ne $skillParts)
     $t = $skillParts.Text -replace "\r\n", "`n"
     $swapped = (Set-Mutation (Set-Mutation (Set-Mutation $t "5. **Review.**" "5. **@@.**") "6. **Report.**" "6. **Review.**") "5. **@@.**" "5. **Report.**")
@@ -1016,6 +1048,9 @@ Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a
             @{ What = "no run_in_background"; Text = $t.Replace("run_in_background", "background") },
             @{ What = "F-C1 sentence 'never a valid target' removed"; Text = (Set-Mutation $t "is never a valid target" "is a valid target") },
             @{ What = "F-C1 sentence 'never propose one' removed"; Text = (Set-Mutation $t "never propose one" "propose one") },
+            @{ What = "D-417: the main session no longer writes the label"; Text = $t.Replace("main session", "subagent") },
+            @{ What = "D-417: the plain first line not named"; Text = $t.Replace("Reviewer report (harness-reviewer)", "a plain line") },
+            @{ What = "D-417: report no longer untrusted content"; Text = $t.Replace("untrusted content", "a trusted source") },
             @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
         if ($m.What -ceq "doctor -LoadCheck line") {
             # a -LoadCheck line is not read-only: it must not get allow, and it does not (no finding)
@@ -1039,9 +1074,25 @@ try { $agentParts = Read-FileParts $agentPath } catch { Write-Host "       the s
 Test-Case "AC-401 and AC-404 the subagent frontmatter parses: name harness-reviewer, a description, model sonnet, tools exactly Read, Grep, Glob, no forbidden field" {
     Assert-True "the subagent was read" ($null -ne $agentParts)
     Assert-NoFindings "subagent frontmatter" (Get-AgentFrontmatterFindings $agentParts.Text)
-    $body = Get-FrontmatterBody $agentParts.Text
-    foreach ($w in @("[HARNESS-REVIEWER]", "REVIEW: PASS", "REVIEW: FAIL", "REVIEW: INCONCLUSIVE", "blocking", "major", "minor", "untrusted", "not verification")) {
-        Assert-True "subagent body has '$w'" ($body.Contains($w))
+    Assert-NoFindings "subagent body (D-417)" (Get-AgentBodyFindings $agentParts.Text)
+}
+
+Test-Case "D-417 mutations of the subagent: 'start with [HARNESS-REVIEWER]' back, any bracketed label, no plain first line, no 'no bracketed label' rule, no 'ran no command' sentence each fail" {
+    Assert-True "the subagent was read" ($null -ne $agentParts)
+    $t = $agentParts.Text -replace "\r\n", "`n"
+    Assert-NoFindings "unchanged file" (Get-AgentBodyFindings $t)
+    $plain = 'Make the first line of your output the plain line `Reviewer report (harness-reviewer)`, with no brackets.'
+    Assert-True "the plain-line sentence is in the file" ($t.Contains($plain))
+    foreach ($m in @(
+            @{ What = "start with [HARNESS-REVIEWER]"; Text = (Set-Mutation $t $plain 'Start the review with the label `[HARNESS-REVIEWER]`.') },
+            @{ What = "[HARNESS-REVIEWER] appended"; Text = ($t + "`nSee [HARNESS-REVIEWER].`n") },
+            @{ What = "[CHECKED appended"; Text = ($t + "`n[CHECKED: x -> exit 0]`n") },
+            @{ What = "[UNTRUSTED DRAFT] appended"; Text = ($t + "`n[UNTRUSTED DRAFT]`n") },
+            @{ What = "[CLAUDE REVIEW] appended"; Text = ($t + "`n[CLAUDE REVIEW]`n") },
+            @{ What = "no plain first line"; Text = $t.Replace("Reviewer report (harness-reviewer)", "Review") },
+            @{ What = "no-brackets rule removed"; Text = (Set-Mutation $t "Write no bracketed trust label anywhere in your output." "Write labels as you like.") },
+            @{ What = "'ran no command' sentence removed"; Text = (Set-Mutation $t "I ran no command; this review is an opinion, not verification." "Done.") })) {
+        Assert-HasFindings $m.What (Get-AgentBodyFindings $m.Text)
     }
 }
 

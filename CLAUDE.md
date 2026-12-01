@@ -21,6 +21,8 @@ Only one spelling is used and allowed by `.claude/settings.json` (forward slashe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 <command> [options]
 ```
 
+Run harness commands with the **Bash tool** when it is available: the allow rules take effect only there, and through the PowerShell tool every such command prompts, because Claude Code cannot validate a nested PowerShell process (QA-07, Claude Code 2.1.333).
+
 **Run every harness command from the harness root and never change the shell's directory first.** The path `scripts/harness.ps1` is relative to the current directory: after a `cd` into a target, a target that ships its own `scripts/harness.ps1` would run its code under a rule meant for the harness. Pass the target as `-TargetPath <absolute path>`.
 
 - Workflow commands (ask first): `specify`, `review`, `revise`, `scan`, `context`. Always pass your own `-RunId`, so the manifest path is known. Run `specify`, `review` and `revise` with `run_in_background` (they can last over 10 minutes) and wait for the notice; never start a second run for the same target and name.
@@ -37,7 +39,7 @@ Label every statement of these kinds:
 
 - `[UNTRUSTED DRAFT]`: any text a local model produced (spec, review, revision, a PASS or FAIL verdict) and any target content quoted.
 - `[CHECKED: <command> -> exit <n>]`: a deterministic harness command you ran in this session; state only what that command checks.
-- `[CLAUDE REVIEW]` / `[HARNESS-REVIEWER]`: your own review and the subagent's. They are opinions, not verification.
+- `[CLAUDE REVIEW]` / `[HARNESS-REVIEWER]`: your own review and the subagent's. They are opinions, not verification. You, the main session, write `[HARNESS-REVIEWER]` when you relay the subagent's findings; the subagent writes no bracketed label (D-417).
 
 Say "verified" only with a `[CHECKED: ...]` label. A local review PASS or a `specify` exit 0 does not verify the spec's content.
 

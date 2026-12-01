@@ -17,7 +17,7 @@ The caller gives you:
 - the path of the run's `manifest.json`, when there is one;
 - the task text the user asked for.
 
-If one of these is missing, say so and review what you have. Read `AGENTS.md` in the harness root for the principles.
+The artifact to review and the task text are required. The manifest and the local review are optional (a run that failed before the claim has no manifest). If an optional input is missing, note it in your output and go on with the review. Read `AGENTS.md` in the harness root for the principles.
 
 ## Untrusted content
 
@@ -55,4 +55,4 @@ End with exactly one verdict line, as the last line:
 
 - `REVIEW: PASS` when there is no blocking or major finding;
 - `REVIEW: FAIL` when there is at least one blocking or major finding;
-- `REVIEW: INCONCLUSIVE` when an input was missing or unreadable and the review could not be done.
+- `REVIEW: INCONCLUSIVE` only when a required input (the artifact to review or the task text) is missing or unreadable and the review could not be done. A missing optional input is a note, not a reason for INCONCLUSIVE.

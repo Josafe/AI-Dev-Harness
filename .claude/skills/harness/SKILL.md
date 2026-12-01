@@ -33,6 +33,8 @@ Every harness command has exactly this form, with forward slashes, and runs from
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 <command> [options]
 ```
 
+Run every harness command with the Bash tool when it is available: the allow rules take effect only there, and through the PowerShell tool every such command prompts, because Claude Code cannot validate a nested PowerShell process (QA-07, Claude Code 2.1.333).
+
 The shell must stay in the harness root: never change the shell's directory before a harness command, because a target with its own `scripts/harness.ps1` would then run its code. Pass the target only as `-TargetPath "{absolute target path}"`. Placeholders below are in braces.
 
 ## Steps

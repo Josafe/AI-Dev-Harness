@@ -543,6 +543,10 @@ function Get-ClaudeMdFindings {
     $sentences = @([regex]::Split($flat, '(?<=[.!?])\s+'))
     & $need (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'directory' }).Count -gt 0) "one sentence with 'harness root' and 'directory' (F-01)"
     & $need (@($sentences | Where-Object { $_ -match 'commit' -and $_ -match 'push' -and $_ -match 'asked' }).Count -gt 0) "one sentence with 'commit', 'push' and 'asked'"
+    # QA-07: the allow rules take effect only through the Bash tool; the PowerShell tool always prompts.
+    & $need (@($sentences | Where-Object { $_ -match 'Bash tool' -and $_ -match 'PowerShell tool' -and $_ -match 'prompt' }).Count -gt 0) "one sentence with 'Bash tool', 'PowerShell tool' and 'prompt' (QA-07)"
+    # QA-04 (D-417): the main session writes [HARNESS-REVIEWER]; the subagent writes no bracketed label.
+    & $need (@($sentences | Where-Object { $_.Contains('[HARNESS-REVIEWER]') -and $_ -match 'main session' -and $_ -match '\bwrite\b' }).Count -gt 0) "one sentence saying the main session writes [HARNESS-REVIEWER] (QA-04, D-417)"
     $tableRows = @($Text -split "\r?\n" | Where-Object { $_ -match '^\s*\|' }).Count
     if ($tableRows -ge 20) { $found.Add("CLAUDE.md has $tableRows table rows (a copy of the README command table; the limit is under 20)") }
     return @($found.ToArray())
@@ -661,6 +665,13 @@ function Get-AgentBodyFindings {
     if (@($sentences | Where-Object { $_ -match 'first line' -and $_.Contains('`Reviewer report (harness-reviewer)`') }).Count -eq 0) {
         $found.Add("subagent lacks the rule that the first line is the plain line 'Reviewer report (harness-reviewer)' (D-417)")
     }
+    # QA-06: a missing optional input is a note; INCONCLUSIVE only for a missing required input.
+    if (@($sentences | Where-Object { $_ -match 'optional input' -and $_ -match 'note' }).Count -eq 0) {
+        $found.Add("subagent lacks the rule that a missing optional input is noted and the review goes on (QA-06)")
+    }
+    if (@($sentences | Where-Object { $_ -match 'INCONCLUSIVE' -and $_ -match 'only when a required input' }).Count -eq 0) {
+        $found.Add("subagent lacks the rule that INCONCLUSIVE is only for a missing required input (QA-06)")
+    }
     foreach ($label in @("[HARNESS-REVIEWER]", "[CHECKED", "[UNTRUSTED DRAFT]", "[CLAUDE REVIEW]")) {
         if ($Text.Contains($label)) { $found.Add("subagent file holds the bracketed label '$label' (D-417: the main session writes it)") }
     }
@@ -700,6 +711,10 @@ function Get-SkillBodyFindings {
     # D-417: the main session writes [HARNESS-REVIEWER]; the subagent starts with a plain line.
     if (@($sentences | Where-Object { $_.Contains('[HARNESS-REVIEWER]') -and $_ -match 'main session' -and $_ -match '\bwrite\b' }).Count -eq 0) {
         $found.Add("skill lacks a sentence saying the main session writes the label [HARNESS-REVIEWER] (D-417)")
+    }
+    # QA-07: the allow rules take effect only through the Bash tool; the PowerShell tool always prompts.
+    if (@($sentences | Where-Object { $_ -match 'Bash tool' -and $_ -match 'PowerShell tool' -and $_ -match 'prompt' }).Count -eq 0) {
+        $found.Add("skill lacks one sentence with 'Bash tool', 'PowerShell tool' and 'prompt' (QA-07)")
     }
     if ($body -notmatch 'harness-reviewer\)`') { $found.Add("skill does not name the subagent's plain first line 'Reviewer report (harness-reviewer)' (D-417)") }
     if (@($sentences | Where-Object { $_ -match 'untrusted content' -and $_ -match 'harness-reviewer|report' }).Count -eq 0) {
@@ -986,6 +1001,8 @@ Test-Case "AC-406 mutation: no @AGENTS.md line, or one only inside a fence or a 
     Assert-HasFindings "import in a code span" (Get-ClaudeMdFindings ($noImport + "`nSee ``@AGENTS.md`` here.`n"))
     Assert-HasFindings "exit code 4 removed" (Get-ClaudeMdFindings ($text -replace '4 unsupported', '4'))
     Assert-HasFindings "F-01 sentence removed" (Get-ClaudeMdFindings ($text -replace 'harness root', 'repository'))
+    Assert-HasFindings "QA-07 Bash-tool sentence removed" (Get-ClaudeMdFindings ($text -replace 'Bash tool', 'shell'))
+    Assert-HasFindings "QA-04 label sentence removed" (Get-ClaudeMdFindings ($text -replace 'the main session', 'the subagent'))
     $table = ((1..21) | ForEach-Object { "| a | b |" }) -join "`n"
     Assert-HasFindings "command table copied" (Get-ClaudeMdFindings ($text + "`n" + $table + "`n"))
 }
@@ -1049,6 +1066,7 @@ Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a
             @{ What = "F-C1 sentence 'never a valid target' removed"; Text = (Set-Mutation $t "is never a valid target" "is a valid target") },
             @{ What = "F-C1 sentence 'never propose one' removed"; Text = (Set-Mutation $t "never propose one" "propose one") },
             @{ What = "D-417: the main session no longer writes the label"; Text = $t.Replace("main session", "subagent") },
+            @{ What = "QA-07: the Bash-tool sentence removed"; Text = $t.Replace("Bash tool", "shell") },
             @{ What = "D-417: the plain first line not named"; Text = $t.Replace("Reviewer report (harness-reviewer)", "a plain line") },
             @{ What = "D-417: report no longer untrusted content"; Text = $t.Replace("untrusted content", "a trusted source") },
             @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
@@ -1091,6 +1109,8 @@ Test-Case "D-417 mutations of the subagent: 'start with [HARNESS-REVIEWER]' back
             @{ What = "[CLAUDE REVIEW] appended"; Text = ($t + "`n[CLAUDE REVIEW]`n") },
             @{ What = "no plain first line"; Text = $t.Replace("Reviewer report (harness-reviewer)", "Review") },
             @{ What = "no-brackets rule removed"; Text = (Set-Mutation $t "Write no bracketed trust label anywhere in your output." "Write labels as you like.") },
+            @{ What = "QA-06: optional-input note rule removed"; Text = $t.Replace("optional input", "input") },
+            @{ What = "QA-06: INCONCLUSIVE for any missing input"; Text = $t.Replace("only when a required input", "when an input") },
             @{ What = "'ran no command' sentence removed"; Text = (Set-Mutation $t "I ran no command; this review is an opinion, not verification." "Done.") })) {
         Assert-HasFindings $m.What (Get-AgentBodyFindings $m.Text)
     }

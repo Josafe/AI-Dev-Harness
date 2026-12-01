@@ -131,11 +131,12 @@ try {
 
     # harness.ps1 inside the engine fake host. Returns the run of Invoke-Case.
     function Invoke-HarnessCase {
-        param([string]$Name, [string]$ConfigText, [string[]]$Arguments, [object[]]$TagsSteps = @(), [object[]]$VersionSteps = @(), [object[]]$GenerateSteps = @(), [switch]$RepeatLastGenerate)
+        param([string]$Name, [string]$ConfigText, [string[]]$Arguments, [object[]]$TagsSteps = @(), [object[]]$VersionSteps = @(), [object[]]$GenerateSteps = @(), [switch]$RepeatLastGenerate, [switch]$FakeSleep)
 
         Clear-Runs
         $splat = @{ Name = $Name; ConfigText = $ConfigText; Script = "harness.ps1"; ArgumentList = $Arguments; TagsSteps = $TagsSteps; VersionSteps = $VersionSteps; GenerateSteps = $GenerateSteps; TypedExceptions = $true }
         if ($RepeatLastGenerate) { $splat.RepeatLastGenerate = $true }
+        if ($FakeSleep) { $splat.FakeSleep = $true }
         return (Invoke-Case @splat)
     }
 
@@ -958,29 +959,45 @@ exit ([int]$code)
         Assert-True "no logs directory" (-not (Test-Path -LiteralPath $harnessLogs))
     }
 
-    Test-Case "AC-333 doctor -LoadCheck: a 500 CUDA error gives exit 1, the finding model_load_failed, one attempt per pair, httpStatus absent and a fixed message" {
+    Test-Case "AC-333 (OQ-323) doctor -LoadCheck: a 500 CUDA error every time gives exit 1, the finding model_load_failed, 3 attempts per pair with waits 5 then 15, httpStatus absent and a fixed message with the exhausted hint" {
         $cuda = New-Step "http" @{ status = 500; body = '{"error":"CUDA error: out of memory"}' }
-        $run = Invoke-HarnessCase -Name "doctor-load-cuda" -ConfigText $loadConfig -Arguments @("doctor", "-Json", "-LoadCheck") -TagsSteps $tagsLoad -VersionSteps $versionOk -GenerateSteps @($cuda) -RepeatLastGenerate
+        $run = Invoke-HarnessCase -Name "doctor-load-cuda" -ConfigText $loadConfig -Arguments @("doctor", "-Json", "-LoadCheck") -TagsSteps $tagsLoad -VersionSteps $versionOk -GenerateSteps @($cuda) -RepeatLastGenerate -FakeSleep
         Assert-Guards $run
         Assert-Equal "exit" 1 $run.ExitCode
-        Assert-Equal "generate requests (one attempt per pair)" 2 @(Get-Route $run "generate").Count
+        Assert-Equal "generate requests (3 attempts per pair)" 6 @(Get-Route $run "generate").Count
+        Assert-Equal "models in order" "test-model-alpha,test-model-alpha,test-model-alpha,test-model-gamma,test-model-gamma,test-model-gamma" (@(Get-Route $run "generate" | ForEach-Object { $_.model }) -join ",")
+        Assert-Equal "waits" "5,15,5,15" $run.Sleeps
         $document = Get-JsonOutput $run
         Assert-Equal "exitCode member" 1 $document.exitCode
         Assert-Equal "finding codes" "model_load_failed,model_load_failed" (@($document.findings | ForEach-Object { $_.code }) -join ",")
         $finding = $document.findings[0]
-        Assert-Equal "message" "The model load check failed with the category 'model_load_failed'. The model could not be loaded by the Ollama server. Retrying at once does not help. Restarting the Ollama server has not cleared this fault; rebooting the machine does." $finding.message
+        Assert-Equal "message" "The model load check failed with the category 'model_load_failed'. The model could not be loaded by the Ollama server after 3 attempts. Rebooting the machine usually clears this fault." $finding.message
         Assert-True "no httpStatus member" ($null -eq $finding.PSObject.Properties["httpStatus"])
         Assert-Equal "load check category" "model_load_failed" $document.models[0].loadChecks[0].category
         Assert-Equal "load check loaded" "False" $document.models[0].loadChecks[0].loaded
         Assert-Equal "telemetry records" 0 $run.Telemetry.Count
     }
 
-    Test-Case "AC-333 doctor -LoadCheck: a 500 without a load marker is http_5xx, still one attempt per pair" {
+    Test-Case "AC-333 (OQ-323) doctor -LoadCheck: fail, fail, succeed for the first pair gives exit 0, no finding, loaded true, 4 requests and waits 5 then 15" {
+        $cuda = New-Step "http" @{ status = 500; body = '{"error":"llama-server process has terminated: exit status 0xc0000409"}' }
+        $ok = New-Step "ok" @{ response = ""; doneReason = "load" }
+        $run = Invoke-HarnessCase -Name "doctor-load-recover" -ConfigText $loadConfig -Arguments @("doctor", "-Json", "-LoadCheck") -TagsSteps $tagsLoad -VersionSteps $versionOk -GenerateSteps @($cuda, $cuda, $ok) -RepeatLastGenerate -FakeSleep
+        Assert-Guards $run
+        Assert-Equal "exit" 0 $run.ExitCode
+        Assert-Equal "generate requests" 4 @(Get-Route $run "generate").Count
+        Assert-Equal "waits" "5,15" $run.Sleeps
+        $document = Get-JsonOutput $run
+        Assert-Equal "findings" 0 @($document.findings).Count
+        foreach ($model in @($document.models)) { Assert-Equal "loaded ($($model.model))" "True" $model.loadChecks[0].loaded }
+    }
+
+    Test-Case "AC-333 doctor -LoadCheck: a 500 without a load marker is http_5xx, still one attempt per pair and no wait (OQ-323 applies to model_load_failed only)" {
         $plain = New-Step "http" @{ status = 500; body = '{"error":"internal server error"}' }
-        $run = Invoke-HarnessCase -Name "doctor-load-5xx" -ConfigText $loadConfig -Arguments @("doctor", "-Json", "-LoadCheck") -TagsSteps $tagsLoad -VersionSteps $versionOk -GenerateSteps @($plain) -RepeatLastGenerate
+        $run = Invoke-HarnessCase -Name "doctor-load-5xx" -ConfigText $loadConfig -Arguments @("doctor", "-Json", "-LoadCheck") -TagsSteps $tagsLoad -VersionSteps $versionOk -GenerateSteps @($plain) -RepeatLastGenerate -FakeSleep
         Assert-Guards $run
         Assert-Equal "exit" 1 $run.ExitCode
         Assert-Equal "generate requests" 2 @(Get-Route $run "generate").Count
+        Assert-Equal "waits" "" $run.Sleeps
         Assert-Equal "finding codes" "http_5xx,http_5xx" (@((Get-JsonOutput $run).findings | ForEach-Object { $_.code }) -join ",")
     }
 
@@ -995,7 +1012,7 @@ exit ([int]$code)
     }
 
     Test-Case "AC-333 doctor without -LoadCheck sends no /api/generate; text mode shows the failed load check" {
-        $run = Invoke-HarnessCase -Name "doctor-load-text" -ConfigText $loadConfig -Arguments @("doctor", "-LoadCheck") -TagsSteps $tagsLoad -VersionSteps $versionOk -GenerateSteps @((New-Step "http" @{ status = 503; body = '{"error":"CUDA error: out of memory"}' })) -RepeatLastGenerate
+        $run = Invoke-HarnessCase -Name "doctor-load-text" -ConfigText $loadConfig -Arguments @("doctor", "-LoadCheck") -TagsSteps $tagsLoad -VersionSteps $versionOk -GenerateSteps @((New-Step "http" @{ status = 503; body = '{"error":"CUDA error: out of memory"}' })) -RepeatLastGenerate -FakeSleep
         Assert-Guards $run
         Assert-Equal "exit" 1 $run.ExitCode
         Assert-Line $run "FAILED model_load_failed"

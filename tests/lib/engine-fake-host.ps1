@@ -190,6 +190,20 @@ function global:Write-FakeCall {
     [System.IO.File]::AppendAllText($global:FakeScenario.callLog, $line, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+# OQ-323: a scenario with fakeSleep replaces Start-Sleep (used only by the engine's
+# retry waits) with a recorder, so the bounded load retry (5 s, 15 s) does not sleep.
+# Each wait is one line of seconds in sleepLog.
+if ($global:FakeScenario.fakeSleep) {
+    function global:Start-Sleep {
+        param([int]$Seconds = 0, [int]$Milliseconds = 0)
+        [System.IO.File]::AppendAllText($global:FakeScenario.sleepLog, ([string]$Seconds + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    if ((Get-Command Start-Sleep).CommandType -ne [System.Management.Automation.CommandTypes]::Function) {
+        Write-Host "FAKE-HOST: Start-Sleep is NOT the fake function"
+        exit 97
+    }
+}
+
 # Exactly the five parameters of the Phase 0 and Phase 1 fake hosts: an extra one in
 # the engine's call would make every case of the suite fail.
 function global:Invoke-RestMethod {
@@ -457,7 +471,8 @@ function Invoke-Case {
         [object[]]$VersionSteps = @(),
         [string[]]$ArgumentList = @(),
         [switch]$ClosedStdin,
-        [int]$TimeoutSec = 120
+        [int]$TimeoutSec = 120,
+        [switch]$FakeSleep
     )
 
     [System.IO.File]::WriteAllText($harnessConfig, $ConfigText, $utf8NoBom)
@@ -471,7 +486,8 @@ function Invoke-Case {
     $callLog = Join-Path $casesDirectory "$Name.calls.jsonl"
     $scenarioFile = Join-Path $casesDirectory "$Name.scenario.json"
     $outputFile = Join-Path $casesDirectory "$Name.output.md"
-    foreach ($file in @($callLog, $outputFile)) {
+    $sleepLog = Join-Path $casesDirectory "$Name.sleeps.txt"
+    foreach ($file in @($callLog, $outputFile, $sleepLog)) {
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
     }
 
@@ -497,6 +513,8 @@ function Invoke-Case {
         typedExceptions  = [bool]$TypedExceptions
         runId            = $RunId
         webResponseMock  = (Join-Path $tempRoot "mocks\fake-web-response.ps1")
+        fakeSleep        = [bool]$FakeSleep
+        sleepLog         = $sleepLog
         tags             = [ordered]@{ repeatLast = $false; steps = @($TagsSteps) }
         generate         = [ordered]@{ repeatLast = [bool]$RepeatLastGenerate; steps = @($GenerateSteps) }
         version          = [ordered]@{ repeatLast = $false; steps = @($VersionSteps) }
@@ -547,6 +565,7 @@ function Invoke-Case {
         OutputFile = $outputFile
         Output     = $(if (Test-Path -LiteralPath $outputFile -PathType Leaf) { [System.IO.File]::ReadAllText($outputFile) } else { $null })
         FakeActive = ($lines -ccontains "FAKE-HOST: fake Invoke-RestMethod active")
+        Sleeps     = $(if (Test-Path -LiteralPath $sleepLog -PathType Leaf) { (@([System.IO.File]::ReadAllLines($sleepLog) | Where-Object { $_ -ne "" }) -join ",") } else { "" })
         TimedOut   = $timedOut
         ElapsedMs  = $elapsedMs
     }

@@ -214,7 +214,10 @@ try {
     Write-Host ""
     Write-Host "=== AC-332 (engine): model_load_failed ===" -ForegroundColor Cyan
 
-    Test-Case "AC-332 the three load failures: one attempt, no sleep, no OnRetry, model_load_failed, not retryable, the hint, one record" {
+    # OQ-323: the exhausted hint (owner wording) and the bounded schedule of the engine.
+    $loadHint = "The model could not be loaded by the Ollama server after 3 attempts. Rebooting the machine usually clears this fault."
+
+    Test-Case "AC-332 (OQ-323) the three load failures, every attempt failing: 3 attempts, waits 5 then 15, OnRetry 2 of 3 and 3 of 3, no 4th request, model_load_failed, not retryable, the exhausted hint, one record" {
         $registry = New-SignalRegistry
         $cases = @(
             @{ Status = 500; Body = '{"error":"llama-server process has terminated: exit status 0xc0000409"}' },
@@ -222,7 +225,9 @@ try {
             @{ Status = 503; Body = '{"error":"CUDA error: out of memory"}' }
         )
         foreach ($case in $cases) {
-            $fake = New-FakeTransport -Steps @((New-Fail $case.Status $case.Body)) -RepeatLast
+            # A 4th request would be answered with success: the cap is what stops the call.
+            $fail = New-Fail $case.Status $case.Body
+            $fake = New-FakeTransport -Steps @($fail, $fail, $fail, (New-FakeOkRecord -Response (New-FakeGenerateResponse -Text "late")))
             $sleeper = New-SleepRecorder
             $retry = New-RetryRecorder
             $caseRoot = New-InProcessRoot
@@ -230,22 +235,69 @@ try {
             Assert-Equal "status $($case.Status)" "error" $result.status
             Assert-Equal "category $($case.Status)" "model_load_failed" $result.error.category
             Assert-Equal "retryable $($case.Status)" $false $result.error.retryable
-            Assert-Equal "error.attempts $($case.Status)" 1 $result.error.attempts
-            Assert-Equal "meta.attempts $($case.Status)" 1 $result.meta.attempts
+            Assert-Equal "error.attempts $($case.Status)" 3 $result.error.attempts
+            Assert-Equal "meta.attempts $($case.Status)" 3 $result.meta.attempts
             Assert-Equal "http status $($case.Status)" $case.Status $result.error.httpStatus
-            Assert-Equal "generate requests $($case.Status)" 1 $fake.Count("generate")
-            Assert-Equal "sleeps $($case.Status)" 0 $sleeper.List.Count
-            Assert-Equal "OnRetry calls $($case.Status)" 0 $retry.List.Count
-            Assert-True "hint names the restart" ($result.error.hint.IndexOf("Restarting the Ollama server", [System.StringComparison]::Ordinal) -ge 0)
-            Assert-True "hint names the reboot" ($result.error.hint.IndexOf("rebooting the machine", [System.StringComparison]::Ordinal) -ge 0)
+            Assert-Equal "generate requests $($case.Status)" 3 $fake.Count("generate")
+            Assert-Equal "sleeps $($case.Status)" "5,15" ($sleeper.List -join ",")
+            Assert-Equal "OnRetry calls $($case.Status)" "2|3|model_load_failed|5,3|3|model_load_failed|15" ($retry.List -join ",")
+            Assert-Equal "hint $($case.Status)" $loadHint $result.error.hint
             $records = @(Read-Records $caseRoot)
             Assert-Equal "records $($case.Status)" 1 $records.Count
             Assert-Equal "record error_category $($case.Status)" "model_load_failed" $records[0].error_category
-            Assert-Equal "record attempts $($case.Status)" 1 $records[0].attempts
+            Assert-Equal "record attempts $($case.Status)" 3 $records[0].attempts
         }
     }
 
-    Test-Case "AC-332 the discriminator: other 5xx, other statuses and other texts keep their Phase 2 category (and a 5xx plain error still retries: maxAttempts requests, one wait of 5 s)" {
+    Test-Case "AC-332 (OQ-323) fail, fail, succeed: status ok, attempts 3, waits 5 then 15, two OnRetry calls, one success record with attempts 3" {
+        $registry = New-SignalRegistry
+        $fail = New-Fail 500 '{"error":"llama-server process has terminated: exit status 0xc0000409"}'
+        $fake = New-FakeTransport -Steps @($fail, $fail, (New-FakeOkRecord -Response (New-FakeGenerateResponse -Text "loaded at last")))
+        $sleeper = New-SleepRecorder
+        $retry = New-RetryRecorder
+        $caseRoot = New-InProcessRoot
+        $result = Invoke-Signal -Registry $registry -Fake $fake -Sleeper $sleeper -Retry $retry -TelemetryRoot $caseRoot
+        Assert-Equal "status" "ok" $result.status
+        Assert-Equal "text" "loaded at last" $result.text
+        Assert-True "no error" ($null -eq $result.error)
+        Assert-Equal "meta.attempts" 3 $result.meta.attempts
+        Assert-Equal "generate requests" 3 $fake.Count("generate")
+        Assert-Equal "sleeps" "5,15" ($sleeper.List -join ",")
+        Assert-Equal "OnRetry calls" "2|3|model_load_failed|5,3|3|model_load_failed|15" ($retry.List -join ",")
+        $records = @(Read-Records $caseRoot)
+        Assert-Equal "records" 1 $records.Count
+        Assert-Equal "record status" "success" $records[0].status
+        Assert-Equal "record attempts" 3 $records[0].attempts
+    }
+
+    Test-Case "AC-332 (OQ-323) the load schedule does not depend on ollama.maxAttempts (1 here), and a mixed sequence counts every attempt: 5xx, load failure, load failure stops at 3" {
+        $one = New-SignalRegistry
+        $one.ollama.maxAttempts = 1
+        $fail = New-Fail 500 '{"error":"CUDA error: out of memory"}'
+        $fake = New-FakeTransport -Steps @($fail) -RepeatLast
+        $sleeper = New-SleepRecorder
+        $result = Invoke-Signal -Registry $one -Fake $fake -Sleeper $sleeper
+        Assert-Equal "maxAttempts 1: category" "model_load_failed" $result.error.category
+        Assert-Equal "maxAttempts 1: requests" 3 $fake.Count("generate")
+        Assert-Equal "maxAttempts 1: sleeps" "5,15" ($sleeper.List -join ",")
+        $plain = New-FakeTransport -Steps @((New-Fail 500 '{"error":"internal server error"}')) -RepeatLast
+        $plainResult = Invoke-Signal -Registry $one -Fake $plain -Sleeper (New-SleepRecorder)
+        Assert-Equal "maxAttempts 1: a plain 500 is not repeated" 1 $plain.Count("generate")
+        Assert-Equal "maxAttempts 1: plain category" "http_5xx" $plainResult.error.category
+
+        $registry = New-SignalRegistry
+        $mixed = New-FakeTransport -Steps @((New-Fail 500 '{"error":"internal server error"}'), $fail, $fail, (New-FakeOkRecord -Response (New-FakeGenerateResponse -Text "late")))
+        $mixedSleeper = New-SleepRecorder
+        $mixedRetry = New-RetryRecorder
+        $mixedResult = Invoke-Signal -Registry $registry -Fake $mixed -Sleeper $mixedSleeper -Retry $mixedRetry
+        Assert-Equal "mixed: category" "model_load_failed" $mixedResult.error.category
+        Assert-Equal "mixed: attempts" 3 $mixedResult.error.attempts
+        Assert-Equal "mixed: requests" 3 $mixed.Count("generate")
+        Assert-Equal "mixed: OnRetry" "2|2|http_5xx|5,3|3|model_load_failed|15" ($mixedRetry.List -join ",")
+        Assert-Equal "mixed: sleeps" "5,15" ($mixedSleeper.List -join ",")
+    }
+
+    Test-Case "AC-332 the discriminator: other 5xx, other statuses and other texts keep their Phase 2 category and schedule (a 5xx plain error and a transport_reset still retry: maxAttempts requests, one wait of 5 s; a 4xx is not repeated)" {
         $registry = New-SignalRegistry
         $cases = @(
             @{ Name = "internal server error"; Status = 500; Body = '{"error":"internal server error"}'; Category = "http_5xx"; Requests = 2; Sleeps = "5" },
@@ -255,7 +307,7 @@ try {
             @{ Name = "lower case cuda error"; Status = 500; Body = '{"error":"cuda error"}'; Category = "http_5xx"; Requests = 2; Sleeps = "5" },
             @{ Name = "marker in another member"; Status = 500; Body = '{"error":"boom","detail":"CUDA error"}'; Category = "http_5xx"; Requests = 2; Sleeps = "5" },
             @{ Name = "error is not a string"; Status = 500; Body = '{"error":{"text":"CUDA error"}}'; Category = "http_5xx"; Requests = 2; Sleeps = "5" },
-            @{ Name = "marker past 500 characters"; Status = 500; Body = ('{"error":"' + ("x" * 600) + 'CUDA error"}'); Category = "model_load_failed"; Requests = 1; Sleeps = "" }
+            @{ Name = "marker past 500 characters"; Status = 500; Body = ('{"error":"' + ("x" * 600) + 'CUDA error"}'); Category = "model_load_failed"; Requests = 3; Sleeps = "5,15" }
         )
         foreach ($case in $cases) {
             $fake = New-FakeTransport -Steps @((New-Fail $case.Status $case.Body)) -RepeatLast
@@ -265,6 +317,14 @@ try {
             Assert-Equal "requests ($($case.Name))" $case.Requests $fake.Count("generate")
             Assert-Equal "sleeps ($($case.Name))" $case.Sleeps ($sleeper.List -join ",")
         }
+        $reset = New-FakeTransport -Steps @((New-FakeFailureRecord -WebStatus "ConnectionClosed")) -RepeatLast
+        $resetSleeper = New-SleepRecorder
+        $resetRetry = New-RetryRecorder
+        $resetResult = Invoke-Signal -Registry $registry -Fake $reset -Sleeper $resetSleeper -Retry $resetRetry
+        Assert-Equal "transport_reset category" "transport_reset" $resetResult.error.category
+        Assert-Equal "transport_reset requests" 2 $reset.Count("generate")
+        Assert-Equal "transport_reset sleeps" "5" ($resetSleeper.List -join ",")
+        Assert-Equal "transport_reset OnRetry" "2|2|transport_reset|5" ($resetRetry.List -join ",")
     }
 
     Test-Case "AC-332 the classifier by itself: the hints of http_5xx and transport_reset are not reworded (RN-16), the new hint is its own text, and the new category is by name not retryable" {
@@ -274,7 +334,10 @@ try {
         $named = Get-AgentErrorCategory -Category "model_load_failed"
         Assert-Equal "by name: category" "model_load_failed" $named.category
         Assert-Equal "by name: retryable" $false $named.retryable
-        Assert-Equal "the FR-317 hint text (owner wording)" "The model could not be loaded by the Ollama server. Retrying at once does not help. Restarting the Ollama server has not cleared this fault; rebooting the machine does." $named.hint
+        Assert-Equal "the FR-317 hint text (owner wording, OQ-323)" $loadHint $named.hint
+        $schedule = Get-AgentLoadRetrySchedule
+        Assert-Equal "OQ-323 schedule: attempts" 3 $schedule.maxAttempts
+        Assert-Equal "OQ-323 schedule: waits" "5,15" (@($schedule.delaysSec) -join ",")
         Assert-True "the hint is one line of ASCII" ($named.hint -cmatch '^[\x20-\x7E]+$')
         $failure = [pscustomobject]@{ exceptionType = "System.Net.WebException"; webStatus = "ProtocolError"; body = '{"error":"CUDA error: out of memory"}' }
         $classified = Get-AgentErrorCategory -Failure $failure -HttpStatus 500
@@ -286,7 +349,7 @@ try {
         Assert-Equal "transport_reset stays" "transport_reset" (Get-AgentErrorCategory -Failure $reset).category
     }
 
-    Test-Case "AC-332 the same rule holds for a warm-up request: model_load_failed, one attempt, one warm-up request, no generation" {
+    Test-Case "AC-332 (OQ-323) the same rule holds for a warm-up request: 3 warm-up requests, waits 5 then 15, model_load_failed, no generation; fail then succeed goes on to the generation" {
         $registry = New-SignalRegistry -Warmup $true
         $fake = New-FakeTransport -Steps @((New-Fail 500 '{"error":"CUDA error: unspecified launch failure"}')) -RepeatLast
         $sleeper = New-SleepRecorder
@@ -294,13 +357,25 @@ try {
         $result = Invoke-Signal -Registry $registry -Fake $fake -Sleeper $sleeper -TelemetryRoot $caseRoot
         Assert-Equal "status" "error" $result.status
         Assert-Equal "category" "model_load_failed" $result.error.category
-        Assert-Equal "attempts" 1 $result.error.attempts
-        Assert-Equal "warm-up requests" 1 $fake.Count("warmup")
+        Assert-Equal "attempts" 3 $result.error.attempts
+        Assert-Equal "hint" $loadHint $result.error.hint
+        Assert-Equal "warm-up requests" 3 $fake.Count("warmup")
         Assert-Equal "generate requests" 0 $fake.Count("generate")
-        Assert-Equal "sleeps" 0 $sleeper.List.Count
+        Assert-Equal "sleeps" "5,15" ($sleeper.List -join ",")
         Assert-Equal "warm-up state" "failed" $result.meta.warmup.state
+        Assert-Equal "warm-up attempts" 3 $result.meta.warmup.attempts
         Assert-Equal "warm-up category" "model_load_failed" $result.meta.warmup.category
         Assert-Equal "record error_category" "model_load_failed" (@(Read-Records $caseRoot))[0].error_category
+
+        $recover = New-FakeTransport -Steps @((New-Fail 500 '{"error":"CUDA error: unspecified launch failure"}'), (New-FakeOkRecord -Response ([pscustomobject]@{ done = $true })), (New-FakeOkRecord -Response (New-FakeGenerateResponse -Text "after warm-up")))
+        $recoverSleeper = New-SleepRecorder
+        $recovered = Invoke-Signal -Registry $registry -Fake $recover -Sleeper $recoverSleeper
+        Assert-Equal "recovered: status" "ok" $recovered.status
+        Assert-Equal "recovered: warm-up state" "sent" $recovered.meta.warmup.state
+        Assert-Equal "recovered: warm-up attempts" 2 $recovered.meta.warmup.attempts
+        Assert-Equal "recovered: warm-up requests" 2 $recover.Count("warmup")
+        Assert-Equal "recovered: generate requests" 1 $recover.Count("generate")
+        Assert-Equal "recovered: sleeps" "5" ($recoverSleeper.List -join ",")
     }
 
     # -----------------------------------------------------------------------
@@ -346,20 +421,43 @@ try {
         Assert-True "no Write-HarnessModelTelemetry in the function" ($text.IndexOf("Write-HarnessModelTelemetry", [System.StringComparison]::Ordinal) -lt 0)
     }
 
-    Test-Case "AC-333 a 500 CUDA error body: loaded false, model_load_failed, the hint, exactly one request (maxAttempts is 2, and a plain 500 is not repeated either)" {
+    Test-Case "AC-333 (OQ-323) a 500 CUDA error body every time: loaded false, model_load_failed, the exhausted hint, 3 requests and no 4th, waits 5 then 15 (a plain 500 and a 400 are still one attempt)" {
         $registry = New-SignalRegistry
         Reset-AgentExecState
         $execution = Resolve-HarnessExecution -Agent "a-alpha" -Registry $registry
-        $fake = New-FakeTransport -Steps @((New-Fail 500 '{"error":"CUDA error: out of memory"}')) -RepeatLast
-        $answer = Test-OllamaModelLoad -Execution $execution -Registry $registry -Transport $fake.Transport
+        $cuda = New-Fail 500 '{"error":"CUDA error: out of memory"}'
+        $fake = New-FakeTransport -Steps @($cuda, $cuda, $cuda, (New-FakeOkRecord -Response ([pscustomobject]@{ done = $true })))
+        $sleeper = New-SleepRecorder
+        $answer = Test-OllamaModelLoad -Execution $execution -Registry $registry -Transport $fake.Transport -Sleep $sleeper.Sleep
+        Assert-Equal "result members" "loaded,category,hint,durationMs" ((@($answer.PSObject.Properties | ForEach-Object { $_.Name })) -join ",")
         Assert-Equal "loaded" $false $answer.loaded
         Assert-Equal "category" "model_load_failed" $answer.category
-        Assert-True "the FR-317 hint" ($answer.hint.IndexOf("Restarting the Ollama server", [System.StringComparison]::Ordinal) -ge 0 -and $answer.hint.IndexOf("rebooting the machine", [System.StringComparison]::Ordinal) -ge 0)
-        Assert-Equal "requests" 1 $fake.Count("")
+        Assert-Equal "the exhausted hint" $loadHint $answer.hint
+        Assert-Equal "requests" 3 $fake.Count("")
+        Assert-Equal "sleeps" "5,15" ($sleeper.List -join ",")
         $plain = New-FakeTransport -Steps @((New-Fail 500 '{"error":"internal server error"}')) -RepeatLast
-        $other = Test-OllamaModelLoad -Execution $execution -Registry $registry -Transport $plain.Transport
+        $plainSleeper = New-SleepRecorder
+        $other = Test-OllamaModelLoad -Execution $execution -Registry $registry -Transport $plain.Transport -Sleep $plainSleeper.Sleep
         Assert-Equal "plain 500 category" "http_5xx" $other.category
         Assert-Equal "plain 500 requests (one attempt)" 1 $plain.Count("")
+        $bad = New-FakeTransport -Steps @((New-Fail 400 '{"error":"Load failed"}')) -RepeatLast
+        Assert-Equal "400 category" "http_4xx" (Test-OllamaModelLoad -Execution $execution -Registry $registry -Transport $bad.Transport -Sleep $plainSleeper.Sleep).category
+        Assert-Equal "400 requests (one attempt)" 1 $bad.Count("")
+        Assert-Equal "no sleep for a plain 500 or a 400" 0 $plainSleeper.List.Count
+    }
+
+    Test-Case "AC-333 (OQ-323) the load check: fail, fail, succeed gives loaded true after 3 requests and waits 5 then 15" {
+        $registry = New-SignalRegistry
+        Reset-AgentExecState
+        $execution = Resolve-HarnessExecution -Agent "a-alpha" -Registry $registry
+        $cuda = New-Fail 500 '{"error":"llama-server process has terminated: exit status 0xc0000409"}'
+        $fake = New-FakeTransport -Steps @($cuda, $cuda, (New-FakeOkRecord -Response ([pscustomobject]@{ done = $true })))
+        $sleeper = New-SleepRecorder
+        $answer = Test-OllamaModelLoad -Execution $execution -Registry $registry -Transport $fake.Transport -Sleep $sleeper.Sleep
+        Assert-Equal "loaded" $true $answer.loaded
+        Assert-True "no category" ($null -eq $answer.category)
+        Assert-Equal "requests" 3 $fake.Count("")
+        Assert-Equal "sleeps" "5,15" ($sleeper.List -join ",")
     }
 
     Test-Case "AC-333 a thrown transport, a result that is no record and a transport failure are classified, never thrown" {
@@ -450,17 +548,20 @@ try {
             @{ Index = 3; Status = 503; Body = '{"error":"CUDA error: out of memory"}' }
         )
         foreach ($loadBody in $loadBodies) {
-            Test-Case "AC-332 $label HTTP $($loadBody.Status) load failure ($($loadBody.Index)): one request, no Retrying line, Category model_load_failed and the hint, the failure exit, one record" {
-                $run = Invoke-Case -Name "$key-ml-$($loadBody.Index)" -ConfigText $matrixConfig -Script $target.Script -TaskFile $taskPath -TagsSteps $tagsAlpha -GenerateSteps @((New-Step "http" @{ status = $loadBody.Status; body = $loadBody.Body })) -RepeatLastGenerate -TypedExceptions
+            Test-Case "AC-332 (OQ-323) $label HTTP $($loadBody.Status) load failure ($($loadBody.Index)): 3 requests, Retrying lines 2 of 3 (5 s) and 3 of 3 (15 s), Category model_load_failed and the exhausted hint, the failure exit, one record" {
+                $run = Invoke-Case -Name "$key-ml-$($loadBody.Index)" -ConfigText $matrixConfig -Script $target.Script -TaskFile $taskPath -TagsSteps $tagsAlpha -GenerateSteps @((New-Step "http" @{ status = $loadBody.Status; body = $loadBody.Body })) -RepeatLastGenerate -TypedExceptions -FakeSleep
                 Assert-Guards $run
                 if ($key -ceq "run") { Assert-Equal "exit code" 1 $run.ExitCode } else { Assert-SubjectFailureExit $target $run }
-                Assert-Equal "generate calls" 1 (@(Get-Generations $run).Count)
-                Assert-NoLine $run "Retrying (attempt"
-                Assert-CategoryHint $run "model_load_failed" "Restarting the Ollama server"
-                Assert-Line $run "rebooting the machine"
+                Assert-Equal "generate calls" 3 (@(Get-Generations $run).Count)
+                Assert-Equal "waits" "5,15" $run.Sleeps
+                Assert-ExactLine $run "Retrying (attempt 2 of 3) after model_load_failed, waiting 5 s."
+                Assert-ExactLine $run "Retrying (attempt 3 of 3) after model_load_failed, waiting 15 s."
+                Assert-NoLine $run "Retrying (attempt 4"
+                Assert-CategoryHint $run "model_load_failed" "after 3 attempts"
+                Assert-Line $run "Rebooting the machine usually clears this fault."
                 Assert-True "no output file" ($null -eq $run.Output)
                 Assert-OneRecord $run "error" "model_load_failed" $true -Agent $target.Agent
-                Assert-Equal "attempts" 1 $run.Telemetry[0].attempts
+                Assert-Equal "attempts" 3 $run.Telemetry[0].attempts
                 Assert-Equal "http_status" $loadBody.Status $run.Telemetry[0].http_status
             }
         }

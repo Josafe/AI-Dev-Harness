@@ -572,8 +572,8 @@ exit ([int]$result.exitCode)
             Assert-Equal "retryable" ([string]($engineCategory -ceq "http_5xx" -or $engineCategory -ceq "transport_reset")) ([string]$run.Manifest.error.retryable)
             Assert-FailureShape $run.Manifest "spec-generate"
             if ($engineCategory -ceq "model_load_failed") {
-                Assert-True "hint: restarting" ([string]$run.Manifest.error.hint).Contains("Restarting the Ollama server")
-                Assert-True "hint: rebooting" ([string]$run.Manifest.error.hint).Contains("rebooting the machine")
+                Assert-True "hint: exhausted (OQ-323)" ([string]$run.Manifest.error.hint).Contains("after 3 attempts")
+                Assert-True "hint: rebooting" ([string]$run.Manifest.error.hint).Contains("Rebooting the machine")
             }
         }
     }
@@ -701,22 +701,23 @@ exit ([int]$result.exitCode)
         Assert-Equal "stage calls" 0 $run.Record.Count
     }
 
-    Test-Case "AC-311 specify -LoadCheck (fake host) failing as model_load_failed: exit 2, one load request, no artifact written, later stages skipped" {
+    Test-Case "AC-311 (OQ-323) specify -LoadCheck (fake host) failing as model_load_failed: exit 2, 3 load requests with waits 5 then 15, no artifact written, later stages skipped" {
         $target = New-Target
         $cuda = New-Step "http" @{ status = 500; body = '{"error":"CUDA error: out of memory"}' }
-        $case = Invoke-Case -Name "load-check-fails" -ConfigText $baseConfig -Script "harness.ps1" -ArgumentList @("specify", "-TargetPath", $target, "-Name", "demo", "-Task", $task, "-LoadCheck") -GenerateSteps @($cuda) -TypedExceptions
+        $case = Invoke-Case -Name "load-check-fails" -ConfigText $baseConfig -Script "harness.ps1" -ArgumentList @("specify", "-TargetPath", $target, "-Name", "demo", "-Task", $task, "-LoadCheck") -GenerateSteps @($cuda) -RepeatLastGenerate -TypedExceptions -FakeSleep
         Assert-Guards $case
         $run = [pscustomobject]@{ ExitCode = $case.ExitCode; Lines = @($case.Lines | Where-Object { -not $_.StartsWith("FAKE-HOST:", [System.StringComparison]::Ordinal) }); Target = $target }
         Add-ManifestFields $run
         Assert-Protocol $run 2 "model_load_failed"
-        Assert-Equal "requests" 1 @(Get-Route $case "generate").Count
-        Assert-Equal "no other route" 1 $case.Calls.Count
+        Assert-Equal "requests" 3 @(Get-Route $case "generate").Count
+        Assert-Equal "no other route" 3 $case.Calls.Count
+        Assert-Equal "waits" "5,15" $case.Sleeps
         $stage = Get-Stage $run.Manifest "load-check"
         Assert-Equal "load-check status" "failed" $stage.status
         Assert-Equal "engineCategory" "model_load_failed" $stage.error.engineCategory
         Assert-Equal "retryable" "False" $stage.error.retryable
         Assert-True "httpStatus null" ($null -eq $stage.error.httpStatus)
-        Assert-True "hint: restarting" ([string]$stage.error.hint).Contains("Restarting the Ollama server")
+        Assert-True "hint: exhausted" ([string]$stage.error.hint).Contains("after 3 attempts")
         Assert-FailureShape $run.Manifest "load-check"
         Assert-True "no artifact written" (-not (Test-Path -LiteralPath (Get-SpecDirectory $target)))
         Assert-Equal "artifacts" 0 @($run.Manifest.artifacts).Count
@@ -957,17 +958,19 @@ exit ([int]$result.exitCode)
         Assert-FailureShape $run.Manifest "spec-revise"
     }
 
-    Test-Case "AC-321 a 500 with a CUDA error body on the runner: exit 2 model_load_failed after one attempt" {
+    Test-Case "AC-321 (OQ-323) a 500 with a CUDA error body on the runner: exit 2 model_load_failed after 3 attempts with waits 5 then 15" {
         $target = New-Target
         $cuda = New-Step "http" @{ status = 500; body = '{"error":"CUDA error: an illegal memory access was encountered"}' }
         $case = Invoke-Case -Name "e2e-runner-cuda" -ConfigText $baseConfig -Script "harness.ps1" -ArgumentList @("specify", "-TargetPath", $target, "-Name", "feature", "-Task", $task) `
-            -TagsSteps @($tagsOk) -GenerateSteps @($cuda) -TypedExceptions
+            -TagsSteps @($tagsOk) -GenerateSteps @($cuda) -RepeatLastGenerate -TypedExceptions -FakeSleep
         Assert-Guards $case
         $run = [pscustomobject]@{ ExitCode = $case.ExitCode; Lines = @($case.Lines | Where-Object { -not $_.StartsWith("FAKE-HOST:", [System.StringComparison]::Ordinal) }); Target = $target }
         Add-ManifestFields $run
         Assert-Protocol $run 2 "model_load_failed"
-        Assert-Equal "one generate request" 1 @(Get-Route $case "generate").Count
+        Assert-Equal "three generate requests" 3 @(Get-Route $case "generate").Count
+        Assert-Equal "waits" "5,15" $case.Sleeps
         $stage = Get-Stage $run.Manifest "spec-generate"
+        Assert-Equal "engineAttempts" 3 $stage.engineAttempts
         Assert-Equal "engineCategory" "model_load_failed" $stage.error.engineCategory
         Assert-Equal "retryable" "False" $stage.error.retryable
         Assert-FailureShape $run.Manifest "spec-generate"

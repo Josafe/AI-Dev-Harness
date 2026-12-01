@@ -56,6 +56,105 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\run-agent.ps1 -A
 
 The `developer` agent (`.ai/agents/developer.md`) returns an implementation proposal: complete file contents, changes to existing files, assumptions, risks, open questions and suggested verification. It does not write files or run commands; the proposal must be reviewed and applied separately.
 
+## Unified CLI
+
+`scripts\harness.ps1` is one entry point over the specification workflow. It runs in Windows PowerShell 5.1 and parses its own arguments, so a bad input is always the same message and exit code. The legacy scripts (`specify.ps1`, `review-spec.ps1`, `revise-spec.ps1`, `run-agent.ps1`, `validate-spec.ps1`, `scan-repository.ps1`, `build-context.ps1`, `benchmark-models.ps1`) keep their parameters, exit codes and output files.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\harness.ps1 <command> [options]
+```
+
+An option is `-Name value` (the next element, whatever it starts with). `-Json`, `-Overwrite` and `-LoadCheck` are switches. Option names are case-insensitive and must be complete. An unknown command or option, an option of another command, a missing value or required option, a duplicate or a leftover word exits 2 with the first output line `ERROR: invalid_arguments: <text>`; no run directory and no manifest are created.
+
+### Commands
+
+| Command | Required | Optional | What it does |
+|---|---|---|---|
+| `specify` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Mode -Include -Model -Profile -RunId -Overwrite -LoadCheck` | The `specify.ps1` workflow: spec, validation, review, up to three revisions. |
+| `review` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Revision -Mode -Model -Profile -RunId -Overwrite` | One review of `<Name>.md` (`-Revision 0`) or `<Name>.revised-vN.md`. |
+| `revise` | `-TargetPath -Name -Revision`, one of `-Task` / `-TaskFile` | `-Mode -Model -Profile -RunId -Overwrite` | One revision (N at least 1) from revision N-1 and its review, then validation. |
+| `scan` | `-TargetPath` | `-RunId` | Scans the target into `runs\<id>\inputs\scan.json`. |
+| `context` | `-TargetPath -Include` | `-RunId` | Scan plus `build-context.ps1` into `runs\<id>\inputs\context.txt`. |
+| `validate` | `-SpecFile` | `-Mode` | Runs `validate-spec.ps1`; no run is created. |
+| `status` | `-RunId` | `-Json` | Prints one run: derived status, exit code, stages, warnings, error. |
+| `list` | none | `-Last -Json` | Lists runs, newest first, with the derived status. |
+| `stages` | none | `-Json` | Lists the commands and stages, with `supported`, the agent and a reason. |
+| `config` | none | `-Agent -Model -Profile -Json` | Prints the resolved model settings of every agent file; sends no request. |
+| `doctor` | none | `-Json -LoadCheck` | Checks the registry, the Ollama server and the installed models; prints free VRAM and `ollama ps` when available. |
+| `architecture`, `plan`, `qa`, `code-review`, `develop` | none | `-TargetPath -RunId` | Unsupported: no local agent implements them (exit 4). |
+
+Value rules:
+
+* `-Mode` is `requirements`, `baseline` or `documentation` (default `requirements`). `-Revision` is a number (default 0 for `review`). `-Last` is a positive integer. `-Model` and `-Profile` cannot be used together.
+* Exactly one of `-Task` (text) or `-TaskFile` (a UTF-8 file) is given.
+* `-TargetPath` must be an existing folder that is not a reparse point (junction or symbolic link) and does not equal or contain the harness root. Relative paths are resolved against the PowerShell location, 8.3 short names are expanded.
+* `-Name` starts with a letter or digit and holds letters, digits, dots, underscores and hyphens. It cannot end in `.review`, `.revised-v<number>` or a dot, cannot contain `.revised-v<number>.`, and cannot start with a Windows device name (`CON`, `NUL`, `COM1`, ...).
+* `-RunId` is 1 to 64 characters, starts with a letter or digit and holds letters, digits, `_`, `-` and dots (not a trailing dot); the text before the first dot is not a device name.
+
+### Exit codes, categories and output lines
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success. |
+| 1 | The workflow failed: a validation failed, a review verdict is FAIL, or the review still fails after the third revision. |
+| 2 | Error: invalid arguments, an unreadable registry, an unreachable server, a stage that failed, an artifact in use or already present. |
+| 3 | The validator needs human input. |
+| 4 | Unsupported stage. |
+
+`manifest.exitCode` equals the process exit code. A failure has one category in `error.category`: `invalid_arguments`, `registry_invalid`, `agent_not_found`, `ollama_unreachable`, `model_not_installed`, `model_load_failed`, `context_budget_exceeded`, `context_invalid`, `timeout`, `http_error`, `empty_output`, `invalid_output_format`, `validation_failed`, `review_failed`, `max_revisions_reached`, `needs_human_input`, `unsupported_stage`, `artifact_exists`, `artifact_in_use`, `stage_failed` or `internal_error`.
+
+A command that makes a run (`specify`, `review`, `revise`, `scan`, `context` and the five unsupported commands) prints:
+
+* `RUN_ID: <id>` as its first line, once the arguments are valid and the run directory is claimed;
+* `ERROR: <category>: <text>` just before the last line, only when the exit code is not 0;
+* `MANIFEST: <absolute path of manifest.json>` as its last line, on success and on every failure after the claim.
+
+A failure before the claim (a bad argument, a taken `-RunId`) prints only the `ERROR:` line. `status`, `list`, `stages`, `config` and `doctor` with `-Json` print exactly one JSON line on success; on a failure they print one `ERROR: <token>: <text>` line, never JSON, and exit 2. `doctor` exits 0 when everything is well, 1 when a model is missing or fails the load check, 2 for an invalid registry or an unreachable server.
+
+### Unattended use
+
+`harness.ps1` never prompts and never reads standard input, so it is safe to start from a script, a scheduler or a background task. It is one short foreground process; there is no job, queue or `cancel` command. A run that is killed is started again.
+
+### Where files go
+
+```text
+<target>\.ai-harness\specs\   <Name>.md, <Name>.review.md, <Name>.revised-vN.md, <Name>.revised-vN.review.md
+<harness>\runs\<id>\          .claim, manifest.json, inputs\task.md, inputs\scan.json, inputs\context.txt, replaced\
+<harness>\logs\               model-calls.jsonl, model-calls.csv
+```
+
+* The run id is `-RunId`, else a valid `AI_HARNESS_RUN_ID`, else `<UTC yyyyMMddTHHmmssZ>-<8 hex>`. If the directory of an `AI_HARNESS_RUN_ID` already exists, a 4-hex suffix is added and the run records the warning `run_id_env_reused`. The CLI sets `AI_HARNESS_RUN_ID` to the final id while it runs, so the `run_id` column of the telemetry equals the run id, and restores the old value afterwards.
+* `manifest.json` is rewritten atomically at every stage event, so it can be read while the run is still going. It holds the status, the stages with their hashes, warnings and errors, the artifacts and the hashes of the task and the configuration. The task text is stored only in `inputs\task.md`, not in the manifest or the telemetry.
+* A command changes nothing in the target outside `.ai-harness\`, and nothing in the harness root outside `runs\<id>\` and `logs\`. `status`, `list`, `stages`, `config`, `doctor` (without `-LoadCheck`) and `validate` change no file. The legacy `specify.ps1` still writes to `<harness>\specs\` and `logs\` only.
+* `runs\` is listed in `.gitignore`.
+
+### Existing specifications and `-Overwrite`
+
+`specify` stops with `artifact_exists` (exit 2, no model call) when `<Name>.md`, `.review.md`, `.revised-vN.md` or `.revised-vN.review.md` already exists in `<target>\.ai-harness\specs\`. With `-Overwrite` the whole family is first moved to `runs\<id>\replaced\` and listed in the manifest with the role `replaced`. `review` and `revise` stop the same way when their output file exists; with `-Overwrite` only that file is moved. A missing input file of `review` or `revise` is `invalid_arguments`.
+
+### `status` and `list`
+
+`status -RunId <id>` and `list [-Last N]` read the manifests and write nothing. A manifest that is recorded as `running` is reported as `abandoned` when its process no longer exists (or its start time differs by more than 2 seconds from the recorded one). A manifest that cannot be read or does not match the schema is listed as `unreadable` by `list` and is `manifest_invalid` for `status`. An unknown run id is `invalid_arguments`.
+
+### Concurrent runs and the artifact lock
+
+* `specify`, `review` and `revise` take a lock on the specification name in the target (a named mutex derived from the resolved target path and the name, so relative, absolute, trailing-backslash and 8.3 spellings give the same lock). If another run holds it, the command exits 2 with `artifact_in_use` and touches nothing. The lock is released when the process ends, also when it is killed. `scan`, `context` and the read-only commands take no lock.
+* When a run starts while another run recorded as `running`, with a live process and the same Ollama URL, exists (the 50 newest run folders are checked), the new run records the warning `concurrent_run_detected`. Nothing is queued or refused.
+* The telemetry files are appended under a named mutex, so concurrent runs do not interleave records.
+
+### Repository context: `-Include`
+
+`specify -Include "<paths>"` and `context -Include "<paths>"` add files of the target to the prompts of the spec agent, the reviewer and the reviser. The `scan` and `context` stages run first, then the file `runs\<id>\inputs\context.txt` is passed to each agent stage, and the manifest records its hash and the path, SHA-256 and size of each file.
+
+* `-Include` is ONE string: relative paths separated by commas, relative to `-TargetPath`. Entries are not trimmed (`a.md, b.md` is rejected because ` b.md` is not a file of the scan). A comma cannot be part of a path. An empty entry (a leading, trailing or doubled comma) is refused.
+* The rules of `build-context.ps1` decide: no absolute, drive-qualified or rooted path, no `..`, no duplicates, only files that the scan lists, no sensitive names (such as `.env` or `.pem`), only the allowed extensions, no reparse points, at most 24000 characters in total and 20000 bytes per file. Any rejection is `context_invalid` (exit 2) and no model is called.
+* The scan leaves out a top-level `.ai-harness\` folder (a folder of that name deeper in the tree is still scanned). A target that equals or contains the harness root is refused, so `runs\` is never scanned.
+* Without `-Include` no context stage runs and the prompts are the ones of the legacy scripts.
+
+### Retention of `runs\`
+
+Nothing deletes `runs\`. Each run folder keeps its task text in `inputs\task.md`, and the manifests hold absolute paths of your machine. Delete old run folders yourself when you no longer need them, and do not share or commit them (they are ignored by Git).
+
 ## Tests
 
 Run all regression suites from the repository root:

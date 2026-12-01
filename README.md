@@ -155,6 +155,70 @@ A failure before the claim (a bad argument, a taken `-RunId`) prints only the `E
 
 Nothing deletes `runs\`. Each run folder keeps its task text in `inputs\task.md`, and the manifests hold absolute paths of your machine. Delete old run folders yourself when you no longer need them, and do not share or commit them (they are ignored by Git).
 
+## Claude Code
+
+Claude Code orchestrates the harness: it selects the context, runs the CLI, reads the manifest, reviews the output and reports it. The local Ollama agents only return text. Everything they produce, and every piece of target content Claude quotes, is an untrusted draft.
+
+Four files configure it:
+
+| File | Purpose |
+|---|---|
+| `CLAUDE.md` | Rules loaded in every session of the harness (it imports `AGENTS.md`). |
+| `.claude/settings.json` | Permission rules: allow, ask, deny. |
+| `.claude/skills/harness/SKILL.md` | The `/harness` skill: the specification workflow in eight steps. |
+| `.claude/agents/harness-reviewer.md` | The `harness-reviewer` subagent: an independent, read-only review (Read, Grep, Glob; model Sonnet). |
+
+### Starting a session
+
+The files are active only in a session that starts in the harness root (or a worktree of it). The target is added as a directory and reaches the CLI as `-TargetPath <absolute path>`. Do not start in the target and add the harness: the harness settings and `CLAUDE.md` would not load.
+
+* **CLI:** run `claude --add-dir <target>` in the harness root. Claude Code then loads the target's skills and subagents (untrusted; the skill lists them) but not its `CLAUDE.md` or its permission rules. For a target whose `.claude/` content you do not trust, put the target in `permissions.additionalDirectories` of the untracked `.claude/settings.local.json` instead: it gets file access and loads no configuration.
+* **Desktop app (Code tab):** create a local session on the harness folder, then add the target with "+" next to the prompt box, then "Add folder". Keep Worktree off for any session that runs `specify`, `review`, `revise`, `scan` or `context`: in a worktree, `runs\` and `logs\` are written inside the worktree and lost when it is removed (D-416). Worktree on is fine for sessions that only edit the harness. For an untrusted target, use `permissions.additionalDirectories` as in the CLI.
+
+Every harness command runs from the harness root, in this one spelling (forward slashes, so it works from Bash and from PowerShell). Claude never changes the shell's directory before one:
+
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 <command> [options]
+```
+
+### The `/harness` skill
+
+`/harness <task text>` is started only by you (`disable-model-invocation: true`). It follows eight steps: **Clarify**, **Select context**, **Run**, **Read the manifest**, **Review**, **Report**, **Verify**, **Ask**. Long stages (`specify`, `review`, `revise`) run in the background with a `-RunId` that Claude chooses, so the manifest path is known before the end. The skill applies nothing: it asks before any edit, before applying anything and before another workflow run. While it is active, Edit, Write and NotebookEdit are removed until your next message; the text of step 8 is the control for the rest of the workflow.
+
+### Permissions
+
+Each command rule exists for the Bash tool and for the PowerShell tool.
+
+| Decision | Rules |
+|---|---|
+| allow (no prompt) | `status`, `list`, `stages`, `config`, `validate`, `doctor`, `doctor -Json` |
+| ask | `specify`, `review`, `revise`, `scan`, `context`, `architecture`, `plan`, `qa`, `code-review`, `develop`; `git push` |
+| deny | reading `.env*`, `*.pem`, `*.key`, `.credentials.json`, `*.p12`, `*.pfx`, `*.ppk`, `id_rsa*`, `id_ed25519*`, `credentials`, `credentials.*`, `secrets`, `secrets.*`, `.npmrc`, `.pypirc`, `.netrc` (as `**/` and `//**/`); editing `runs/` and `logs/` |
+
+`doctor -LoadCheck` prompts, because it loads models. A command with a redirection, `$(...)` or `;` gets no allow. Deny rules are a second line of defense, not a boundary: the text of `CLAUDE.md` and of the skill is the first.
+
+### Labels and "verified"
+
+| Label | Applies to |
+|---|---|
+| `[UNTRUSTED DRAFT]` | Text a local model produced (spec, review, revision, a PASS or FAIL verdict) and quoted target content. |
+| `[CHECKED: <command> -> exit <n>]` | A deterministic harness command Claude ran in the session, stating only what it checks. |
+| `[CLAUDE REVIEW]` / `[HARNESS-REVIEWER]` | Claude's own review and the subagent's: opinions, not verification. |
+
+"Verified" appears only with a `[CHECKED: ...]` label. A local review PASS or an exit 0 of `specify` does not verify a spec's content.
+
+### Promotion to a user-level skill
+
+Phase 4 does not promote the skill to `~/.claude/skills/`. The promotion needs at least 3 complete workflows on at least 2 target projects, at least 1 failure that the skill reported correctly (exit code, category and message as recorded), no write outside the folders the harness may write, and the owner's explicit approval. The evidence is a report `docs/audits/<date>-phase4-promotion.md` with one row per workflow: run id, target (a short label, not a path), command, exit code, the skill's report of a failure, and the footprint check (`git status --porcelain` of the target outside `.ai-harness\` and of the harness outside `runs\` and `logs\`, equal before and after).
+
+### Offline checker
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test-claude-integration.ps1
+```
+
+It checks the four files without Claude Code, network or Ollama: the frontmatter, the skill's steps and commands, the subagent's tool list, the permission decisions (with a model of the documented matching rules, not Claude Code itself), the README section, and the Phase 4 footprint against the tag `phase4-base`. `scripts\test-all.ps1` runs it too. The live checks (what Claude Code really allows and loads) are manual.
+
 ## Tests
 
 Run all regression suites from the repository root:

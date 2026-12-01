@@ -15,7 +15,15 @@
       - AC-410 (git diff --name-status phase4-base lists only the Affected Files of Phase 4;
         the mutation "AGENTS.md touched" is found; skipped, and reported as SKIPPED_TESTS,
         where git or the tag is absent).
-    The skill, the subagent and the README belong to package B and are not checked here.
+    Package B adds:
+      - AC-401 (the rest: the skill and the subagent are present, tracked, and their frontmatter
+        parses and holds the required fields; no allowed-tools in the skill);
+      - AC-404 (the subagent's tools are exactly Read, Grep, Glob; no forbidden field; the
+        mutations Bash, Edit, mcp__x and a removed tools line are found);
+      - AC-407 (the skill's eight steps in order, its phrases, the canonical command form, and
+        each command line decided by the AC-405 matcher: read-only allow, workflow ask);
+      - AC-408 for the skill (250 lines) and the subagent (120 lines);
+      - AC-411 (the README section "Claude Code", with the promotion criteria).
 
     The permission matcher models the DOCUMENTED rules of Claude Code (CC-08 to CC-11):
     deny, then ask, then allow; "*" matches any text; "x *" also matches the bare "x"; a
@@ -103,6 +111,11 @@ $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $claudeMdPath = Join-Path $root "CLAUDE.md"
 $settingsPath = Join-Path $root ".claude\settings.json"
 $gitignorePath = Join-Path $root ".gitignore"
+
+# Files of package B
+$skillPath = Join-Path $root ".claude\skills\harness\SKILL.md"
+$agentPath = Join-Path $root ".claude\agents\harness-reviewer.md"
+$readmePath = Join-Path $root "README.md"
 
 # Reads a file as bytes and as strictly decoded UTF-8 text (no BOM stripping).
 function Read-FileParts {
@@ -536,6 +549,175 @@ function Get-ClaudeMdFindings {
 }
 
 # ---------------------------------------------------------------------------
+# Package B: the skill (AC-401, AC-407), the subagent (AC-401, AC-404), the README (AC-411)
+# ---------------------------------------------------------------------------
+
+# A frontmatter field by its name, ignoring case, "-" and "_" (so allowed-tools, allowedTools
+# and allowed_tools are the same key). Returns @{ Found; Value }.
+function Get-FrontmatterField {
+    param($Fields, [string]$Name)
+    $want = ($Name -replace '[-_]', '').ToLowerInvariant()
+    foreach ($k in @($Fields.Keys)) {
+        if ((([string]$k) -replace '[-_]', '').ToLowerInvariant() -ceq $want) { return @{ Found = $true; Value = $Fields[$k] } }
+    }
+    return @{ Found = $false; Value = $null }
+}
+
+# The text after the closing --- of the frontmatter.
+function Get-FrontmatterBody {
+    param([string]$Text)
+    $lines = $Text -split "\r?\n"
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ([string]::Equals($lines[$i], "---", [System.StringComparison]::Ordinal)) { return (($lines | Select-Object -Skip ($i + 1)) -join "`n") }
+    }
+    return ""
+}
+
+# Unquoted scalar values that a real YAML parser would read differently or refuse: ": " or " #"
+# inside, or a leading indicator character (a flow list "[", a block scalar "|", an alias "*").
+function Get-YamlScalarFindings {
+    param([string]$Name, [string]$Text)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $lines = $Text -split "\r?\n"
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ([string]::Equals($lines[$i], "---", [System.StringComparison]::Ordinal)) { break }
+        if ($lines[$i] -match '^([A-Za-z][A-Za-z0-9_-]*):[ \t]+(.+?)[ \t]*$') {
+            $value = $Matches[2]
+            if ($value.StartsWith('"') -or $value.StartsWith("'")) { continue }
+            if ($value.Contains(": ") -or $value.Contains(" #") -or $value -match '^[\[\]{}>|*&!%@`,?-]') {
+                $found.Add("$Name frontmatter line $($i + 1): the unquoted value of '$($Matches[1])' is not a plain YAML scalar")
+            }
+        }
+    }
+    return @($found.ToArray())
+}
+
+# AC-401 for the skill (FR-402, D-402, D-405, CC-02, CC-03).
+function Get-SkillFrontmatterFindings {
+    param([string]$Text)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $fm = Read-Frontmatter $Text
+    if (-not $fm.Ok) { $found.Add("skill frontmatter does not parse: $($fm.Error)"); return @($found.ToArray()) }
+    $f = $fm.Fields
+    $name = Get-FrontmatterField $f "name"
+    if ([string]$name.Value -cne "harness") { $found.Add("skill name is not 'harness': [$($name.Value)]") }
+    $desc = Get-FrontmatterField $f "description"
+    if (-not ($desc.Value -is [string]) -or ([string]$desc.Value).Trim() -eq "") { $found.Add("skill has no non-empty description") }
+    $dmi = Get-FrontmatterField $f "disable-model-invocation"
+    if ([string]$dmi.Value -cne "true") { $found.Add("skill disable-model-invocation is not true: [$($dmi.Value)]") }
+    $hint = Get-FrontmatterField $f "argument-hint"
+    if (-not ($hint.Value -is [string]) -or ([string]$hint.Value).Trim() -eq "") { $found.Add("skill has no argument-hint") }
+    $dis = @(ConvertTo-FrontmatterList (Get-FrontmatterField $f "disallowed-tools").Value)
+    foreach ($t in @("Edit", "Write", "NotebookEdit")) { if ($dis -cnotcontains $t) { $found.Add("skill disallowed-tools lacks $t") } }
+    if ((Get-FrontmatterField $f "allowed-tools").Found) { $found.Add("skill has allowed-tools (it pre-approves tools, CC-03)") }
+    foreach ($y in (Get-YamlScalarFindings "skill" $Text)) { $found.Add($y) }
+    return @($found.ToArray())
+}
+
+# AC-401 and AC-404 for the subagent (FR-403, D-406, CC-05).
+function Get-AgentFrontmatterFindings {
+    param([string]$Text)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $fm = Read-Frontmatter $Text
+    if (-not $fm.Ok) { $found.Add("subagent frontmatter does not parse: $($fm.Error)"); return @($found.ToArray()) }
+    $f = $fm.Fields
+    $name = Get-FrontmatterField $f "name"
+    if ([string]$name.Value -cne "harness-reviewer") { $found.Add("subagent name is not 'harness-reviewer': [$($name.Value)]") }
+    $desc = Get-FrontmatterField $f "description"
+    if (-not ($desc.Value -is [string]) -or ([string]$desc.Value).Trim() -eq "") { $found.Add("subagent has no non-empty description") }
+    $model = Get-FrontmatterField $f "model"
+    if ([string]$model.Value -cne "sonnet") { $found.Add("subagent model is not sonnet: [$($model.Value)]") }
+
+    # AC-404: tools is exactly {Read, Grep, Glob}; without it every tool is inherited (CC-05).
+    $toolsField = Get-FrontmatterField $f "tools"
+    if (-not $toolsField.Found) { $found.Add("subagent has no tools line (it would inherit every tool, CC-05)") }
+    else {
+        $tools = @(ConvertTo-FrontmatterList $toolsField.Value)
+        foreach ($d in @($tools | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })) { $found.Add("subagent tools has a duplicate: $d") }
+        foreach ($t in @("Read", "Grep", "Glob")) { if ($tools -cnotcontains $t) { $found.Add("subagent tools lacks $t") } }
+        foreach ($t in $tools) { if (@("Read", "Grep", "Glob") -cnotcontains $t) { $found.Add("subagent tools has a tool outside Read, Grep, Glob: $t") } }
+    }
+    foreach ($k in @("permissionMode", "mcpServers", "hooks", "skills", "isolation")) {
+        if ((Get-FrontmatterField $f $k).Found) { $found.Add("subagent frontmatter has the forbidden field $k") }
+    }
+    $dis = @(ConvertTo-FrontmatterList (Get-FrontmatterField $f "disallowedTools").Value)
+    foreach ($t in @("Read", "Grep", "Glob")) { if ($dis -ccontains $t) { $found.Add("subagent disallowedTools removes $t") } }
+    foreach ($y in (Get-YamlScalarFindings "subagent" $Text)) { $found.Add($y) }
+    return @($found.ToArray())
+}
+
+$expectedStepTitles = @("Clarify", "Select context", "Run", "Read the manifest", "Review", "Report", "Verify", "Ask")
+$readOnlyCommands = @("status", "list", "stages", "config", "validate", "doctor")
+$askCommands = @("specify", "review", "revise", "scan", "context", "architecture", "plan", "qa", "code-review", "develop")
+
+# AC-407 for the skill body (FR-402, FR-407). Every "powershell.exe ..." in the skill uses the
+# canonical form; each read-only command line gets allow from the AC-405 matcher and each
+# workflow command line gets ask, so the skill and settings.json cannot drift apart.
+function Get-SkillBodyFindings {
+    param([string]$Text, $Settings)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $body = Get-FrontmatterBody $Text
+
+    $steps = @((Remove-CodeFromMarkdown $body) -split "\n" | Where-Object { $_ -match '^\d+\.[ \t]' })
+    if ($steps.Count -ne $expectedStepTitles.Count) { $found.Add("skill has $($steps.Count) numbered steps (expected exactly $($expectedStepTitles.Count))") }
+    for ($i = 0; $i -lt [Math]::Min($steps.Count, $expectedStepTitles.Count); $i++) {
+        $want = "$($i + 1). **$($expectedStepTitles[$i]).**"
+        if (-not $steps[$i].StartsWith($want, [System.StringComparison]::Ordinal)) { $found.Add("skill step $($i + 1) does not start with [$want]: [$($steps[$i])]") }
+    }
+
+    foreach ($w in @("-RunId", "run_in_background", "harness-reviewer", "[UNTRUSTED DRAFT]", "[CHECKED:", "harness root", '$ARGUMENTS')) {
+        if (-not $body.Contains($w)) { $found.Add("skill lacks the text '$w'") }
+    }
+    $sentences = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
+    if (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'directory' }).Count -eq 0) { $found.Add("skill lacks one sentence with 'harness root' and 'directory' (F-01)") }
+    if ($Text.Contains("scripts\harness.ps1")) { $found.Add("skill spells scripts\harness.ps1 with a backslash (CC-18)") }
+
+    $readOnlySeen = 0
+    foreach ($m in [regex]::Matches($Text, 'powershell\.exe[^`\r\n]*')) {
+        $line = $m.Value.TrimEnd()
+        if (-not $line.StartsWith("$canon ", [System.StringComparison]::Ordinal)) { $found.Add("skill command is not in the canonical form: [$line]"); continue }
+        $sub = ($line.Substring($canon.Length + 1) -split ' ')[0]
+        $want = $null
+        if ($readOnlyCommands -ccontains $sub) {
+            if ($line -match '-LoadCheck') { $want = "not-allow" } else { $want = "allow"; $readOnlySeen++ }
+        }
+        elseif ($askCommands -ccontains $sub) { $want = "ask" }
+        if ($null -eq $want) { continue }
+        foreach ($tool in @("Bash", "PowerShell")) {
+            $got = Get-PermissionDecision $Settings $tool $line
+            if (($want -ceq "not-allow" -and $got -ceq "allow") -or ($want -cne "not-allow" -and $got -cne $want)) {
+                $found.Add("skill command gets $got from $tool (expected $want): [$line]")
+            }
+        }
+    }
+    if ($readOnlySeen -eq 0) { $found.Add("skill has no read-only command line (status, validate) to check against settings.json") }
+    return @($found.ToArray())
+}
+
+# AC-411: the README section "## Claude Code" (FR-405, FR-408).
+function Get-ReadmeFindings {
+    param([string]$Text)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $lines = $Text -split "\r?\n"
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## Claude Code[ \t]*$') { $start = $i; break } }
+    if ($start -lt 0) { $found.Add("README has no section '## Claude Code'"); return @($found.ToArray()) }
+    $end = $lines.Count
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## ') { $end = $i; break } }
+    $section = ($lines[$start..($end - 1)]) -join "`n"
+
+    $words = @($canon, "CLAUDE.md", ".claude/settings.json", ".claude/skills/harness/SKILL.md", ".claude/agents/harness-reviewer.md",
+        "--add-dir", "Add folder", "Worktree", "approval", "promotion", "phase4-promotion", "test-claude-integration")
+    foreach ($t in $expectedStepTitles) { $words += "**$t**" }
+    foreach ($w in $words) { if (-not $section.Contains($w)) { $found.Add("README section Claude Code lacks '$w'") } }
+    $sentences = @([regex]::Split(($section -replace "\s+", " "), '(?<=[.!?])\s+'))
+    if (@($sentences | Where-Object { $_ -match '\b3\b' -and $_ -match '\b2\b' -and $_ -match 'workflows' -and $_ -match 'target projects' }).Count -eq 0) {
+        $found.Add("README section Claude Code lacks the promotion sentence with 3 workflows and 2 target projects")
+    }
+    return @($found.ToArray())
+}
+
+# ---------------------------------------------------------------------------
 # AC-408: encoding, no absolute path, size
 # ---------------------------------------------------------------------------
 
@@ -543,7 +725,8 @@ function Get-EncodingFindings {
     param([string]$Name, [byte[]]$Bytes, [string]$Text, [int]$MaxLines = 0, [int]$MaxBytes = 0)
     $found = New-Object 'System.Collections.Generic.List[string]'
     if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { $found.Add("$Name starts with a BOM") }
-    if ($Text.TrimStart([char]0xFEFF) -match '^\s+---' -or ($Text.StartsWith([string][char]0xFEFF) -and $Text.TrimStart([char]0xFEFF).StartsWith("---"))) {
+    # Ordinal: a culture-aware StartsWith ignores the zero-width BOM character and is always true.
+    if ($Text.TrimStart([char]0xFEFF) -match '^\s+---' -or ($Text.StartsWith([string][char]0xFEFF, [System.StringComparison]::Ordinal) -and $Text.TrimStart([char]0xFEFF).StartsWith("---", [System.StringComparison]::Ordinal))) {
         $found.Add("$Name has a frontmatter that does not start at byte 0")
     }
     foreach ($rule in @(
@@ -644,13 +827,13 @@ Test-Case "AC-401 CLAUDE.md and .claude/settings.json exist and settings.json pa
     Assert-True "CLAUDE.md is not empty" ($claude.Text.Trim().Length -gt 0)
 }
 
-Test-Case "AC-401 CLAUDE.md and .claude/settings.json are tracked by git (skipped without git)" {
+Test-Case "AC-401 CLAUDE.md, .claude/settings.json, the skill and the subagent are tracked by git (skipped without git)" {
     if ($null -eq $gitExe) {
         Write-Host "       [SKIP] git is not available: tracking was not verified" -ForegroundColor Yellow
         $script:skippedIds.Add("AC-401-tracked")
         return
     }
-    foreach ($rel in @("CLAUDE.md", ".claude/settings.json")) {
+    foreach ($rel in @("CLAUDE.md", ".claude/settings.json", ".claude/skills/harness/SKILL.md", ".claude/agents/harness-reviewer.md")) {
         $null = Invoke-GitRead @("ls-files", "--error-unmatch", "--", $rel)
         Assert-Equal "git ls-files $rel exit code" 0 $script:gitExit
     }
@@ -773,6 +956,136 @@ Test-Case "AC-406 mutation: no @AGENTS.md line, or one only inside a fence or a 
 }
 
 Write-Host ""
+Write-Host "=== AC-401, AC-407: the /harness skill ===" -ForegroundColor Cyan
+
+$skillParts = $null
+try { $skillParts = Read-FileParts $skillPath } catch { Write-Host "       the skill could not be read: $($_.Exception.Message)" -ForegroundColor Red }
+
+# Replaces one exact text; throws when it is absent, so a mutation never silently does nothing.
+function Set-Mutation {
+    param([string]$Text, [string]$Old, [string]$New)
+    if (-not $Text.Contains($Old)) { throw "mutation text not found: [$Old]" }
+    return $Text.Replace($Old, $New)
+}
+
+Test-Case "AC-401 the skill frontmatter parses: name harness, a description, disable-model-invocation true, an argument-hint, disallowed-tools Edit, Write, NotebookEdit, no allowed-tools" {
+    Assert-True "the skill was read" ($null -ne $skillParts)
+    Assert-NoFindings "skill frontmatter" (Get-SkillFrontmatterFindings $skillParts.Text)
+}
+
+Test-Case "AC-401 mutations of the skill frontmatter: no closing ---, no or false disable-model-invocation, an allowed-tools, NotebookEdit missing, another name, an unquoted ': ' each fail" {
+    Assert-True "the skill was read" ($null -ne $skillParts)
+    $t = $skillParts.Text -replace "\r\n", "`n"
+    $noClose = ($t -split "`n" | Select-Object -First 9) -join "`n"
+    foreach ($m in @(
+            @{ What = "no closing ---"; Text = (Set-Mutation $t "`n---`n`n# /harness" "`n`n# /harness") },
+            @{ What = "disable-model-invocation removed"; Text = (Set-Mutation $t "disable-model-invocation: true`n" "") },
+            @{ What = "disable-model-invocation false"; Text = (Set-Mutation $t "disable-model-invocation: true" "disable-model-invocation: false") },
+            @{ What = "allowed-tools added"; Text = (Set-Mutation $t "disable-model-invocation: true" "disable-model-invocation: true`nallowed-tools: Read") },
+            @{ What = "allowedTools spelling added"; Text = (Set-Mutation $t "disable-model-invocation: true" "disable-model-invocation: true`nallowedTools: Read") },
+            @{ What = "NotebookEdit missing"; Text = (Set-Mutation $t "  - NotebookEdit`n" "") },
+            @{ What = "other name"; Text = (Set-Mutation $t "name: harness`n" "name: harness2`n") },
+            @{ What = "unquoted ': '"; Text = (Set-Mutation $t "argument-hint: `"[task text]`"" "argument-hint: task: text") },
+            @{ What = "frontmatter cut"; Text = $noClose })) {
+        Assert-HasFindings $m.What (Get-SkillFrontmatterFindings $m.Text)
+    }
+}
+
+Test-Case "AC-407 the skill has exactly eight steps in order, the phrases, the F-01 sentence, and every command in the canonical form decided as in settings.json (read-only allow, workflow ask)" {
+    Assert-True "the skill was read" ($null -ne $skillParts)
+    Assert-True "settings.json was parsed" ($null -ne $settings)
+    Assert-NoFindings "skill body" (Get-SkillBodyFindings $skillParts.Text $settings)
+}
+
+Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a backslash spelling, another option order, a read-only line with a redirection, no run_in_background each fail" {
+    Assert-True "the skill was read" ($null -ne $skillParts)
+    $t = $skillParts.Text -replace "\r\n", "`n"
+    $swapped = (Set-Mutation (Set-Mutation (Set-Mutation $t "5. **Review.**" "5. **@@.**") "6. **Report.**" "6. **Review.**") "5. **@@.**" "5. **Report.**")
+    $askStart = $t.IndexOf("8. **Ask.**")
+    $removed = $t.Substring(0, $askStart)
+    $statusLine = "$canon status -RunId {run id} -Json"
+    foreach ($m in @(
+            @{ What = "titles 5 and 6 swapped"; Text = $swapped },
+            @{ What = "step 8 removed"; Text = $removed },
+            @{ What = "scripts\harness.ps1"; Text = (Set-Mutation $t $statusLine ($statusLine.Replace("scripts/harness.ps1", "scripts\harness.ps1"))) },
+            @{ What = "option order"; Text = (Set-Mutation $t $statusLine ($statusLine.Replace("-NoProfile -ExecutionPolicy Bypass", "-ExecutionPolicy Bypass -NoProfile"))) },
+            @{ What = "redirection"; Text = (Set-Mutation $t $statusLine "$statusLine > out.txt") },
+            @{ What = "no run_in_background"; Text = $t.Replace("run_in_background", "background") },
+            @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
+        if ($m.What -ceq "doctor -LoadCheck line") {
+            # a -LoadCheck line is not read-only: it must not get allow, and it does not (no finding)
+            Assert-NoFindings $m.What (Get-SkillBodyFindings $m.Text $settings)
+            continue
+        }
+        Assert-HasFindings $m.What (Get-SkillBodyFindings $m.Text $settings)
+    }
+    # drift: settings.json without the allow of status makes the skill's status line fail
+    $s = New-SettingsClone
+    $s.permissions.allow = @($s.permissions.allow | Where-Object { $_ -notmatch ' status \*\)$' })
+    Assert-HasFindings "status allow removed from settings" (Get-SkillBodyFindings $t $s)
+}
+
+Write-Host ""
+Write-Host "=== AC-401, AC-404: the harness-reviewer subagent ===" -ForegroundColor Cyan
+
+$agentParts = $null
+try { $agentParts = Read-FileParts $agentPath } catch { Write-Host "       the subagent could not be read: $($_.Exception.Message)" -ForegroundColor Red }
+
+Test-Case "AC-401 and AC-404 the subagent frontmatter parses: name harness-reviewer, a description, model sonnet, tools exactly Read, Grep, Glob, no forbidden field" {
+    Assert-True "the subagent was read" ($null -ne $agentParts)
+    Assert-NoFindings "subagent frontmatter" (Get-AgentFrontmatterFindings $agentParts.Text)
+    $body = Get-FrontmatterBody $agentParts.Text
+    foreach ($w in @("[HARNESS-REVIEWER]", "REVIEW: PASS", "REVIEW: FAIL", "REVIEW: INCONCLUSIVE", "blocking", "major", "minor", "untrusted", "not verification")) {
+        Assert-True "subagent body has '$w'" ($body.Contains($w))
+    }
+}
+
+Test-Case "AC-404 mutations: tools with Bash, Edit or mcp__x, a removed tools line, a duplicate, a YAML list with Write, permissionMode, mcpServers, hooks, skills, isolation, disallowedTools Read, another model each fail; the YAML list form of the same three passes" {
+    Assert-True "the subagent was read" ($null -ne $agentParts)
+    $t = $agentParts.Text -replace "\r\n", "`n"
+    $line = "tools: Read, Grep, Glob`n"
+    foreach ($m in @(
+            @{ What = "Bash"; New = "tools: Read, Grep, Glob, Bash`n" },
+            @{ What = "Edit"; New = "tools: Read, Edit, Grep, Glob`n" },
+            @{ What = "mcp__x"; New = "tools: Read, Grep, Glob, mcp__x`n" },
+            @{ What = "tools removed"; New = "" },
+            @{ What = "duplicate"; New = "tools: Read, Grep, Glob, Read`n" },
+            @{ What = "YAML list with Write"; New = "tools:`n  - Read`n  - Grep`n  - Glob`n  - Write`n" },
+            @{ What = "permissionMode"; New = "$line" + "permissionMode: plan`n" },
+            @{ What = "mcpServers"; New = "$line" + "mcpServers:`n  - x`n" },
+            @{ What = "hooks"; New = "$line" + "hooks:`n  - x`n" },
+            @{ What = "skills"; New = "$line" + "skills:`n  - x`n" },
+            @{ What = "isolation"; New = "$line" + "isolation: worktree`n" },
+            @{ What = "disallowedTools Read"; New = "$line" + "disallowedTools: Read`n" })) {
+        Assert-HasFindings $m.What (Get-AgentFrontmatterFindings (Set-Mutation $t $line $m.New))
+    }
+    Assert-HasFindings "model opus" (Get-AgentFrontmatterFindings (Set-Mutation $t "model: sonnet" "model: opus"))
+    Assert-NoFindings "YAML list of the same three" (Get-AgentFrontmatterFindings (Set-Mutation $t $line "tools:`n  - Read`n  - Grep`n  - Glob`n"))
+}
+
+Write-Host ""
+Write-Host "=== AC-411: the README section Claude Code ===" -ForegroundColor Cyan
+
+$readmeText = $null
+try { $readmeText = (Read-FileParts $readmePath).Text } catch { Write-Host "       README.md could not be read: $($_.Exception.Message)" -ForegroundColor Red }
+
+Test-Case "AC-411 README has a section '## Claude Code' with the invocation, the four files, the eight steps, --add-dir, Add folder, Worktree and the promotion criteria" {
+    Assert-True "README was read" ($null -ne $readmeText)
+    Assert-NoFindings "README" (Get-ReadmeFindings $readmeText)
+}
+
+Test-Case "AC-411 mutations: no section, no 'Add folder', 'three' for 3, no phase4-promotion, a required word only after the section each fail" {
+    Assert-True "README was read" ($null -ne $readmeText)
+    $t = $readmeText -replace "\r\n", "`n"
+    Assert-HasFindings "no section" (Get-ReadmeFindings (Set-Mutation $t "## Claude Code`n" "## Claude Codes`n"))
+    Assert-HasFindings "no Add folder" (Get-ReadmeFindings $t.Replace('"Add folder"', '"Add"'))
+    Assert-HasFindings "three" (Get-ReadmeFindings (Set-Mutation $t "at least 3 complete workflows" "at least three complete workflows"))
+    Assert-HasFindings "no phase4-promotion" (Get-ReadmeFindings $t.Replace("phase4-promotion", "phase4-x"))
+    $moved = (Set-Mutation $t "## Claude Code`n" "## Claude Code`n`n## Moved`n")
+    Assert-HasFindings "content outside the section" (Get-ReadmeFindings $moved)
+}
+
+Write-Host ""
 Write-Host "=== AC-408: encoding, project-agnostic, size ===" -ForegroundColor Cyan
 
 Test-Case "AC-408 CLAUDE.md and settings.json: no BOM, no drive letter or user path, CLAUDE.md within 120 lines and 8192 bytes" {
@@ -797,6 +1110,21 @@ Test-Case "AC-408 mutation: adding C:\Users\x fails; adding https://code.claude.
     Assert-HasFindings "BOM" (Get-EncodingFindings "CLAUDE.md" $bom ([string][char]0xFEFF + $text))
     $long = ((1..130) | ForEach-Object { "line" }) -join "`n"
     Assert-HasFindings "130 lines" (Get-EncodingFindings "CLAUDE.md" ($utf8Strict.GetBytes($long)) $long 120 8192)
+}
+
+Test-Case "AC-408 the skill (at most 250 lines) and the subagent (at most 120 lines): no BOM, frontmatter at byte 0, no drive letter or user path; a BOM, a C:\Users path and 251 lines fail" {
+    Assert-True "the skill was read" ($null -ne $skillParts)
+    Assert-True "the subagent was read" ($null -ne $agentParts)
+    Assert-NoFindings "skill" (Get-EncodingFindings "SKILL.md" $skillParts.Bytes $skillParts.Text 250 0)
+    Assert-NoFindings "subagent" (Get-EncodingFindings "harness-reviewer.md" $agentParts.Bytes $agentParts.Text 120 0)
+    Assert-True "skill starts with --- at byte 0" ($skillParts.Bytes.Length -ge 3 -and $skillParts.Bytes[0] -eq 0x2D -and $skillParts.Bytes[1] -eq 0x2D -and $skillParts.Bytes[2] -eq 0x2D)
+    Assert-True "subagent starts with --- at byte 0" ($agentParts.Bytes.Length -ge 3 -and $agentParts.Bytes[0] -eq 0x2D -and $agentParts.Bytes[1] -eq 0x2D -and $agentParts.Bytes[2] -eq 0x2D)
+    $bom = [byte[]](@(0xEF, 0xBB, 0xBF) + [byte[]]$agentParts.Bytes)
+    Assert-HasFindings "subagent BOM" (Get-EncodingFindings "harness-reviewer.md" $bom ([string][char]0xFEFF + $agentParts.Text) 120 0)
+    $withPath = $skillParts.Text + "`nC:\Users\x`n"
+    Assert-HasFindings "skill C:\Users\x" (Get-EncodingFindings "SKILL.md" ($utf8Strict.GetBytes($withPath)) $withPath 250 0)
+    $long = $agentParts.Text + (((1..120) | ForEach-Object { "line" }) -join "`n")
+    Assert-HasFindings "subagent over 120 lines" (Get-EncodingFindings "harness-reviewer.md" ($utf8Strict.GetBytes($long)) $long 120 0)
 }
 
 Test-Case ".gitignore lists .claude/worktrees/ (D-413) and keeps .claude/settings.local.json ignored and .claude/settings.json tracked" {

@@ -327,8 +327,8 @@ try {
         Assert-Equal "transport_reset OnRetry" "2|2|transport_reset|5" ($resetRetry.List -join ",")
     }
 
-    Test-Case "AC-332 the classifier by itself: the hints of http_5xx and transport_reset are not reworded (RN-16), the new hint is its own text, and the new category is by name not retryable" {
-        $retryText = "A model request is repeated up to ollama.maxAttempts times; the availability check is asked once. If the Ollama log shows a GPU or CUDA initialization error, restarting the Ollama server usually clears it."
+    Test-Case "AC-332 the classifier by itself: the hints of http_5xx and transport_reset carry the OQ-318 wording (RN-16 retired: they were unchanged only until OQ-318), the new hint is its own text, and the new category is by name not retryable" {
+        $retryText = "A model request is repeated up to ollama.maxAttempts times; the availability check is asked once. Check that Ollama is running, then look at the Ollama log."
         Assert-Equal "http_5xx hint" ("The Ollama server answered with a server error. " + $retryText) (Get-AgentErrorCategory -Category "http_5xx").hint
         Assert-Equal "transport_reset hint" ("The connection to Ollama was dropped. " + $retryText) (Get-AgentErrorCategory -Category "transport_reset").hint
         $named = Get-AgentErrorCategory -Category "model_load_failed"

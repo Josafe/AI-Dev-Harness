@@ -588,7 +588,7 @@ try {
     }
 
     foreach ($reviewHint in @(
-            @{ Name = "500"; Step = (New-Step "http" @{ status = 500; body = '{"error":"boom from the fake server"}' }); Category = "http_5xx"; Phrase = "GPU or CUDA" },
+            @{ Name = "500"; Step = (New-Step "http" @{ status = 500; body = '{"error":"boom from the fake server"}' }); Category = "http_5xx"; Phrase = "Check that Ollama is running" },
             @{ Name = "timeout"; Step = (New-Step "status" @{ webStatus = "Timeout" }); Category = "timeout"; Phrase = "timeoutSec" })) {
         foreach ($target in @(@{ Key = "review"; Script = "review-spec.ps1" })) {
             Test-Case "N-15 $($target.Script) the hint of $($reviewHint.Category) follows its Category line" {
@@ -604,7 +604,7 @@ try {
         $run = Invoke-Case -Name "n15-rv-500" -ConfigText $matrixConfig -Script "review-spec.ps1" -TagsSteps $tagsAlpha -GenerateSteps @((New-Step "http" @{ status = 500; body = '{"error":"boom from the fake server"}' })) -RepeatLastGenerate -TypedExceptions
         Assert-Guards $run
         Assert-Equal "exit code" 2 $run.ExitCode
-        Assert-LineBlock $run @("=== OLLAMA ERROR ===", "Ollama request failed: http_5xx: boom from the fake server", "Category: http_5xx", @{ Prefix = "Hint: "; Contains = "GPU or CUDA" })
+        Assert-LineBlock $run @("=== OLLAMA ERROR ===", "Ollama request failed: http_5xx: boom from the fake server", "Category: http_5xx", @{ Prefix = "Hint: "; Contains = "Check that Ollama is running" })
         $empty = Invoke-Case -Name "n15-rv-empty" -ConfigText $matrixConfig -Script "review-spec.ps1" -TagsSteps $tagsAlpha -GenerateSteps @((New-Step "ok" @{ response = " "; doneReason = "stop" }))
         Assert-Guards $empty
         Assert-LineBlock $empty @("=== REVIEWER OUTPUT ERROR ===", "Reviewer returned an empty response.", "Category: empty_response", @{ Prefix = "Hint: "; Contains = "empty answer" })

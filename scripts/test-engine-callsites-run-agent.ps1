@@ -482,7 +482,7 @@ try {
         $run = Invoke-Case -Name "n15-run-500" -ConfigText $matrixConfig -TagsSteps $tagsAlpha -GenerateSteps @((New-Step "http" @{ status = 500; body = '{"error":"boom from the fake server"}' })) -RepeatLastGenerate -TypedExceptions
         Assert-Guards $run
         Assert-Equal "exit code" 1 $run.ExitCode
-        Assert-LineBlock $run @("=== OLLAMA ERROR ===", "Status: 500", "boom from the fake server", "Category: http_5xx", @{ Prefix = "Hint: "; Contains = "GPU or CUDA" }, "=== END OLLAMA ERROR ===")
+        Assert-LineBlock $run @("=== OLLAMA ERROR ===", "Status: 500", "boom from the fake server", "Category: http_5xx", @{ Prefix = "Hint: "; Contains = "Check that Ollama is running" }, "=== END OLLAMA ERROR ===")
     }
 
     Test-Case "N-15 run-agent a failure without an HTTP status: no Status line, the block is OLLAMA ERROR, detail, Category, Hint, END" {

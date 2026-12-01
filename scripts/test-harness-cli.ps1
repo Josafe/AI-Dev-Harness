@@ -315,6 +315,14 @@ try {
         Assert-True "no Json switch" (-not $parsed.options.Contains("Json"))
     }
 
+    Test-Case "AC-328 (OQ-315) a -Name of 64 characters is accepted, one of 65 is refused with a message that states the limit" {
+        $ok = Test-HarnessCliInvocation -Command "specify" -Options @{ TargetPath = $targetDir; Name = ("a" * 64); Task = "t" } -HarnessRoot $harnessRoot
+        Assert-Equal "64 accepted" "True" $ok.ok
+        $bad = Test-HarnessCliInvocation -Command "specify" -Options @{ TargetPath = $targetDir; Name = ("a" * 65); Task = "t" } -HarnessRoot $harnessRoot
+        Assert-Equal "65 refused" "False" $bad.ok
+        Assert-True "the message states the limit ($($bad.message))" ([string]$bad.message).Contains("64")
+    }
+
     Test-Case "AC-301 -Include is one comma-separated string (D-306)" {
         Use-RecordingHandlers
         try {
@@ -380,6 +388,7 @@ try {
         "-Name that ends in a dot"                     = @("specify", "-TargetPath", $targetDir, "-Name", "feature.", "-Task", "t")
         "-Name with a device name"                     = @("specify", "-TargetPath", $targetDir, "-Name", "con.x", "-Task", "t")
         "-Name that starts with a dot"                 = @("specify", "-TargetPath", $targetDir, "-Name", ".feature", "-Task", "t")
+        "-Name of 65 characters (OQ-315)"              = @("specify", "-TargetPath", $targetDir, "-Name", ("a" * 65), "-Task", "t")
         "-RunId with a device name"                    = @("scan", "-TargetPath", $targetDir, "-RunId", "nul")
         "-RunId with a separator"                      = @("scan", "-TargetPath", $targetDir, "-RunId", "a\b")
         "-RunId of status that is not an id"           = @("status", "-RunId", "..")

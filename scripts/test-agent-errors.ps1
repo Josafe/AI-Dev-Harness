@@ -419,10 +419,12 @@ try {
         Assert-Equal "categories checked" 11 $seen.Count
     }
 
-    Test-Case "FR-211 the hints of http_5xx and transport_reset mention restarting the Ollama server (the spec's example)" {
+    Test-Case "FR-211 (OQ-318) the hints of http_5xx and transport_reset point to the Ollama server and its log; they no longer blame a GPU or CUDA load or suggest a restart" {
         foreach ($category in @("http_5xx", "transport_reset")) {
             $hint = [string](Get-AgentErrorCategory -Category $category).hint
-            Assert-True "$category mentions restarting" ($hint.IndexOf("restart", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            Assert-True "$category does not suggest a restart" ($hint.IndexOf("restart", [System.StringComparison]::OrdinalIgnoreCase) -lt 0)
+            Assert-True "$category does not blame GPU or CUDA" ($hint.IndexOf("GPU", [System.StringComparison]::Ordinal) -lt 0 -and $hint.IndexOf("CUDA", [System.StringComparison]::Ordinal) -lt 0)
+            Assert-True "$category names the Ollama log" ($hint.IndexOf("Ollama log", [System.StringComparison]::Ordinal) -ge 0)
             Assert-True "$category mentions Ollama" ($hint.IndexOf("Ollama", [System.StringComparison]::Ordinal) -ge 0)
         }
     }
@@ -433,7 +435,7 @@ try {
             Assert-True "$category does not say every attempt" ($hint.IndexOf("every attempt", [System.StringComparison]::OrdinalIgnoreCase) -lt 0)
             Assert-True "$category names ollama.maxAttempts" ($hint.IndexOf("ollama.maxAttempts", [System.StringComparison]::Ordinal) -ge 0)
             Assert-True "$category says the availability check is asked once" ($hint.IndexOf("availability check is asked once", [System.StringComparison]::Ordinal) -ge 0)
-            Assert-True "$category still mentions the GPU or CUDA log and the restart" ($hint.IndexOf("GPU or CUDA", [System.StringComparison]::Ordinal) -ge 0 -and $hint.IndexOf("restarting the Ollama server", [System.StringComparison]::Ordinal) -ge 0)
+            Assert-True "$category tells the user to check that Ollama is running" ($hint.IndexOf("Check that Ollama is running", [System.StringComparison]::Ordinal) -ge 0)
         }
     }
 

@@ -561,7 +561,7 @@ try {
     }
 
     foreach ($reviewHint in @(
-            @{ Name = "500"; Step = (New-Step "http" @{ status = 500; body = '{"error":"boom from the fake server"}' }); Category = "http_5xx"; Phrase = "GPU or CUDA" },
+            @{ Name = "500"; Step = (New-Step "http" @{ status = 500; body = '{"error":"boom from the fake server"}' }); Category = "http_5xx"; Phrase = "Check that Ollama is running" },
             @{ Name = "timeout"; Step = (New-Step "status" @{ webStatus = "Timeout" }); Category = "timeout"; Phrase = "timeoutSec" })) {
         foreach ($target in @(@{ Key = "revise"; Script = "revise-spec.ps1" })) {
             Test-Case "N-15 $($target.Script) the hint of $($reviewHint.Category) follows its Category line" {

@@ -614,7 +614,7 @@ try {
         @{ Pattern = '^scripts/(harness|specify|review-spec|revise-spec|run-agent|scan-repository)\.ps1$'; Status = "AM" },
         @{ Pattern = '^scripts/lib/(cli|workflow|manifest|agent-exec|telemetry)\.ps1$'; Status = "AM" },
         @{ Pattern = '^scripts/lib/run-manifest\.schema\.json$'; Status = "AM" },
-        @{ Pattern = '^scripts/test-(agent-prompts|agent-telemetry-v2|agent-exec|scan-repository|all)\.ps1$'; Status = "M" },
+        @{ Pattern = '^scripts/test-(agent-prompts|agent-telemetry-v2|agent-exec|agent-errors|scan-repository|all)\.ps1$'; Status = "M" },
         @{ Pattern = '^scripts/test-engine-callsites\.ps1$'; Status = "D" },
         @{ Pattern = '^scripts/test-engine-callsites-[a-z-]+\.ps1$'; Status = "A" },
         @{ Pattern = '^scripts/test-engine-signals\.ps1$'; Status = "A" },

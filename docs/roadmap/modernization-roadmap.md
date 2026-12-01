@@ -20,6 +20,10 @@ It ends with an addendum of findings measured later the same day.
 
 **Phase 1 is DONE** (FACT, 2026-11-21): tag `phase1-done`, commit `d73cefd`; the spec is [specs/harness-phase-1-config-registry.md](../../specs/harness-phase-1-config-registry.md) (Implemented, Revision 3) and the final QA is [docs/audits/2026-11-20-phase1-final-qa.md](../audits/2026-11-20-phase1-final-qa.md). Verified offline only; live behavior with a real model is NOT VERIFIED. Phase 2 is next, after the platform decision gate below.
 
+**Phase 2 is DONE** (FACT, 2026-11-25): tag `phase2-done`, commit `8c26f72`; the spec is [specs/harness-phase-2-shared-engine.md](../../specs/harness-phase-2-shared-engine.md) and the final QA is [docs/audits/2026-11-26-phase2-final-qa.md](../audits/2026-11-26-phase2-final-qa.md).
+
+**Phase 3 is DONE** (FACT, 2026-12-01): tag `phase3-done`, commit `8460711`; the spec is [specs/harness-phase-3-unified-cli.md](../../specs/harness-phase-3-unified-cli.md) (Revision 2), the final control is [docs/audits/2026-12-01-phase3-final-control.md](../audits/2026-12-01-phase3-final-control.md) and the close-out is [docs/audits/2026-12-02-phase3-closeout.md](../audits/2026-12-02-phase3-closeout.md). A live run with real models passed. Owner decision D-302 moves `-Background`, `cancel`, `console.log`, the derived context-file budget and the shared sensitive-file policy out of Phase 3; XR-03, XR-04, XR-06 and Phase 3 AC-302 below were aligned after the tag (OQ-322). Phase 4 is next.
+
 **What was learned and measured after the audit:**
 
 | Finding | Label | Evidence |
@@ -227,8 +231,8 @@ These interfaces must keep their parameters, exit codes and output files until a
 
 - **Budget check.** Call only if `E + R + S ≤ C`. Otherwise stop **before** any network call with `context_budget_exceeded`, and report the characters and tokens of each section.
 - **Never truncate silently.**
-- **Truncation warning.** After the call, if `prompt_eval_count ≥ C − R`, record the warning `possible_prompt_truncation`. ASSUMPTION, to verify live: Ollama trims prompts that overflow `num_ctx`.
-- **Context-file budgets** come from `C − R − S − (fixed prompt size)`. The fixed `MaxTotalChars = 24000` stays the default only for the legacy `build-context.ps1`.
+- **Truncation warning.** After a successful call the engine adds `prompt_truncation_detected` when `prompt_chars > 7 * prompt_eval_count` (the constant 7 lives in the engine; healthy prompts measured 3.9 to 5.4 characters per token), and keeps `possible_prompt_truncation` (`prompt_eval_count >= C - R`) as a weak signal. The scripts print both lines, telemetry and the manifest record them, and the stage outcome is unchanged. FACT (WP-2E): at `num_ctx` 16,384 Ollama cut a 19,142-token prompt to 8,194 tokens with HTTP 200 and reported the cut count.
+- **Context-file budgets (deferred, D-302).** `context` and `specify -Include` use the fixed limits of `build-context.ps1` (default 24000 total and 20000 per file characters). The budget `C - R - S - (fixed prompt size)` is not built; it stays `[O]`.
 
 ### XR-04 Context selection and security [M] (USER, FACT)
 
@@ -244,6 +248,8 @@ These interfaces must keep their parameters, exit codes and output files until a
   - `.ai-harness/` is excluded from scans by default; specs and reviews are passed as typed inputs, never as general context
   - the sensitive-file patterns, now duplicated in [scan-repository.ps1:52-59](../../scripts/scan-repository.ps1#L52-L59) and [build-context.ps1:71-78](../../scripts/build-context.ps1#L71-L78), move into one shared policy, which may be extended but never weakened
   - each included file's SHA-256 is recorded, so Phase 6 can detect stale files
+- **Built in Phase 3.** `-Include` is one comma-separated string; the guards of `build-context.ps1` decide acceptance (listed in the scan, no absolute or rooted path, no `..`, no duplicate, sensitive names, extension allowlist, size limits, no reparse point, no NUL byte), and a rejection is `context_invalid` before any model call. A top-level `.ai-harness\` is excluded from scans. A target that equals or contains the harness root is refused. The manifest records the context SHA-256 and each file's path, SHA-256 and size, and `contextSha256` on every stage that got the context.
+- **Deferred (D-302):** the shared sensitive-file policy (the patterns stay duplicated in `scan-repository.ps1` and `build-context.ps1`).
 - **Untrusted content.** All context is wrapped as untrusted data. All **local model output** is untrusted when it reaches Claude, because it may repeat instructions injected through repository content.
 - `[O]` Heuristic scanning of file contents for secrets before inclusion.
 
@@ -263,17 +269,15 @@ These interfaces must keep their parameters, exit codes and output files until a
 - **Files.** JSONL gets the new keys. For CSV: if the existing header differs from the v2 header, write `model-calls.v2.csv`. Never rewrite or append misaligned rows.
 - **Errors are classified** from the exception type and `WebException.Status` or the HTTP status, **never from message text**, which is localized.
 
-### XR-06 Background execution [M from Phase 3]
+### XR-06 Execution model and liveness [M from Phase 3] (D-302)
 
-- **Detached runs.** `harness … -Background` starts a separate `powershell.exe` running the same command with `-RunId`. It records the PID and process start time in the manifest, sends output to `runs/<id>/console.log`, returns immediately, and prints `MANIFEST: <path>`.
+- **Foreground runs, no daemon.** `harness` is a short-lived foreground process. It writes `runs/<id>/manifest.json` at every stage event (atomic replace), prints `RUN_ID: <id>` first and `MANIFEST: <absolute path>` last, and never asks for input, so it works unattended inside Claude Code's `run_in_background`; the caller passes `-RunId` to know the result path. A killed run is started again; there is no `-Resume` (D-301).
 - **Liveness instead of heartbeats.**
   - A blocking PS 5.1 HTTP call cannot emit a heartbeat (a FACT about PowerShell's single pipeline thread).
-  - `status` therefore checks that the PID is alive **and** that its start time matches.
-  - A `running` run whose process is gone is shown as `abandoned`.
-  - A heartbeat is `[O]`, and possible only with streaming.
-- **Cancel.** `harness cancel -RunId` stops the process only if the PID and start time match, then marks the run `cancelled`.
-- **Foreground runs** must work unattended inside Claude Code's `run_in_background`: no prompts, no stdin, defined exit codes, and the manifest always written.
-- **Concurrency.** If another `running` run uses the same Ollama URL, record the warning `concurrent_run_detected`. Queueing or locking is `[O]` (R-07).
+  - `status` and `list` check that the recorded PID is alive **and** that its start time matches (2 s tolerance). A `running` run whose process is gone is shown as `abandoned`.
+  - If the start time cannot be read (another user's process), the run stays `running` and `status` prints `liveness_unverified`.
+- **Concurrency.** A run that starts while a live `running` run has the same Ollama URL (the 50 newest runs are checked) records the warning `concurrent_run_detected`. Two runs of the same target and name cannot overlap: the second exits 2 `artifact_in_use` (a named mutex per target and name, released when the run ends).
+- **Deferred `[O]`, no phase assigned (D-302):** `-Background`, `harness cancel`, `runs/<id>/console.log`, a heartbeat (needs streaming) and queueing.
 
 ### XR-07 Where artifacts live [M from Phase 3] (USER)
 
@@ -491,6 +495,7 @@ The addendum (section 9) adds Phase 2 candidates measured after the audit.
 - **FR-305:** manifests (XR-08), artifacts (XR-07), background runs (XR-06), failure reporting and exit codes (XR-10).
 - **FR-306:** the last line of stdout is `MANIFEST: <absolute path>`.
 - **FR-307:** `runs/` is added to `.gitignore`; pruning old runs is `[O]`.
+- **As built (D-302, D-303):** `cancel` (FR-301), `-Background` (FR-302) and background runs (FR-305) were not built; see XR-06. `develop` exits 4 until Phase 5, and the legacy `specify.ps1` writes no manifest.
 
 **Non-functional requirements:**
 
@@ -500,7 +505,7 @@ The addendum (section 9) adds Phase 2 candidates measured after the audit.
 **Acceptance criteria:**
 
 - **AC-301:** an offline mock `specify` against a temporary target writes the 4 artifacts to `<tmp>/.ai-harness/specs/` plus a valid manifest; the target is otherwise unchanged.
-- **AC-302:** with `-Background`, `status` shows `running` then `succeeded`; killing the child process externally leads to `abandoned`; `cancel` with a mismatched start time refuses to act.
+- **AC-302:** a foreground run records `running` in its manifest at every checkpoint and `succeeded` at the end; `status` shows `running` while the process lives and `abandoned` after the process is killed externally (the PID is gone, or its start time differs by more than 2 s); a start time that cannot be read shows `running` with `liveness_unverified`. `-Background` and `cancel` are deferred (D-302).
 - **AC-303:** `harness architecture` exits 4, and the manifest stage is `unsupported`.
 - **AC-304:** injected failures each give the right exit code and `error.category`, keep the earlier stages and mark the later stages `skipped`.
 - **AC-305:** an `-Include` that escapes the target, points to a sensitive file, or is not in the manifest is rejected before any model call.

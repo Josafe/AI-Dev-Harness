@@ -634,7 +634,9 @@ Test-Case "AC-U09 -Json holds the fields of FR-U08 with the golden values" {
     Assert-Equal "prices date" "2026-01-01" $r.prices.retrieved
     Assert-Equal "reference model" "claude-sonnet-ref" $r.prices.reference_model
     Assert-True "the rows hold the columns of FR-U05" ((Test-HasProp $r.rows[0] "in") -and (Test-HasProp $r.rows[0] "out") -and (Test-HasProp $r.rows[0] "cache_read") -and (Test-HasProp $r.rows[0] "thinking"))
-    Assert-True "the thinking of a local row is empty (not measured)" ($null -eq (Find-Row $r "local" "qwen3.5:9b").thinking)
+    foreach ($key in @($golden.default.rows.PSObject.Properties.Name | Where-Object { $_.StartsWith("local|") })) {
+        Assert-True "the thinking of the local row $key is empty (not measured)" ($null -eq (Find-Row $r "local" $key.Substring(6)).thinking)
+    }
     $sonnetCost = [double](Find-Row $r "claude" "claude-sonnet-test").cost
     Assert-True "money is not rounded to cents in the JSON ($sonnetCost)" ([math]::Abs($sonnetCost - 0.01196) -lt 1e-9 -and $sonnetCost -ne 0.01)
 }
@@ -645,7 +647,9 @@ Test-Case "AC-U09 the text output holds the caveats (price date, reference model
     foreach ($token in @("not a bill", "2026-01-01", "claude-sonnet-ref", "https://example.invalid/test-pricing", "57.5%", "51.8%", "37.8%", "cache reads", "quality")) {
         Assert-True "the text holds '$token'" ($run.Out.Contains($token))
     }
-    Assert-True "the text holds the local models" ($run.Out.Contains("qwen3.6:35b") -and $run.Out.Contains("claude-opus-test"))
+    foreach ($key in @($golden.default.rows.PSObject.Properties.Name)) {
+        Assert-True "the text holds the model of the golden row $key" ($run.Out.Contains($key.Substring($key.IndexOf('|') + 1)))
+    }
     Assert-True "money is rounded to cents in the text" ($run.Out.Contains('$0.01') -and -not $run.Out.Contains("0.01196"))
 }
 

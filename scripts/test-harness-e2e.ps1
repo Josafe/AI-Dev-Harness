@@ -738,9 +738,9 @@ exit ([int]$result.exitCode)
         }
     }
 
-    Test-Case "AC-313 child process, exit 4 (harness.ps1 develop): the same protocol" {
+    Test-Case "AC-313 child process, exit 4 (harness.ps1 plan): the same protocol" {
         $before = Get-RunCount
-        $run = Invoke-Harness -Arguments @("develop")
+        $run = Invoke-Harness -Arguments @("plan")
         Add-ManifestFields $run
         Assert-Protocol $run 4 "unsupported_stage"
         Assert-Equal "one run" ($before + 1) (Get-RunCount)
@@ -808,11 +808,11 @@ exit ([int]$result.exitCode)
         $script:m1WriteCalls = 0
         $run = & {
             function Write-HarnessManifest { param($Path, $Manifest) $script:m1WriteCalls++; if ($script:m1WriteCalls -eq 1) { throw "internal_error: injected manifest write failure" }; & $m1RealWrite -Path $Path -Manifest $Manifest }
-            Invoke-M1Command -Command "develop"
+            Invoke-M1Command -Command "plan"
         }
         Assert-True "the write was retried by the fallback" ($script:m1WriteCalls -ge 2)
         Assert-InternalErrorManifest $run
-        Assert-Equal "workflow" "develop" $run.Manifest.workflow
+        Assert-Equal "workflow" "plan" $run.Manifest.workflow
         Assert-Equal "no stage" 0 @($run.Manifest.stages).Count
         Assert-True "the error line names the injected failure" (@($run.Lines | Where-Object { $_.StartsWith("ERROR: internal_error: ", [System.StringComparison]::Ordinal) -and $_.Contains("injected manifest write failure") }).Count -eq 1)
     }

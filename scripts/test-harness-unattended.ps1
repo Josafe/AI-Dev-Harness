@@ -236,7 +236,7 @@ try {
         Assert-Equal "the harness root (runs\ and logs\ included)" $Before.HarnessAll $After.HarnessAll
     }
 
-    $unsupported = @("architecture", "plan", "qa", "code-review", "develop")
+    $unsupported = @("architecture", "plan", "qa", "code-review")
 
     # -----------------------------------------------------------------------
     # Part 1 (AC-326): no model, stdin a pipe that stays open and idle

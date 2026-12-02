@@ -293,3 +293,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test-all.ps1
 ## Status
 
 Early development.
+
+## License
+
+All rights reserved. The repository is public for viewing only; using, copying, modifying or redistributing any part of it needs written permission. See [LICENSE](LICENSE).

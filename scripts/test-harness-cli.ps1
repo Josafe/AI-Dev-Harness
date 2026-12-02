@@ -527,7 +527,8 @@ try {
     Test-Case "AC-314 stages in text mode prints one line per command, exit 0" {
         $run = Invoke-InProcess -Arguments @("stages")
         Assert-Equal "exit" 0 $run.ExitCode
-        Assert-Equal "lines" 11 $run.Lines.Count
+        # Phase 5 (AC-509): approve is added to the stage table.
+        Assert-Equal "lines" 12 $run.Lines.Count
     }
 
     $validatorLog = Join-Path $tempRoot "validator-calls.txt"

@@ -6,7 +6,9 @@ Independent QA session. It built nothing in Phase 5 and fixed nothing. Branch `c
 
 **Verdict: READY WITH MINOR FOLLOW-UPS.** No blocker and no observed failure. Three owner confirmations are needed before the tag (open points 1 to 3: two FR-511 spec gaps and the AC-512 suite count) and one acceptance (point 5a: the AC-511 footprint). If the owner confirms them, master can take this report and the tag `phase5-done`.
 
-**Owner decision (2026-12-02, after the first commit of this report).** The owner's own message: "Yes, confirm 1-3". So open points 1 and 2 (the FR-511 spec-gap edits of the four suites) and point 3 (three new suites, not two) are confirmed, and AC-512 is PASS. The spec text (FR-511, AC-512, Affected Files) is not changed here; its erratum is a follow-up. Still open before the tag: point 5a (accept the cumulative AC-511 footprint) and the other points 4 and 5.
+**Owner decision (2026-12-02, after the first commit of this report).** The owner's own message: "Yes, confirm 1-3". So open points 1 and 2 (the FR-511 spec-gap edits of the four suites) and point 3 (three new suites, not two) are confirmed, and AC-512 is PASS. The spec text (FR-511, AC-512, Affected Files) is not changed here; its erratum is a follow-up.
+
+**Owner decision (2026-12-02, later).** The owner's own message: "Yes, accept 5a". The cumulative footprint check of the E evaluation is accepted as AC-511 evidence; the next live evaluation takes a per-run check. AC-511 is PASS on that acceptance. Not decided, and in my reading not blocking the tag: point 4 and points 5b to 5f (5b, the inferred approval prompts, has the same recommendation as point 4 D4).
 
 **Findings**
 
@@ -28,7 +30,7 @@ Independent QA session. It built nothing in Phase 5 and fixed nothing. Branch `c
 | AC-502 | PASS | AC-508 | PASS |
 | AC-503 | PASS | AC-509 | PASS |
 | AC-504 | PASS (1 SKIP: symlink record) | AC-510 | PASS |
-| AC-505 | PASS | AC-511 | PARTIAL (QA-03, owner) |
+| AC-505 | PASS | AC-511 | PASS (QA-03 footprint accepted by the owner) |
 | AC-506 | PASS | AC-512 | PASS (QA-01, QA-02 confirmed by the owner) |
 
 **Tests**
@@ -97,7 +99,7 @@ A final QA is the held-out test set of a phase: the people who built a feature a
 - **AC-508 PASS.** `suggestedVerification[]` items are built only with `executed = $false`, `trust = 'untrusted-draft'` (`proposal.ps1` line 535); the develop suite asserts `verification[]` empty and no `verified-by-command` in every develop manifest; the verification-claims fixture.
 - **AC-509 PASS.** `test-harness-develop.ps1` AC-509 cases and the AC-312 edits of `test-harness-cli.ps1` (the parser table rows of FR-503 and FR-505, `stages` with `develop` supported, agent `developer`, reason null, `approve` supported; four unsupported).
 - **AC-510 PASS.** `test-claude-integration.ps1` (in test-all). My read: `settings.json` adds exactly `ask` `approve *` in both tools and the two `Edit` denies; allow unchanged. `CLAUDE.md` 56 lines, 6034 bytes; the skill still three `##` sections with eight steps, description names `approve` and `develop`; the reviewer keeps `tools: Read, Grep, Glob`. D's two mutations are claims (not key rules here).
-- **AC-511 PARTIAL.** The E report has the per-run table (3 approve, 5 develop), the parse success rate with counts (5 of 5; valid rate 5 of 5), the FR-509 numbers against the baseline, and the checklist. Gaps: footprint is one cumulative check (QA-03); "Claude asked" is inferred. Owner decision (point 5a, 5b).
+- **AC-511 PASS (owner-accepted, 5a, 2026-12-02).** The E report has the per-run table (3 approve, 5 develop), the parse success rate with counts (5 of 5; valid rate 5 of 5), the FR-509 numbers against the baseline, and the checklist. Gaps: footprint is one cumulative check (QA-03); "Claude asked" is inferred. Owner decision (point 5a, 5b).
 - **AC-512 PASS (owner-confirmed).** See the next section. Diff: zero unexplained changes; five paths outside Affected Files, each explained and confirmed by the owner on 2026-12-02 (points 1 to 3). Suite count: three more, not two (QA-01). test-all: see Tests.
 
 ## AC-512 details: `git diff --name-status phase5-base` (55 paths: 39 added, 16 modified)

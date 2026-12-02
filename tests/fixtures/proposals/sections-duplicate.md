@@ -1,0 +1,25 @@
+SUMMARY:
+ASSUMPTIONS twice.
+
+FILE: src/d.js
+```js
+export const d = 1;
+```
+
+CHANGES TO EXISTING FILES:
+None
+
+ASSUMPTIONS:
+- first
+
+ASSUMPTIONS:
+- second
+
+RISKS:
+None
+
+OPEN QUESTIONS:
+None
+
+SUGGESTED VERIFICATION (NOT EXECUTED):
+None

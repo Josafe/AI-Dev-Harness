@@ -1,7 +1,7 @@
 # Specification
 
 **Title:** Harness usage report: how much of the work the local Ollama models do compared with Claude Code (read-only baseline before Phase 5)
-**Status:** Revision 2 (2026-12-02), owner decisions D-U01 to D-U09 (the owner accepted every Revision 1 recommendation); ready for package A once the owner fills the prices and the reference model (OQ-U06), or leaves them `null`. Spec only: no code, no config file and no fixture exists yet. Notes: `docs/audits/2026-12-02-usage-spec-notes.md`.
+**Status:** Revision 2 (2026-12-02), owner decisions D-U01 to D-U09 (the owner accepted every Revision 1 recommendation). Package A (script, config with the owner's prices, fixtures, suite) is merged on master `563e90b` (report `docs/audits/2026-12-02-usage-a.md`). Package B (`-Since`, `-Until`, `-GroupBy`, `-ByPhase`, `-BySession`, README section, AC-U11 run on real data, FR-U07 and AC-U07) is implemented on branch `claude/usage-b-ca2238`, not merged (report `docs/audits/2026-12-02-usage-b.md`). Notes: `docs/audits/2026-12-02-usage-spec-notes.md`.
 **Applies to:** AI-Dev-Harness master `5bf90f1` (tag `phase4-done` is an ancestor).
 **IDs:** `FR-Unn`, `NFR-Unn`, `AC-Unn`, `D-Unn` (owner decision; D-Unn decides OQ-Unn of the same number), `OQ-Unn` (open question, with a RECOMMENDATION), `RK-Unn`, `A-Unn` (assumption). "Phase 3 NFR-303" is `specs/harness-phase-3-unified-cli.md`; "Phase 4 CC-nn" is `specs/harness-phase-4-claude-code-integration.md`.
 
@@ -198,10 +198,14 @@ Verifies: NFR-U01, NFR-U03, FR-U10
 
 | File | Change | Requirements |
 |---|---|---|
-| `scripts/usage-report.ps1` (new) | The report | FR-U01 to FR-U09 |
-| `.ai/usage-report.json` (new, tracked template, prices `null`) | Prices, reference model, phases, `excludeKeys`, `excludeLocalModels`, `knownVersions` | FR-U02, FR-U06, FR-U07 |
-| `scripts/test-usage-report.ps1`, `tests/fixtures/usage/*` (new) | Offline suite, fixtures, golden | NFR-U03, AC-U01 to AC-U09 |
+| `scripts/usage-report.ps1` (new; package B extends it) | The report | FR-U01 to FR-U09 |
+| `.ai/usage-report.json` (new, tracked; package A holds the owner's prices and the phases) | Prices, reference model, phases, `excludeKeys`, `excludeLocalModels`, `knownVersions` | FR-U02, FR-U06, FR-U07 |
+| `scripts/test-usage-report.ps1`, `tests/fixtures/usage/*` (new; package B adds `claude-periods\`, `local-periods\`, the `phases` of `config.test.json` and the golden sections for periods, phases and sessions) | Offline suite, fixtures, golden | NFR-U03, AC-U01 to AC-U09 |
 | `README.md` (package B: one section) | Usage report | FR-U10 |
+| `scripts/test-claude-integration.ps1` (package A: AC-410 only) | The Phase 4 footprint compares `phase4-base..phase4-done` (D-409) | AC-U12 |
+| `docs/audits/2026-12-02-usage-a.md`, `docs/audits/2026-12-02-usage-b.md` (new) | Package reports | Execution Order |
+
+Package B decisions (the spec left them open): a record is de-duplicated first and a window or bucket uses the time of its first sight; a record without a usable time is outside any `-Since`/`-Until` window and, when grouped, falls in `(no time)`; `-BySession` ranks Claude sessions by list-price cost, lists session ids only when they look like ids (`[A-Za-z0-9._-]{1,64}`, otherwise `(none)` or `(no run)`), and the text shows the top 20 per source (`-Json` all); phases use the creator date of the tag via `git for-each-ref %(creatordate:unix)`, end inclusive; a phase dated before the one above it has an empty window and a warning.
 
 Not modified: `.ai/config.json`, the CLI, `scripts/lib/*`, `AGENTS.md`, `CLAUDE.md`, `.claude/*`, telemetry files.
 

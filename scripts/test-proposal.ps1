@@ -380,9 +380,9 @@ Write-Host "=== AC-501 path rules (FR-502 rules 1 to 4) ===" -ForegroundColor Cy
 
 $longOk = 260 - $script:target.Length
 $pathCases = @(
-    @{ P = "../x.js"; V = "path_invalid" },
-    @{ P = "a/../../x.js"; V = "path_invalid" },
-    @{ P = "src/./x.js"; V = "path_invalid" },
+    @{ P = "../x.js"; V = "path_invalid"; Reason = "dot_segment" },
+    @{ P = "a/../../x.js"; V = "path_invalid"; Reason = "dot_segment" },
+    @{ P = "src/./x.js"; V = "path_invalid"; Reason = "dot_segment" },
     @{ P = "src//x.js"; V = "path_invalid" },
     @{ P = "src/x.js/"; V = "path_invalid" },
     @{ P = "/rooted.js"; V = "path_invalid" },

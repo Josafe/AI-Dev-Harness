@@ -206,12 +206,14 @@ try {
         "plan"         = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
         "qa"           = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
         "code-review"  = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
-        "develop"      = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
+        "develop"      = @{ Required = @("TargetPath", "Name"); OneOf = @("Task", "TaskFile"); Optional = @("Include", "Model", "Profile", "RunId") }
+        "approve"      = @{ Required = @("TargetPath", "Name", "Revision", "ApprovedBy"); OneOf = @(); Optional = @("Mode", "RunId", "Overwrite") }
     }
     $switchNames = @("Json", "Overwrite", "LoadCheck")
     $samples = @{
         TargetPath = $targetDir; Name = "feature"; Task = "Do the thing."; TaskFile = $taskFilePath; Mode = "baseline"; Include = "a.md,b.md"
         Model = "some-model:1"; Profile = "fast"; RunId = "run-1"; Revision = "1"; SpecFile = (Join-Path $specFixtures "minimal-valid-spec.md"); Last = "5"; Agent = "spec"
+        ApprovedBy = "Owner Name"
     }
 
     # The argument list of a command with the named options (a switch has no value).
@@ -400,7 +402,7 @@ try {
         "a missing input spec for review"              = @("review", "-TargetPath", $emptyTarget, "-Name", "feature", "-Task", "t")
         "a missing review file for revise"             = @("revise", "-TargetPath", $targetDir, "-Name", "feature", "-Task", "t", "-Revision", "2")
         "validate -SpecFile that does not exist"       = @("validate", "-SpecFile", (Join-Path $specFixtures "no-such-spec.md"))
-        "an unsupported command with -Name"            = @("develop", "-Name", "x")
+        "an unsupported command with -Name"            = @("plan", "-Name", "x")
         "-Json: status without -RunId"                 = @("status", "-Json")
         "-Json: list -Last 0"                          = @("list", "-Json", "-Last", "0")
         "-Json: stages with an unknown option"         = @("stages", "-Json", "-Foo")
@@ -501,19 +503,20 @@ try {
     # stages, validate (in process, real handlers)
     # -----------------------------------------------------------------------
 
-    Test-Case "AC-312 stages -Json lists the five unsupported commands as supported false and the six others as true" {
+    Test-Case "AC-312 stages -Json lists the four unsupported commands as supported false and the eight others as true (Phase 5: develop and approve supported)" {
         $run = Invoke-InProcess -Arguments @("stages", "-Json")
         Assert-Equal "exit" 0 $run.ExitCode
         Assert-Equal "one line" 1 $run.Lines.Count
         $document = $run.Lines[0] | ConvertFrom-Json
-        $expected = [ordered]@{ specify = $true; review = $true; revise = $true; scan = $true; context = $true; validate = $true; architecture = $false; plan = $false; qa = $false; "code-review" = $false; develop = $false }
+        $expected = [ordered]@{ specify = $true; review = $true; revise = $true; scan = $true; context = $true; validate = $true; architecture = $false; plan = $false; qa = $false; "code-review" = $false; approve = $true; develop = $true }
         Assert-Equal "entries" $expected.Count @($document.stages).Count
         foreach ($entry in @($document.stages)) {
             Assert-True "$($entry.name) is expected" ($expected.Contains($entry.name))
             Assert-Equal "$($entry.name) supported" $expected[$entry.name] $entry.supported
         }
         $develop = @($document.stages | Where-Object { $_.name -ceq "develop" })[0]
-        Assert-Equal "develop reason" "planned_phase_5" $develop.reason
+        Assert-True "develop reason null" ($null -eq $develop.reason)
+        Assert-Equal "develop agent" "developer" $develop.agent
         $plan = @($document.stages | Where-Object { $_.name -ceq "plan" })[0]
         Assert-Equal "plan reason" "no_local_agent" $plan.reason
         $specify = @($document.stages | Where-Object { $_.name -ceq "specify" })[0]
@@ -582,10 +585,10 @@ exit ([int]$code)
     }
 
     # -----------------------------------------------------------------------
-    # AC-312: the five unsupported stages
+    # AC-312: the four unsupported stages (Phase 5: develop is supported, FR-503)
     # -----------------------------------------------------------------------
 
-    foreach ($stage in @("architecture", "plan", "qa", "code-review", "develop")) {
+    foreach ($stage in @("architecture", "plan", "qa", "code-review")) {
         Test-Case "AC-312 '$stage' exits 4 with one unsupported stage, a failed valid manifest, the protocol lines, no request" {
             $run = Invoke-HarnessCase -Name "unsupported-$stage" -ConfigText (New-V2Config) -Arguments @($stage)
             Assert-Guards $run
@@ -622,8 +625,8 @@ exit ([int]$code)
         }
     }
 
-    Test-Case "AC-312 develop with -TargetPath and -RunId: the id and the target are recorded; the same id again is invalid_arguments and creates nothing new" {
-        $run = Invoke-HarnessCase -Name "unsupported-develop-given" -ConfigText (New-V2Config) -Arguments @("develop", "-TargetPath", $targetDir, "-RunId", "given-run-1")
+    Test-Case "AC-312 plan with -TargetPath and -RunId: the id and the target are recorded; the same id again is invalid_arguments and creates nothing new" {
+        $run = Invoke-HarnessCase -Name "unsupported-plan-given" -ConfigText (New-V2Config) -Arguments @("plan", "-TargetPath", $targetDir, "-RunId", "given-run-1")
         Assert-Guards $run
         Assert-Equal "exit" 4 $run.ExitCode
         $lines = @(Get-HarnessOutput $run)
@@ -632,7 +635,7 @@ exit ([int]$code)
         Assert-Equal "target root" $targetDir $manifest.target.root
         Assert-Equal "manifest runId" "given-run-1" $manifest.runId
         $before = (Get-HarnessFileSha256 -Path (Join-Path $harnessRoot "runs\given-run-1\manifest.json"))
-        $again = Invoke-Case -Name "unsupported-develop-again" -ConfigText (New-V2Config) -Script "harness.ps1" -ArgumentList @("develop", "-RunId", "given-run-1") -TypedExceptions
+        $again = Invoke-Case -Name "unsupported-plan-again" -ConfigText (New-V2Config) -Script "harness.ps1" -ArgumentList @("plan", "-RunId", "given-run-1") -TypedExceptions
         Assert-Equal "exit (taken id)" 2 $again.ExitCode
         $againLines = @(Get-HarnessOutput $again)
         Assert-Equal "lines (taken id)" 1 $againLines.Count
@@ -651,7 +654,7 @@ exit ([int]$code)
         $env:HARNESS_TEST_STAGE_MARKER = $marker
         try {
             $mocks = @{ runner = $mock; validator = $mock; reviewer = $mock; reviser = $mock; scan = $mock; context = $mock }
-            foreach ($stage in @("architecture", "plan", "qa", "code-review", "develop")) {
+            foreach ($stage in @("architecture", "plan", "qa", "code-review")) {
                 $result = @{}
                 $lines = @(Invoke-HarnessCli -Command $stage -Options @{} -StageScripts $mocks -Result $result)
                 Assert-Equal "$stage exit" 4 $result.exitCode

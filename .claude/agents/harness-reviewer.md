@@ -46,6 +46,7 @@ When the caller gives you a developer proposal, the artifact to review is the pr
 4. **No claim of execution.** The summary, the assumptions and the suggested verification do not say that tests passed or code ran. Suggested verification is a suggestion, never a result.
 5. **Open questions.** An open question that blocks a safe implementation must stop the proposal; note any the model decided silently instead.
 6. **Paths and actions.** Each path stays inside the target and each action (create or modify) matches what the file needs.
+7. **Named values.** A value that an open question names, or that rests on an assumption the spec does not support, must not appear as a constant in a proposed file (for example a maximum width asked for in an open question and still hard-coded as 50). Flag each such constant (major).
 
 ## Output
 

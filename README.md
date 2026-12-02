@@ -227,6 +227,45 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test-claude-inte
 
 It checks the four files without Claude Code, network or Ollama: the frontmatter, the skill's steps and commands, the subagent's tool list, the permission decisions (with a model of the documented matching rules, not Claude Code itself), the README section, and the Phase 4 footprint against the tag `phase4-base`. `scripts\test-all.ps1` runs it too. The live checks (what Claude Code really allows and loads) are manual.
 
+## Usage report
+
+`scripts\usage-report.ps1` answers one question: how much of the work do the local Ollama models do, compared with Claude Code, in tokens and at cloud prices? It only reads local files, changes nothing, uses no network and prints counts, model names, dates, versions, session ids, run ids and short project labels, never message content, a working directory, a branch or a path. The only other program it runs is the read-only `git` of `-ByPhase`. Specification: `specs/harness-usage-report.md`.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\usage-report.ps1
+```
+
+| Option | Meaning |
+|---|---|
+| `-Since`, `-Until` | UTC date (`2026-03-01`) or time (`2026-03-01T12:00:00Z`). `-Since` is inclusive, `-Until` exclusive. Default: all time. |
+| `-GroupBy day\|week\|month` | One block per UTC period; a week starts on Monday. Default `none`. |
+| `-ByPhase` | One block per phase of the config (below). With `-GroupBy`, the phases win. |
+| `-BySession` | One row per Claude session id and kind (main or subagent) and one per local run id: a short id, the project label (`harness`, `worktree:<name>`) and counts and cost only. The text shows the 20 most expensive per source; `-Json` has all. |
+| `-IncludeProject <path>` | Add the Claude transcripts of another project (repeatable). By default only the harness and its worktrees are read. |
+| `-Json`, `-OutFile <path>` | One JSON document instead of text; write it to a new file under `runs\` (never overwrites). |
+| `-HarnessRoot`, `-ClaudeDir`, `-Config` | Other root, transcripts folder or config. |
+
+Run it from the main checkout: the local model logs live in `logs\model-calls.jsonl` of each checkout, and a worktree has its own `logs\` (and none after it is removed), so a report from a worktree sees only that worktree's local calls. A record is de-duplicated first (one Claude message is written several times) and a window or period is decided by the time of its first record.
+
+### What the shares mean
+
+* **Share of output tokens** (headline): the new text each side wrote. Closest to "who did the work".
+* **Share of cost** (headline): each kind of token times its price. Claude's cost is what its tokens would cost at API list price; the local figure is the same local tokens priced as the reference model (`referenceModel` in the config).
+* **Share of all tokens**: shown, but not a headline. Claude re-reads its whole context every turn (cache reads), which dwarfs every other count, so this share mostly measures how long Claude's conversations are.
+
+### Caveats
+
+* It is a list price, not a bill: a subscription costs something else, and the local equivalent ignores quality (a small local model's token is not worth a large model's token). Nothing is said about electricity or your time.
+* The phase windows are approximate: a git tag date is the day the tag was set, not the day the work was done, and work overlaps phases. Records before the first tag belong to the first phase, records after the last to `after:<last phase>`.
+* Local numbers are lower bounds: logs of removed worktrees are lost, and Ollama may reuse its prompt cache (fewer input tokens counted).
+* A price missing from the table is `n/a`, never 0, and its row is left out of the totals (the report counts them).
+
+### Config and price table
+
+`.ai\usage-report.json` is tracked and holds everything that is not code: `prices` (`source_url`, `retrieved`, `currency`, and `models[]` with `match`, an exact model name or a prefix ending in `*`, and per million tokens `input`, `output`, `cache_write_5m`, `cache_write_1h`, `cache_read`), `referenceModel` (an entry of `prices.models` that prices the local tokens), `phases[]` (ordered; `name` and a `tag`, or an `at` UTC time that overrides the tag), `excludeKeys` (Claude project folders that are never opened), `excludeLocalModels` and `knownVersions` (a transcript version outside the list is a warning, not an error).
+
+To keep the prices right: open the pricing page named in `source_url`, copy the per-million-token rates of every model you use into `prices.models`, and set `prices.retrieved` to the day you read it. The report prints that source and date in its header. When a new model appears, a warning names it and its cost stays `n/a` until you add a row.
+
 ## Tests
 
 Run all regression suites from the repository root:

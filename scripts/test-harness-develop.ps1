@@ -564,6 +564,9 @@ switch ($env:AI_HARNESS_TEST_DEV_ACTION) {
         $canaryText = "CANARY-OUTSIDE-" + [guid]::NewGuid().ToString("N")
         $outside = Join-Path (Split-Path -Parent (Split-Path -Parent $target)) "outside.md"
         [System.IO.File]::WriteAllText($outside, $canaryText, $utf8NoBom)
+        # QA-04: '../../outside.md' resolved from <t>\.ai-harness reaches <t>\..\outside.md (FR-505); same text and hash, so a bug that reads either path is caught here
+        $reached = Join-Path (Split-Path -Parent $target) "outside.md"
+        [System.IO.File]::WriteAllText($reached, $canaryText, $utf8NoBom)
         Set-RecordField $target "specFile" "../../outside.md"
         Set-RecordField $target "specSha256" (Get-Sha $outside)
         $run = Invoke-Develop -Target $target

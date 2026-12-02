@@ -846,10 +846,10 @@ $mutex.ReleaseMutex()
     # -----------------------------------------------------------------------
 
     function Invoke-HarnessDevelop {
-        param([string]$Name, [string]$ConfigText, [string]$Target, [object[]]$Generate, [string]$RunId)
+        param([string]$Name, [string]$ConfigText, [string]$Target, [object[]]$Generate, [string]$RunId, [string]$TaskText = $task)
         $config = Join-Path $harnessRoot ".ai\config.json"
         $before = Get-Listing $Target
-        $run = Invoke-Case -Name $Name -ConfigText $ConfigText -Script "harness.ps1" -ArgumentList @("develop", "-TargetPath", $Target, "-Name", "demo", "-Task", $task, "-RunId", $RunId) -TagsSteps $tagsAlpha -GenerateSteps $Generate
+        $run = Invoke-Case -Name $Name -ConfigText $ConfigText -Script "harness.ps1" -ArgumentList @("develop", "-TargetPath", $Target, "-Name", "demo", "-Task", $TaskText, "-RunId", $RunId) -TagsSteps $tagsAlpha -GenerateSteps $Generate
         Assert-Guards $run
         Assert-Equal "AC-502 tripwire (end to end)" $before (Get-Listing $Target)
         $manifestPath = Join-Path $runsDirectory "$RunId\manifest.json"
@@ -893,7 +893,7 @@ $mutex.ReleaseMutex()
         $target = New-ApprovedTarget
         $tiny = New-V2Config -ContextWindow 1000 -Reserved 100
         $configSha = Get-BytesSha $utf8NoBom.GetBytes($tiny)
-        $run = Invoke-HarnessDevelop -Name "e2e-budget" -ConfigText $tiny -Target $target -Generate @() -RunId "e2e-develop-budget"
+        $run = Invoke-HarnessDevelop -Name "e2e-budget" -ConfigText $tiny -Target $target -Generate @() -RunId "e2e-develop-budget" -TaskText ("x" * 4000)
         Assert-Equal "exit" 2 $run.ExitCode
         Assert-True "ERROR line ($($run.Protocol[1]))" ($run.Protocol[1].StartsWith("ERROR: context_budget_exceeded: ", [System.StringComparison]::Ordinal))
         Assert-Equal "generate requests" 0 @(Get-Route $run "generate").Count

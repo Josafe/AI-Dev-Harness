@@ -1165,7 +1165,7 @@ try {
             @{ Expression = { $_.Out }; Descending = $true }, @{ Expression = { $_.SessionId } })
         foreach ($group in $ranked) {
             $shortLength = 8
-            if ($group.Source -eq "local") { $shortLength = 24 }
+            if ($group.Source -eq "local") { $shortLength = 12 }
             $shortId = $group.SessionId
             if ($shortId.Length -gt $shortLength) { $shortId = $shortId.Substring(0, $shortLength) }
             $cost = $null

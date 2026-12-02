@@ -17,9 +17,21 @@
     the share of COST (cloud-equivalent of the local tokens). The share of all tokens is
     printed too, labelled: it is dominated by Claude's cache reads.
 
-    PRIVACY (FR-U09): the output holds only counts, model names, dates, versions and short
-    project labels. It never holds message or tool content, cwd, a git branch, an absolute
-    path or the user name. Files are opened for reading only (FileShare.ReadWrite).
+    Package B adds time and grouping views (FR-U07, FR-U08):
+      - -Since / -Until select records by UTC time (since inclusive, until exclusive);
+      - -GroupBy day|week|month adds one block per period (week starts Monday);
+      - -ByPhase adds one block per phase of the config (phases[]: name and tag, or an "at"
+        time that overrides the tag); the windows are APPROXIMATE: a tag date is the day it
+        was set, not the day the work was done;
+      - -BySession adds one row per Claude session id and kind, and one per local run id,
+        with counts only (a short id and the project label; never any message content).
+    The record is de-duplicated first and placed in a window by the time of its first
+    sight, so a window never changes which message is a duplicate.
+
+    PRIVACY (FR-U09): the output holds only counts, model names, dates, versions, session
+    ids, run ids and short project labels. It never holds message or tool content, cwd, a git
+    branch, an absolute path or the user name. Files are opened for reading only
+    (FileShare.ReadWrite). The only other program run is the read-only git of -ByPhase.
 
     Only this script creates a file, and only with -OutFile under <root>\runs\ (never
     overwriting). Windows PowerShell 5.1 and .NET Framework only; no network, no other program.
@@ -35,6 +47,16 @@
     Price and options file. Default: <root>\.ai\usage-report.json.
 .PARAMETER IncludeProject
     Paths of other projects whose Claude transcripts are added (their key is derived from the path).
+.PARAMETER Since
+    UTC start (inclusive): a date (yyyy-MM-dd) or a time (yyyy-MM-ddTHH:mm:ssZ). Default: all time.
+.PARAMETER Until
+    UTC end (exclusive), same forms. Default: all time.
+.PARAMETER GroupBy
+    none (default), day, week (UTC, Monday first) or month: one block per period.
+.PARAMETER ByPhase
+    One block per phase of the config (approximate windows). With -GroupBy, phases win.
+.PARAMETER BySession
+    Add one row per Claude session id and kind, and one per local run id (counts only).
 .PARAMETER Json
     Print one JSON document instead of the text report.
 .PARAMETER OutFile
@@ -45,6 +67,11 @@ param(
     [string]$ClaudeDir,
     [string]$Config,
     [string[]]$IncludeProject,
+    [string]$Since,
+    [string]$Until,
+    [string]$GroupBy,
+    [switch]$ByPhase,
+    [switch]$BySession,
     [switch]$Json,
     [string]$OutFile
 )
@@ -202,18 +229,116 @@ function Get-ProjectKey {
     return ($full -replace '[^A-Za-z0-9]', '-')
 }
 
-function Get-Row {
+function New-RowObject {
     param([string]$Source, [string]$Model)
+    $thinking = $null
+    if ($Source -eq "claude") { $thinking = 0L }
+    return [pscustomobject]@{
+        source = $Source; model = $Model; calls = 0L; failed_calls = 0L; calls_without_counts = 0L
+        t_in = 0L; t_cw5 = 0L; t_cw1 = 0L; t_cr = 0L; t_out = 0L; t_think = $thinking; wall_ms = 0L
+    }
+}
+
+# The row of one source and model inside one bucket (a period, a phase, or "" when there is no grouping).
+function Get-Row {
+    param([string]$Bucket, [string]$Source, [string]$Model)
+    if (-not $script:BucketRows.Contains($Bucket)) { $script:BucketRows[$Bucket] = [ordered]@{} }
+    $rows = $script:BucketRows[$Bucket]
     $key = $Source + "|" + $Model
-    if (-not $script:Rows.Contains($key)) {
-        $thinking = $null
-        if ($Source -eq "claude") { $thinking = 0L }
-        $script:Rows[$key] = [pscustomobject]@{
-            source = $Source; model = $Model; calls = 0L; failed_calls = 0L; calls_without_counts = 0L
-            t_in = 0L; t_cw5 = 0L; t_cw1 = 0L; t_cr = 0L; t_out = 0L; t_think = $thinking; wall_ms = 0L
+    if (-not $rows.Contains($key)) { $rows[$key] = New-RowObject $Source $Model }
+    return $rows[$key]
+}
+
+# The row of one session (Claude) or run (local), one model: used by -BySession only.
+function Get-SessionRow {
+    param([string]$Source, [string]$SessionId, [string]$Kind, [string]$Project, [string]$Model)
+    $key = $Source + "|" + $Project + "|" + $Kind + "|" + $SessionId + "|" + $Model
+    if (-not $script:SessionRows.Contains($key)) {
+        $row = New-RowObject $Source $Model
+        $row | Add-Member -NotePropertyName session_id -NotePropertyValue $SessionId
+        $row | Add-Member -NotePropertyName kind -NotePropertyValue $Kind
+        $row | Add-Member -NotePropertyName project -NotePropertyValue $Project
+        $script:SessionRows[$key] = $row
+    }
+    return $script:SessionRows[$key]
+}
+
+# An id that is printed (session id, run id) must look like an id; anything else is not echoed.
+function ConvertTo-SafeId {
+    param($Value, [string]$Fallback)
+    if ($Value -isnot [string]) { return $Fallback }
+    if ($Value -notmatch '^[A-Za-z0-9._-]{1,64}$') { return $Fallback }
+    return $Value
+}
+
+# -Since inclusive, -Until exclusive. A record without a usable time is outside any window.
+function Test-InWindow {
+    param($Time)
+    if ($null -eq $script:SinceTime -and $null -eq $script:UntilTime) { return $true }
+    if ($null -eq $Time) { return $false }
+    if ($null -ne $script:SinceTime -and $Time -lt $script:SinceTime) { return $false }
+    if ($null -ne $script:UntilTime -and $Time -ge $script:UntilTime) { return $false }
+    return $true
+}
+
+# The bucket of phase number $Index (0 based); $Index = the number of phases is "after:<last name>".
+function Get-PhaseBucket {
+    param([int]$Index)
+    $phases = $script:Phases
+    $start = $null
+    $end = $null
+    if ($Index -lt $phases.Count) { $label = $phases[$Index].Name; $end = $phases[$Index].Bound }
+    else { $label = "after:" + $phases[$phases.Count - 1].Name }
+    if ($Index -gt 0) { $start = $phases[$Index - 1].Bound }
+    if (-not $script:BucketInfo.ContainsKey($label)) {
+        $script:BucketInfo[$label] = [pscustomobject]@{
+            Label = $label; Kind = "phase"; Start = $start; End = $end; Order = $Index.ToString("D4", $script:Invariant)
         }
     }
-    return $script:Rows[$key]
+    return $script:BucketInfo[$label]
+}
+
+# The bucket (period or phase) of a time. A period is [start, end); a phase is (previous bound, own bound]
+# (FR-U07), and the records after the last phase fall in "after:<last name>".
+function Get-Bucket {
+    param($Time)
+    $mode = $script:GroupMode
+    $label = ""
+    $kind = "all"
+    $start = $null
+    $end = $null
+    $order = ""
+    $interval = ""
+    if ($mode -ne "none") {
+        if ($null -eq $Time) { $label = "(no time)"; $kind = $mode; $order = "~" }
+        elseif ($mode -eq "day") {
+            $start = $Time.Date; $end = $start.AddDays(1); $kind = "day"
+            $label = $start.ToString("yyyy-MM-dd", $script:Invariant); $order = $label
+        }
+        elseif ($mode -eq "week") {
+            $day = $Time.Date
+            $start = $day.AddDays(-(([int]$day.DayOfWeek + 6) % 7)); $end = $start.AddDays(7); $kind = "week"
+            $label = $start.ToString("yyyy-MM-dd", $script:Invariant); $order = $label
+        }
+        elseif ($mode -eq "month") {
+            $start = New-Object System.DateTime($Time.Year, $Time.Month, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+            $end = $start.AddMonths(1); $kind = "month"
+            $label = $start.ToString("yyyy-MM", $script:Invariant); $order = $label
+        }
+        else {
+            if ($null -eq $Time) { $label = "(no time)"; $kind = "phase"; $order = "~" }
+            else {
+                $phases = $script:Phases
+                $index = $phases.Count
+                for ($i = 0; $i -lt $phases.Count; $i++) { if ($Time -le $phases[$i].Bound) { $index = $i; break } }
+                return (Get-PhaseBucket $index)
+            }
+        }
+    }
+    if (-not $script:BucketInfo.ContainsKey($label)) {
+        $script:BucketInfo[$label] = [pscustomobject]@{ Label = $label; Kind = $kind; Start = $start; End = $end; Order = $order }
+    }
+    return $script:BucketInfo[$label]
 }
 
 # ---------------------------------------------------------------------------
@@ -221,7 +346,13 @@ function Get-Row {
 # ---------------------------------------------------------------------------
 
 $script:Warnings = New-Object 'System.Collections.Generic.List[object]'
-$script:Rows = [ordered]@{}
+$script:BucketRows = [ordered]@{}     # bucket label -> ("source|model" -> row); "" when there is no grouping
+$script:BucketInfo = @{}              # bucket label -> window information
+$script:SessionRows = [ordered]@{}    # -BySession only
+$script:SinceTime = $null
+$script:UntilTime = $null
+$script:GroupMode = "none"            # none, day, week, month or phase
+$script:Phases = @()                  # resolved phases: Name, Bound (the end of the window, inclusive)
 $script:Ranges = @{
     local  = [pscustomobject]@{ first = $null; last = $null }
     claude = [pscustomobject]@{ first = $null; last = $null }
@@ -230,12 +361,12 @@ $script:Versions = @{}
 $script:Counters = [ordered]@{
     local = [ordered]@{
         files_read = 0; records_counted = 0; failed_calls = 0; calls_without_counts = 0
-        skipped_lines = 0; excluded_records = 0; no_call_records = 0; duplicates_dropped = 0
+        skipped_lines = 0; excluded_records = 0; no_call_records = 0; duplicates_dropped = 0; out_of_range = 0
     }
     claude = [ordered]@{
         files_read = 0; records_counted = 0; duplicates_dropped = 0; snapshots_replaced = 0
         records_with_missing_fields = 0; cache_write_unsplit_records = 0; skipped_lines = 0
-        skipped_synthetic_or_zero = 0; records_without_version = 0; lines_over_limit = 0
+        skipped_synthetic_or_zero = 0; records_without_version = 0; lines_over_limit = 0; out_of_range = 0
     }
 }
 
@@ -267,6 +398,30 @@ try {
         $includePaths += [string]$item
     }
 
+    # -GroupBy, -Since, -Until (FR-U07): strict forms; a bad value is invalid_arguments.
+    $groupMode = "none"
+    if (-not [string]::IsNullOrWhiteSpace($GroupBy)) {
+        $groupMode = $GroupBy.Trim().ToLowerInvariant()
+        if (@("none", "day", "week", "month") -notcontains $groupMode) {
+            Stop-Report "invalid_arguments" "-GroupBy must be none, day, week or month"
+        }
+    }
+    $rangeFormats = [string[]]@("yyyy-MM-dd", "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm'Z'")
+    $rangeStyles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    foreach ($bound in @(@{ Name = "Since"; Text = $Since }, @{ Name = "Until"; Text = $Until })) {
+        if ([string]::IsNullOrWhiteSpace($bound.Text)) { continue }
+        $parsedBound = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($bound.Text.Trim(), $rangeFormats, $script:Invariant, $rangeStyles, [ref]$parsedBound)) {
+            Stop-Report "invalid_arguments" ("-" + $bound.Name + " must be a UTC date yyyy-MM-dd or a time yyyy-MM-ddTHH:mm:ssZ")
+        }
+        if ($bound.Name -eq "Since") { $script:SinceTime = $parsedBound } else { $script:UntilTime = $parsedBound }
+    }
+    if ($null -ne $script:SinceTime -and $null -ne $script:UntilTime -and $script:SinceTime -ge $script:UntilTime) {
+        Stop-Report "invalid_arguments" "-Since must be earlier than -Until"
+    }
+    $script:GroupMode = $groupMode
+    $groupIgnored = ($ByPhase -and $groupMode -ne "none")
+
     # -OutFile: a new file under <root>\runs\ only (FR-U09). Checked before any work is done.
     $outFull = $null
     if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
@@ -293,9 +448,16 @@ try {
     # Config
     # -----------------------------------------------------------------------
 
+    # JSON reader (System.Web.Extensions, part of .NET Framework): also reads the phases of the config,
+    # because ConvertFrom-Json would turn the "at" strings into local DateTime values.
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = [int]::MaxValue
+    $serializer.RecursionLimit = 1000
+
     $cfg = [ordered]@{
         source_url = ""; retrieved = ""; currency = ""; models = @(); referenceModel = $null
-        excludeKeys = @(); excludeLocalModels = @("synthetic-test"); knownVersions = $null
+        excludeKeys = @(); excludeLocalModels = @("synthetic-test"); knownVersions = $null; phases = @()
     }
     $priceFields = @("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
     $configLoaded = $false
@@ -360,6 +522,35 @@ try {
         if ($null -ne $p) { $cfg.excludeLocalModels = & $stringList $p.Value "excludeLocalModels" }
         $p = $parsedConfig.PSObject.Properties["knownVersions"]
         if ($null -ne $p) { $cfg.knownVersions = & $stringList $p.Value "knownVersions" }
+
+        # phases[]: ordered; name, and a tag or an "at" time (ISO UTC) that overrides the tag
+        $rawTree = $null
+        try { $rawTree = $serializer.DeserializeObject($rawConfig) } catch { $rawTree = $null }
+        $phaseNode = Get-Node $rawTree @("phases")
+        if ($null -ne $phaseNode) {
+            if ($phaseNode -isnot [System.Collections.IList]) { Stop-Report "config_unreadable" "phases must be a list" }
+            $definitions = @()
+            foreach ($entry in $phaseNode) {
+                if ($entry -isnot [System.Collections.IDictionary]) { Stop-Report "config_unreadable" "every phases entry must be an object" }
+                $phaseName = Get-Node $entry @("name")
+                if ($phaseName -isnot [string] -or $phaseName -notmatch '^[A-Za-z0-9._:+-]{1,40}$') {
+                    Stop-Report "config_unreadable" "every phases entry needs a short name (letters, digits and . _ : + -)"
+                }
+                $phaseTag = Get-Node $entry @("tag")
+                if ($null -ne $phaseTag -and ($phaseTag -isnot [string] -or $phaseTag -notmatch '^[A-Za-z0-9._][A-Za-z0-9._/-]{0,99}$')) {
+                    Stop-Report "config_unreadable" ("the tag of phase " + $phaseName + " is not a valid tag name")
+                }
+                $phaseAt = $null
+                $atText = Get-Node $entry @("at")
+                if ($null -ne $atText) {
+                    $phaseAt = ConvertTo-UtcTime $atText
+                    if ($null -eq $phaseAt) { Stop-Report "config_unreadable" ("the at time of phase " + $phaseName + " is not a valid UTC time") }
+                }
+                if ($null -eq $phaseTag -and $null -eq $phaseAt) { Stop-Report "config_unreadable" ("phase " + $phaseName + " needs a tag or an at time") }
+                $definitions += [pscustomobject]@{ Name = $phaseName; Tag = $phaseTag; At = $phaseAt }
+            }
+            $cfg.phases = $definitions
+        }
         $configLoaded = $true
     }
     else {
@@ -386,13 +577,85 @@ try {
     }
 
     # -----------------------------------------------------------------------
-    # JSON reader (System.Web.Extensions, part of .NET Framework)
+    # Phases (FR-U07): windows from the "at" times and the creator dates of git tags (read-only git)
     # -----------------------------------------------------------------------
 
-    Add-Type -AssemblyName System.Web.Extensions
-    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-    $serializer.MaxJsonLength = [int]::MaxValue
-    $serializer.RecursionLimit = 1000
+    $script:GitUnavailableWarned = $false
+
+    # The creator date (UTC) of a tag, or $null. The only other program the script runs: a read-only
+    # git of the harness root; never a command that changes anything.
+    function Get-TagTime {
+        param([string]$Tag)
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = "git"
+        $startInfo.Arguments = '-C "' + $root + '" --no-optional-locks for-each-ref --format=%(creatordate:unix) refs/tags/' + $Tag
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardInput = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $process = $null
+        try { $process = [System.Diagnostics.Process]::Start($startInfo) }
+        catch {
+            if (-not $script:GitUnavailableWarned) {
+                $script:GitUnavailableWarned = $true
+                Add-Warning "git_unavailable" "git could not be started: the tags of the phases cannot be resolved"
+            }
+            return $null
+        }
+        try {
+            $process.StandardInput.Close()
+            $outTask = $process.StandardOutput.ReadToEndAsync()
+            $errTask = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(20000)) {
+                try { $process.Kill() } catch { }
+                return $null
+            }
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) { return $null }
+            $lines = @($outTask.Result -split "\r?\n" | Where-Object { $_.Trim().Length -gt 0 })
+            if ($lines.Count -ne 1) { return $null }
+            $seconds = 0L
+            if (-not [long]::TryParse($lines[0].Trim(), [System.Globalization.NumberStyles]::Integer, $script:Invariant, [ref]$seconds)) { return $null }
+            return [System.DateTimeOffset]::FromUnixTimeSeconds($seconds).UtcDateTime
+        }
+        finally { $process.Dispose() }
+    }
+
+    # A phase whose tag cannot be resolved is a warning and its window merges into the next phase.
+    if ($ByPhase) {
+        $resolved = New-Object System.Collections.Generic.List[object]
+        $previousBound = $null
+        foreach ($definition in @($cfg.phases)) {
+            $bound = $definition.At
+            if ($null -eq $bound -and $null -ne $definition.Tag) { $bound = Get-TagTime $definition.Tag }
+            if ($null -eq $bound) {
+                Add-Warning "phase_unresolved" ("phase " + $definition.Name + ": its tag was not found; its window is merged into the next phase")
+                continue
+            }
+            if ($null -ne $previousBound -and $bound -lt $previousBound) {
+                Add-Warning "phase_order" ("phase " + $definition.Name + " is dated before the phase above it; its window is empty")
+                $bound = $previousBound
+            }
+            $resolved.Add([pscustomobject]@{ Name = $definition.Name; Bound = $bound })
+            $previousBound = $bound
+        }
+        if ($resolved.Count -gt 0) {
+            $script:Phases = $resolved.ToArray()
+            $script:GroupMode = "phase"
+            # every phase has a block, also an empty one, in the order of the config
+            for ($i = 0; $i -le $script:Phases.Count; $i++) {
+                $phaseBucket = Get-PhaseBucket $i
+                if (-not $script:BucketRows.Contains($phaseBucket.Label)) { $script:BucketRows[$phaseBucket.Label] = [ordered]@{} }
+            }
+        }
+        else {
+            Add-Warning "no_phases" "no phase window could be built: the report is not grouped"
+        }
+    }
+    if ($groupIgnored) {
+        Add-Warning "group_by_ignored" "-GroupBy is ignored: with -ByPhase the phases are the rows"
+    }
 
     function Open-ReadOnly {
         param([string]$Path)
@@ -442,19 +705,34 @@ try {
                 $called = Get-Node $rec @("model_called")
                 if ($called -is [bool] -and -not $called) { $c.no_call_records++; continue }
 
-                $row = Get-Row "local" $model
-                $row.calls++
+                # the window and the bucket use the time of the first sight, after the de-duplication
+                $time = ConvertTo-UtcTime $stamp
+                if (-not (Test-InWindow $time)) { $c.out_of_range++; continue }
+                $bucket = Get-Bucket $time
+
+                $targets = @((Get-Row $bucket.Label "local" $model))
+                if ($BySession) {
+                    $runId = ConvertTo-SafeId (Get-Node $rec @("run_id")) "(no run)"
+                    $targets += Get-SessionRow "local" $runId "local" $Label $model
+                }
                 $c.records_counted++
                 $status = Get-Node $rec @("status")
-                if ($status -isnot [string] -or $status -cne "success") { $row.failed_calls++; $c.failed_calls++ }
+                $failed = ($status -isnot [string] -or $status -cne "success")
+                if ($failed) { $c.failed_calls++ }
                 $promptCount = ConvertTo-TokenCount (Get-Node $rec @("prompt_eval_count"))
                 $evalCount = ConvertTo-TokenCount (Get-Node $rec @("eval_count"))
-                if ($null -eq $promptCount -or $null -eq $evalCount) { $row.calls_without_counts++; $c.calls_without_counts++ }
-                if ($null -ne $promptCount) { $row.t_in += $promptCount }
-                if ($null -ne $evalCount) { $row.t_out += $evalCount }
+                $noCounts = ($null -eq $promptCount -or $null -eq $evalCount)
+                if ($noCounts) { $c.calls_without_counts++ }
                 $duration = ConvertTo-TokenCount (Get-Node $rec @("duration_ms"))
-                if ($null -ne $duration) { $row.wall_ms += $duration }
-                Update-Range "local" (ConvertTo-UtcTime $stamp)
+                foreach ($row in $targets) {
+                    $row.calls++
+                    if ($failed) { $row.failed_calls++ }
+                    if ($noCounts) { $row.calls_without_counts++ }
+                    if ($null -ne $promptCount) { $row.t_in += $promptCount }
+                    if ($null -ne $evalCount) { $row.t_out += $evalCount }
+                    if ($null -ne $duration) { $row.wall_ms += $duration }
+                }
+                Update-Range "local" $time
             }
         }
         finally { $handle.Reader.Dispose(); $handle.Stream.Dispose() }
@@ -516,7 +794,7 @@ try {
     }
 
     function Read-ClaudeFile {
-        param([string]$Path, [string]$Label)
+        param([string]$Path, [string]$Label, [bool]$InSubagents)
         $handle = $null
         try { $handle = Open-ReadOnly $Path }
         catch { Add-Warning "file_unreadable" ("a transcript of " + $Label + " could not be opened"); return }
@@ -590,28 +868,49 @@ try {
                 [long[]]$vector = @(
                     [long]$inTokens, [long]$write5, [long]$write1, [long]$readTokens, [long]$outTokens, [long]$think
                 )
+                $time = ConvertTo-UtcTime (Get-Node $rec @("timestamp"))
+                $inWindow = Test-InWindow $time
                 if (($vector[0] + $vector[1] + $vector[2] + $vector[3] + $vector[4]) -eq 0 -or $model -ceq "<synthetic>") {
-                    $c.skipped_synthetic_or_zero++
+                    if ($inWindow) { $c.skipped_synthetic_or_zero++ }
                     continue
                 }
 
                 if ($claudeSeen.ContainsKey($key)) {
+                    # De-duplication comes first: the window decides by the time of the FIRST sight.
                     $stored = $claudeSeen[$key]
+                    if ($null -eq $stored.Targets) { continue }     # the first sight was outside the window
                     if ($vector[4] -gt $stored.Vector[4]) {
                         # A later snapshot of the same message with more output: keep the larger.
-                        Add-ClaudeUsage $stored.Row $stored.Vector -1
-                        Add-ClaudeUsage $stored.Row $vector 1
+                        foreach ($target in $stored.Targets) {
+                            Add-ClaudeUsage $target $stored.Vector -1
+                            Add-ClaudeUsage $target $vector 1
+                        }
                         $stored.Vector = $vector
                         $c.snapshots_replaced++
                     }
                     else { $c.duplicates_dropped++ }
                     continue
                 }
+                if (-not $inWindow) {
+                    $claudeSeen[$key] = [pscustomobject]@{ Targets = $null; Vector = $null }
+                    $c.out_of_range++
+                    continue
+                }
 
-                $row = Get-Row "claude" $model
-                $row.calls++
-                Add-ClaudeUsage $row $vector 1
-                $claudeSeen[$key] = [pscustomobject]@{ Row = $row; Vector = $vector }
+                $bucket = Get-Bucket $time
+                $row = Get-Row $bucket.Label "claude" $model
+                $targets = @($row)
+                if ($BySession) {
+                    $kind = "main"
+                    if ($InSubagents -or (Get-Node $rec @("isSidechain")) -eq $true) { $kind = "subagent" }
+                    $sessionId = ConvertTo-SafeId (Get-Node $rec @("sessionId")) "(none)"
+                    $targets += Get-SessionRow "claude" $sessionId $kind $Label $model
+                }
+                foreach ($target in $targets) {
+                    $target.calls++
+                    Add-ClaudeUsage $target $vector 1
+                }
+                $claudeSeen[$key] = [pscustomobject]@{ Targets = $targets; Vector = $vector }
                 $c.records_counted++
                 if ($missing) { $c.records_with_missing_fields++ }
                 if ($unsplit) { $c.cache_write_unsplit_records++ }
@@ -620,7 +919,7 @@ try {
                     if ($script:Versions.ContainsKey($version)) { $script:Versions[$version]++ } else { $script:Versions[$version] = 1 }
                 }
                 else { $c.records_without_version++ }
-                Update-Range "claude" (ConvertTo-UtcTime (Get-Node $rec @("timestamp")))
+                Update-Range "claude" $time
             }
         }
         finally { $handle.Reader.Dispose(); $handle.Stream.Dispose() }
@@ -648,16 +947,16 @@ try {
             if ($null -eq $label) { continue }
 
             if (([System.IO.File]::GetAttributes($dir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $files = New-Object System.Collections.Generic.List[string]
-            foreach ($f in [System.IO.Directory]::GetFiles($dir, "*.jsonl")) { $files.Add($f) }
+            $files = New-Object System.Collections.Generic.List[object]
+            foreach ($f in [System.IO.Directory]::GetFiles($dir, "*.jsonl")) { $files.Add([pscustomobject]@{ Path = $f; Sub = $false }) }
             foreach ($sub in [System.IO.Directory]::GetDirectories($dir)) {
                 $agents = Join-Path $sub "subagents"
                 if (Test-Path -LiteralPath $agents -PathType Container) {
-                    foreach ($f in [System.IO.Directory]::GetFiles($agents, "*.jsonl")) { $files.Add($f) }
+                    foreach ($f in [System.IO.Directory]::GetFiles($agents, "*.jsonl")) { $files.Add([pscustomobject]@{ Path = $f; Sub = $true }) }
                 }
             }
             $claudeProjects.Add($label + " (" + $files.Count + " files)")
-            foreach ($f in @($files | Sort-Object)) { Read-ClaudeFile $f $label }
+            foreach ($f in @($files | Sort-Object -Property Path)) { Read-ClaudeFile $f.Path $label $f.Sub }
         }
     }
     else {
@@ -709,20 +1008,48 @@ try {
         return [pscustomobject]@{ Cost = $sum; Reason = "" }
     }
 
-    $rowList = New-Object System.Collections.Generic.List[object]
-    foreach ($row in $script:Rows.Values) {
-        if ($row.source -eq "claude") {
-            $result = Get-RowCost $row (Find-PriceEntry $row.model) @("t_in", "t_cw5", "t_cw1", "t_cr", "t_out")
-            $kind = "claude_cost"
+    # Rows with their cost: a Claude row by the price of its model, a local row by the reference model.
+    function Get-PricedItems {
+        param($Rows)
+        $items = New-Object System.Collections.Generic.List[object]
+        foreach ($row in $Rows) {
+            if ($row.source -eq "claude") {
+                $result = Get-RowCost $row (Find-PriceEntry $row.model) @("t_in", "t_cw5", "t_cw1", "t_cr", "t_out")
+                $kind = "claude_cost"
+            }
+            else {
+                $result = Get-RowCost $row $referenceEntry @("t_in", "t_out")
+                $kind = "local_equivalent"
+            }
+            $items.Add([pscustomobject]@{ Row = $row; Cost = $result.Cost; Kind = $kind; Reason = $result.Reason })
         }
-        else {
-            $result = Get-RowCost $row $referenceEntry @("t_in", "t_out")
-            $kind = "local_equivalent"
+        return , $items
+    }
+
+    # The buckets in order (ordinal: periods by date, phases by their place in the config, "no time" last).
+    $bucketLabels = [string[]]@($script:BucketRows.Keys)
+    $bucketOrders = [string[]]@($bucketLabels | ForEach-Object { $script:BucketInfo[$_].Order })
+    [System.Array]::Sort($bucketOrders, $bucketLabels, [System.StringComparer]::Ordinal)
+
+    # The rows of the whole selection: the rows of every bucket added up per source and model.
+    $mergedRows = [ordered]@{}
+    foreach ($label in $bucketLabels) {
+        foreach ($row in $script:BucketRows[$label].Values) {
+            $key = $row.source + "|" + $row.model
+            if (-not $mergedRows.Contains($key)) { $mergedRows[$key] = New-RowObject $row.source $row.model }
+            $sum = $mergedRows[$key]
+            $sum.calls += $row.calls; $sum.failed_calls += $row.failed_calls; $sum.calls_without_counts += $row.calls_without_counts
+            $sum.t_in += $row.t_in; $sum.t_cw5 += $row.t_cw5; $sum.t_cw1 += $row.t_cw1; $sum.t_cr += $row.t_cr
+            $sum.t_out += $row.t_out; $sum.wall_ms += $row.wall_ms
+            if ($null -ne $row.t_think) { $sum.t_think += $row.t_think }
         }
-        if ($null -eq $result.Cost -and $row.source -eq "claude") {
-            Add-Warning "price_missing" ($row.model + ": " + $result.Reason + "; the row is left out of the cost totals")
+    }
+
+    $rowList = Get-PricedItems $mergedRows.Values
+    foreach ($item in $rowList) {
+        if ($null -eq $item.Cost -and $item.Row.source -eq "claude") {
+            Add-Warning "price_missing" ($item.Row.model + ": " + $item.Reason + "; the row is left out of the cost totals")
         }
-        $rowList.Add([pscustomobject]@{ Row = $row; Cost = $result.Cost; Kind = $kind })
     }
     $localUnpriced = @($rowList | Where-Object { $_.Row.source -eq "local" -and $null -eq $_.Cost }).Count
     if ($localUnpriced -gt 0 -and $null -ne $referenceEntry) {
@@ -730,11 +1057,8 @@ try {
     }
 
     # -----------------------------------------------------------------------
-    # Totals and shares (FR-U05)
+    # Totals and shares (FR-U05), for the whole selection and for each period or phase
     # -----------------------------------------------------------------------
-
-    $claudeRows = @($rowList | Where-Object { $_.Row.source -eq "claude" })
-    $localRows = @($rowList | Where-Object { $_.Row.source -eq "local" })
 
     function Sum-Field {
         param($Items, [string]$Field)
@@ -748,18 +1072,6 @@ try {
         foreach ($item in $Items) { if ($null -ne $item.Cost) { $total += [double]$item.Cost } }
         return $total
     }
-
-    $claudeOut = Sum-Field $claudeRows "t_out"
-    $localOut = Sum-Field $localRows "t_out"
-    $claudeInAll = (Sum-Field $claudeRows "t_in") + (Sum-Field $claudeRows "t_cw5") + (Sum-Field $claudeRows "t_cw1") + (Sum-Field $claudeRows "t_cr")
-    $localIn = Sum-Field $localRows "t_in"
-    $claudeCost = Sum-Cost $claudeRows
-    $localEquivalent = Sum-Cost $localRows
-    $claudeExcluded = @($claudeRows | Where-Object { $null -eq $_.Cost }).Count
-    $localExcluded = @($localRows | Where-Object { $null -eq $_.Cost }).Count
-    $claudePricedRows = $claudeRows.Count - $claudeExcluded
-    $localPricedRows = $localRows.Count - $localExcluded
-
     function Get-Share {
         param([double]$Local, [double]$Claude)
         $denominator = $Local + $Claude
@@ -767,14 +1079,106 @@ try {
         return 100.0 * $Local / $denominator
     }
 
-    $outShare = Get-Share $localOut $claudeOut
-    $allShare = Get-Share ($localIn + $localOut) ($claudeInAll + $claudeOut)
-    # cost share: n/a when a side that exists has no known cost, or when nothing is priced
-    $costShare = $null
-    $costKnown = $true
-    if ($localRows.Count -gt 0 -and $localPricedRows -eq 0) { $costKnown = $false }
-    if ($claudeRows.Count -gt 0 -and $claudePricedRows -eq 0) { $costKnown = $false }
-    if ($costKnown) { $costShare = Get-Share $localEquivalent $claudeCost }
+    function Get-Aggregate {
+        param($Items)
+        $claudeRows = @($Items | Where-Object { $_.Row.source -eq "claude" })
+        $localRows = @($Items | Where-Object { $_.Row.source -eq "local" })
+        $claudeOut = Sum-Field $claudeRows "t_out"
+        $localOut = Sum-Field $localRows "t_out"
+        $claudeInAll = (Sum-Field $claudeRows "t_in") + (Sum-Field $claudeRows "t_cw5") + (Sum-Field $claudeRows "t_cw1") + (Sum-Field $claudeRows "t_cr")
+        $localIn = Sum-Field $localRows "t_in"
+        $claudeCost = Sum-Cost $claudeRows
+        $localEquivalent = Sum-Cost $localRows
+        $claudeExcluded = @($claudeRows | Where-Object { $null -eq $_.Cost }).Count
+        $localExcluded = @($localRows | Where-Object { $null -eq $_.Cost }).Count
+        $claudePricedRows = $claudeRows.Count - $claudeExcluded
+        $localPricedRows = $localRows.Count - $localExcluded
+
+        $outShare = Get-Share $localOut $claudeOut
+        $allShare = Get-Share ($localIn + $localOut) ($claudeInAll + $claudeOut)
+        # cost share: n/a when a side that exists has no known cost, or when nothing is priced
+        $costShare = $null
+        $costKnown = $true
+        if ($localRows.Count -gt 0 -and $localPricedRows -eq 0) { $costKnown = $false }
+        if ($claudeRows.Count -gt 0 -and $claudePricedRows -eq 0) { $costKnown = $false }
+        if ($costKnown) { $costShare = Get-Share $localEquivalent $claudeCost }
+
+        $totals = [ordered]@{
+            local = [ordered]@{
+                calls = (Sum-Field $localRows "calls"); failed_calls = (Sum-Field $localRows "failed_calls")
+                calls_without_counts = (Sum-Field $localRows "calls_without_counts")
+                "in" = $localIn; "out" = $localOut; wall_ms = (Sum-Field $localRows "wall_ms")
+                equivalent = $(if ($localRows.Count -gt 0 -and $localPricedRows -eq 0) { $null } else { $localEquivalent })
+                rows_left_out = $localExcluded
+            }
+            claude = [ordered]@{
+                calls = (Sum-Field $claudeRows "calls")
+                "in" = (Sum-Field $claudeRows "t_in"); cache_write_5m = (Sum-Field $claudeRows "t_cw5")
+                cache_write_1h = (Sum-Field $claudeRows "t_cw1"); cache_read = (Sum-Field $claudeRows "t_cr")
+                "out" = $claudeOut; thinking = (Sum-Field $claudeRows "t_think"); in_all = $claudeInAll
+                cost = $(if ($claudeRows.Count -gt 0 -and $claudePricedRows -eq 0) { $null } else { $claudeCost })
+                rows_left_out = $claudeExcluded
+            }
+        }
+        $shares = [ordered]@{ out_share = $outShare; cost_share = $costShare; all_tokens_share = $allShare }
+        return [pscustomobject]@{ Totals = $totals; Shares = $shares; LocalExcluded = $localExcluded; ClaudeExcluded = $claudeExcluded }
+    }
+
+    $overall = Get-Aggregate $rowList
+    $outShare = $overall.Shares["out_share"]
+    $costShare = $overall.Shares["cost_share"]
+    $allShare = $overall.Shares["all_tokens_share"]
+    $localExcluded = $overall.LocalExcluded
+    $claudeExcluded = $overall.ClaudeExcluded
+
+    # One entry per period or phase, in order
+    $periodList = New-Object System.Collections.Generic.List[object]
+    if ($script:GroupMode -ne "none") {
+        foreach ($label in $bucketLabels) {
+            $items = Get-PricedItems $script:BucketRows[$label].Values
+            $periodList.Add([pscustomobject]@{ Info = $script:BucketInfo[$label]; Items = $items; Aggregate = (Get-Aggregate $items) })
+        }
+    }
+
+    # Sessions (-BySession): counts and cost only, never any content
+    $sessionList = New-Object System.Collections.Generic.List[object]
+    if ($BySession) {
+        $groups = [ordered]@{}
+        foreach ($row in $script:SessionRows.Values) {
+            $groupKey = $row.source + "|" + $row.project + "|" + $row.kind + "|" + $row.session_id
+            if (-not $groups.Contains($groupKey)) {
+                $groups[$groupKey] = [pscustomobject]@{
+                    Source = $row.source; SessionId = $row.session_id; Kind = $row.kind; Project = $row.project
+                    Models = 0; Calls = 0L; In = 0L; CacheWrite = 0L; CacheRead = 0L; Out = 0L
+                    Cost = 0.0; Priced = 0; LeftOut = 0
+                }
+            }
+            $group = $groups[$groupKey]
+            $priced = (Get-PricedItems @($row))[0]
+            $group.Models++
+            $group.Calls += $row.calls; $group.In += $row.t_in; $group.CacheWrite += ($row.t_cw5 + $row.t_cw1)
+            $group.CacheRead += $row.t_cr; $group.Out += $row.t_out
+            if ($null -eq $priced.Cost) { $group.LeftOut++ } else { $group.Cost += [double]$priced.Cost; $group.Priced++ }
+        }
+        $ranked = @($groups.Values | Sort-Object -Property @{ Expression = { if ($_.Source -eq "claude") { 0 } else { 1 } } },
+            @{ Expression = { if ($_.Priced -gt 0) { $_.Cost } else { -1.0 } }; Descending = $true },
+            @{ Expression = { $_.Out }; Descending = $true }, @{ Expression = { $_.SessionId } })
+        foreach ($group in $ranked) {
+            $shortLength = 8
+            if ($group.Source -eq "local") { $shortLength = 24 }
+            $shortId = $group.SessionId
+            if ($shortId.Length -gt $shortLength) { $shortId = $shortId.Substring(0, $shortLength) }
+            $cost = $null
+            if ($group.Priced -gt 0) { $cost = $group.Cost }
+            $sessionList.Add([ordered]@{
+                source = $group.Source; session_id = $group.SessionId; short_id = $shortId; kind = $group.Kind
+                project = $group.Project; models = $group.Models; calls = $group.Calls
+                "in" = $group.In; cache_write = $group.CacheWrite; cache_read = $group.CacheRead; "out" = $group.Out
+                cost = $cost; cost_kind = $(if ($group.Source -eq "claude") { "claude_cost" } else { "local_equivalent" })
+                rows_left_out = $group.LeftOut
+            })
+        }
+    }
 
     # Versions and their warning
     $versionList = @($script:Versions.Keys | Sort-Object)
@@ -800,28 +1204,60 @@ try {
     if ($script:Counters.claude.cache_write_unsplit_records -gt 0) {
         Add-Warning "cache_write_unsplit" ($script:Counters.claude.cache_write_unsplit_records.ToString() + " Claude record(s) gave the cache write total without a 5 minute / 1 hour split (counted as 5 minute)")
     }
+    $outOfRange = $script:Counters.claude.out_of_range + $script:Counters.local.out_of_range
+    if ($outOfRange -gt 0) {
+        Add-Warning "records_out_of_range" ($outOfRange.ToString() + " record(s) were left out by -Since / -Until (a record without a usable time is outside any window): claude " + $script:Counters.claude.out_of_range + ", local " + $script:Counters.local.out_of_range)
+    }
 
     # -----------------------------------------------------------------------
     # Build the report
     # -----------------------------------------------------------------------
 
-    $rowsOut = New-Object System.Collections.Generic.List[object]
-    foreach ($item in $rowList) {
-        $r = $item.Row
-        $rowsOut.Add([ordered]@{
+    function ConvertTo-RowOut {
+        param($Item)
+        $r = $Item.Row
+        return [ordered]@{
             source = $r.source; model = $r.model; calls = $r.calls
             failed_calls = $r.failed_calls; calls_without_counts = $r.calls_without_counts
             "in" = $r.t_in; cache_write_5m = $r.t_cw5; cache_write_1h = $r.t_cw1; cache_read = $r.t_cr
             "out" = $r.t_out; thinking = $r.t_think; wall_ms = $r.wall_ms
-            cost = $item.Cost; cost_kind = $item.Kind
+            cost = $Item.Cost; cost_kind = $Item.Kind
+        }
+    }
+
+    $rowsOut = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $rowList) { $rowsOut.Add((ConvertTo-RowOut $item)) }
+
+    $periodsOut = New-Object System.Collections.Generic.List[object]
+    foreach ($period in $periodList) {
+        $info = $period.Info
+        $periodRows = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $period.Items) { $periodRows.Add((ConvertTo-RowOut $item)) }
+        $isPhase = ($info.Kind -eq "phase")
+        $startText = $null
+        if ($null -ne $info.Start) { $startText = Format-Utc $info.Start }
+        $endText = $null
+        if ($null -ne $info.End) { $endText = Format-Utc $info.End }
+        $intervalText = "start_inclusive_end_exclusive"
+        if ($isPhase) { $intervalText = "start_exclusive_end_inclusive" }
+        $periodsOut.Add([ordered]@{
+            label = $info.Label; kind = $info.Kind; start = $startText; end = $endText
+            interval = $intervalText; approximate = $isPhase
+            rows = $periodRows.ToArray(); totals = $period.Aggregate.Totals; shares = $period.Aggregate.Shares
         })
     }
 
+    $filterGroup = $script:GroupMode
     $report = [ordered]@{
         schema_version = 1
         range = [ordered]@{
             local  = [ordered]@{ first = (Format-Utc $script:Ranges.local.first); last = (Format-Utc $script:Ranges.local.last) }
             claude = [ordered]@{ first = (Format-Utc $script:Ranges.claude.first); last = (Format-Utc $script:Ranges.claude.last) }
+        }
+        filter = [ordered]@{
+            since = (Format-Utc $script:SinceTime); until = (Format-Utc $script:UntilTime)
+            group_by = $filterGroup; by_phase = ($script:GroupMode -eq "phase"); by_session = [bool]$BySession
+            phases_approximate = ($script:GroupMode -eq "phase")
         }
         prices = [ordered]@{
             source_url = $cfg.source_url; retrieved = $cfg.retrieved; currency = $cfg.currency
@@ -830,24 +1266,10 @@ try {
         }
         scope = [ordered]@{ claude_projects = @($claudeProjects); versions = @($versionList) }
         rows = $rowsOut.ToArray()
-        totals = [ordered]@{
-            local = [ordered]@{
-                calls = (Sum-Field $localRows "calls"); failed_calls = (Sum-Field $localRows "failed_calls")
-                calls_without_counts = (Sum-Field $localRows "calls_without_counts")
-                "in" = $localIn; "out" = $localOut; wall_ms = (Sum-Field $localRows "wall_ms")
-                equivalent = $(if ($localRows.Count -gt 0 -and $localPricedRows -eq 0) { $null } else { $localEquivalent })
-                rows_left_out = $localExcluded
-            }
-            claude = [ordered]@{
-                calls = (Sum-Field $claudeRows "calls")
-                "in" = (Sum-Field $claudeRows "t_in"); cache_write_5m = (Sum-Field $claudeRows "t_cw5")
-                cache_write_1h = (Sum-Field $claudeRows "t_cw1"); cache_read = (Sum-Field $claudeRows "t_cr")
-                "out" = $claudeOut; thinking = (Sum-Field $claudeRows "t_think"); in_all = $claudeInAll
-                cost = $(if ($claudeRows.Count -gt 0 -and $claudePricedRows -eq 0) { $null } else { $claudeCost })
-                rows_left_out = $claudeExcluded
-            }
-        }
-        shares = [ordered]@{ out_share = $outShare; cost_share = $costShare; all_tokens_share = $allShare }
+        totals = $overall.Totals
+        shares = $overall.Shares
+        periods = $periodsOut.ToArray()
+        sessions = $sessionList.ToArray()
         counters = $script:Counters
         warnings = $script:Warnings.ToArray()
     }
@@ -868,6 +1290,34 @@ try {
         return ([math]::Round([double]$Value, 1, [System.MidpointRounding]::AwayFromZero)).ToString("0.0", $script:Invariant) + "%"
     }
 
+    function Add-TableLines {
+        param($Lines, $Items, [int]$Width)
+        $format = "{0,-6} {1,-" + $Width + "} {2,7} {3,13} {4,13} {5,15} {6,12} {7,10} {8,12} {9,10}"
+        $Lines.Add(($format -f "SOURCE", "MODEL", "CALLS", "IN", "CACHE_WRITE", "CACHE_READ", "OUT", "THINKING", "COST/EQUIV", "WALL_S"))
+        foreach ($item in $Items) {
+            $r = $item.Row
+            $cacheWrite = $r.t_cw5 + $r.t_cw1
+            if ($r.source -eq "local") { $cacheWrite = $null; $cacheRead = $null } else { $cacheRead = $r.t_cr }
+            $wall = "-"
+            if ($r.source -eq "local") { $wall = ([double]$r.wall_ms / 1000.0).ToString("N0", $script:Invariant) }
+            $Lines.Add(($format -f $r.source, $r.model, (Format-Count $r.calls), (Format-Count $r.t_in), (Format-Count $cacheWrite),
+                    (Format-Count $cacheRead), (Format-Count $r.t_out), (Format-Count $r.t_think), (Format-Money $item.Cost), $wall))
+        }
+    }
+
+    function Get-PeriodTitle {
+        param($Info)
+        if ($Info.Label -eq "(no time)") { return "Records without a usable time" }
+        if ($Info.Kind -eq "day") { return "Day " + $Info.Label + " (UTC)" }
+        if ($Info.Kind -eq "week") { return "Week of " + $Info.Label + " (UTC, Monday first)" }
+        if ($Info.Kind -eq "month") { return "Month " + $Info.Label + " (UTC)" }
+        $from = "beginning"
+        if ($null -ne $Info.Start) { $from = Format-Utc $Info.Start }
+        $to = "now"
+        if ($null -ne $Info.End) { $to = Format-Utc $Info.End }
+        return "Phase " + $Info.Label + " (" + $from + ", " + $to + "] APPROXIMATE"
+    }
+
     if ($Json) {
         $text = ConvertTo-Json -InputObject $report -Depth 8
     }
@@ -879,6 +1329,19 @@ try {
         $claudeRange = "none"
         if ($null -ne $script:Ranges.claude.first) { $claudeRange = (Format-Utc $script:Ranges.claude.first) + " .. " + (Format-Utc $script:Ranges.claude.last) }
         $lines.Add("Range (UTC): local " + $localRange + " | claude " + $claudeRange)
+        if ($null -ne $script:SinceTime -or $null -ne $script:UntilTime) {
+            $sinceText = "beginning"
+            if ($null -ne $script:SinceTime) { $sinceText = Format-Utc $script:SinceTime }
+            $untilText = "now"
+            if ($null -ne $script:UntilTime) { $untilText = Format-Utc $script:UntilTime }
+            $lines.Add("Window (UTC): since " + $sinceText + " (inclusive), until " + $untilText + " (exclusive)")
+        }
+        if ($script:GroupMode -eq "phase") {
+            $lines.Add("Phases: windows are APPROXIMATE (a tag date is when the tag was set, not when the work was done; work overlaps phases)")
+        }
+        elseif ($script:GroupMode -ne "none") {
+            $lines.Add("Grouping: by " + $script:GroupMode + " (UTC)")
+        }
         $priceInfo = "not available"
         if ($cfg.models.Count -gt 0) { $priceInfo = "source " + $cfg.source_url + ", retrieved " + $cfg.retrieved + ", currency " + $cfg.currency }
         $lines.Add("Prices: " + $priceInfo)
@@ -900,16 +1363,21 @@ try {
 
         $width = 5
         foreach ($item in $rowList) { if ($item.Row.model.Length -gt $width) { $width = $item.Row.model.Length } }
-        $format = "{0,-6} {1,-" + $width + "} {2,7} {3,13} {4,13} {5,15} {6,12} {7,10} {8,12} {9,10}"
-        $lines.Add(($format -f "SOURCE", "MODEL", "CALLS", "IN", "CACHE_WRITE", "CACHE_READ", "OUT", "THINKING", "COST/EQUIV", "WALL_S"))
-        foreach ($item in $rowList) {
-            $r = $item.Row
-            $cacheWrite = $r.t_cw5 + $r.t_cw1
-            if ($r.source -eq "local") { $cacheWrite = $null; $cacheRead = $null } else { $cacheRead = $r.t_cr }
-            $wall = "-"
-            if ($r.source -eq "local") { $wall = ([double]$r.wall_ms / 1000.0).ToString("N0", $script:Invariant) }
-            $lines.Add(($format -f $r.source, $r.model, (Format-Count $r.calls), (Format-Count $r.t_in), (Format-Count $cacheWrite),
-                    (Format-Count $cacheRead), (Format-Count $r.t_out), (Format-Count $r.t_think), (Format-Money $item.Cost), $wall))
+        if ($script:GroupMode -eq "none") {
+            Add-TableLines $lines $rowList $width
+        }
+        else {
+            foreach ($period in $periodList) {
+                $lines.Add("--- " + (Get-PeriodTitle $period.Info) + " ---")
+                if ($period.Items.Count -eq 0) { $lines.Add("  (no calls)") }
+                else { Add-TableLines $lines $period.Items $width }
+                $pt = $period.Aggregate.Totals
+                $ps = $period.Aggregate.Shares
+                $lines.Add("  Local out " + (Format-Count $pt["local"]["out"]) + ", Claude out " + (Format-Count $pt["claude"]["out"]) +
+                    ", Claude cost " + (Format-Money $pt["claude"]["cost"]) + ", local equivalent " + (Format-Money $pt["local"]["equivalent"]))
+                $lines.Add("  Shares: output " + (Format-Percent $ps["out_share"]) + " | cost " + (Format-Percent $ps["cost_share"]) + " | all tokens " + (Format-Percent $ps["all_tokens_share"]))
+                $lines.Add("")
+            }
         }
         $lines.Add("")
         $lines.Add("Totals")
@@ -927,13 +1395,39 @@ try {
         $lines.Add("  Cost, local equivalent vs Claude cost (headline): " + (Format-Percent $costShare) + "  [rows left out for a missing price: " + ($localExcluded + $claudeExcluded) + "]")
         $lines.Add("  All tokens: " + (Format-Percent $allShare) + "  [dominated by Claude's cache reads, which re-read the same context every turn; not a headline]")
         $lines.Add("")
+
+        if ($BySession) {
+            $textLimit = 20
+            $lines.Add("Sessions (counts and cost only; a session id is not message content; the full ids are in -Json)")
+            $lines.Add("  Claude: one row per session id and kind, ranked by list-price cost; local: one row per run id (cost = local equivalent)")
+            $projectWidth = 7
+            foreach ($entry in $sessionList) { if ($entry["project"].Length -gt $projectWidth) { $projectWidth = $entry["project"].Length } }
+            $sessionFormat = "  {0,-6} {1,-24} {2,-8} {3,-" + $projectWidth + "} {4,7} {5,12} {6,14} {7,12}"
+            $lines.Add(($sessionFormat -f "SOURCE", "SESSION", "KIND", "PROJECT", "CALLS", "OUT", "CACHE_READ", "COST/EQUIV"))
+            foreach ($sourceName in @("claude", "local")) {
+                $shown = 0
+                $total = @($sessionList | Where-Object { $_["source"] -eq $sourceName }).Count
+                foreach ($entry in $sessionList) {
+                    if ($entry["source"] -ne $sourceName) { continue }
+                    if ($shown -ge $textLimit) { break }
+                    $shown++
+                    $lines.Add(($sessionFormat -f $entry["source"], $entry["short_id"], $entry["kind"], $entry["project"], (Format-Count $entry["calls"]),
+                            (Format-Count $entry["out"]), (Format-Count $entry["cache_read"]), (Format-Money $entry["cost"])))
+                }
+                if ($total -gt $shown) { $lines.Add("  (" + $sourceName + ": " + $shown + " of " + $total + " shown; all are in -Json)") }
+            }
+            $lines.Add("")
+        }
+
         $lines.Add("Warnings: " + $script:Warnings.Count)
         foreach ($warning in $script:Warnings) { $lines.Add("  WARNING " + $warning.code + ": " + $warning.text) }
         $c = $script:Counters
         $lines.Add("Counters: claude files " + $c.claude.files_read + ", records " + $c.claude.records_counted + ", duplicates dropped " + $c.claude.duplicates_dropped +
-            ", snapshots replaced " + $c.claude.snapshots_replaced + ", skipped lines " + $c.claude.skipped_lines + ", synthetic or all-zero skipped " + $c.claude.skipped_synthetic_or_zero)
+            ", snapshots replaced " + $c.claude.snapshots_replaced + ", skipped lines " + $c.claude.skipped_lines + ", synthetic or all-zero skipped " + $c.claude.skipped_synthetic_or_zero +
+            ", out of range " + $c.claude.out_of_range)
         $lines.Add("          local files " + $c.local.files_read + ", records " + $c.local.records_counted + ", duplicates dropped " + $c.local.duplicates_dropped +
-            ", skipped lines " + $c.local.skipped_lines + ", excluded " + $c.local.excluded_records + ", no call " + $c.local.no_call_records)
+            ", skipped lines " + $c.local.skipped_lines + ", excluded " + $c.local.excluded_records + ", no call " + $c.local.no_call_records +
+            ", out of range " + $c.local.out_of_range)
         $text = ($lines -join "`r`n")
     }
 

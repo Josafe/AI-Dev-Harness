@@ -509,3 +509,11 @@ OQ-501 to OQ-521 are decided (above); their text is kept for traceability. OQ-51
 - The budget table is arithmetic on shipped values and one calibration ratio; the answer-room range rests on the 40 to 80% thinking share of a few samples.
 - The developer call duration (5 to 13 minutes per the brief versus 46.7 tokens/s in one WP-2E call) is not settled.
 - The Claude Code behavior of new `ask` and `deny` rules (A-503) is not checked live; package D re-reads the docs and the evaluation (AC-511) observes it.
+
+## Errata (after phase5-done, 2026-12-02)
+
+The requirements above are not rewritten. The owner confirmed the following after the independent final QA (`docs/audits/2026-12-02-phase5-final-qa.md`, open points 1 to 3 and 5a, owner messages of 2026-12-02). Where an erratum and an earlier line differ, the erratum is the accepted reading.
+
+- **AC-512, suite count (QA-01, open point 3).** Phase 5 adds three new suites, `scripts/test-proposal.ps1`, `scripts/test-propose-change.ps1` and `scripts/test-harness-develop.ps1`, not two. FR-511 and Affected Files name `scripts/test-propose-change.ps1` as well (package B, new).
+- **FR-511, edits outside its list (QA-02, open points 1 and 2).** `scripts/test-harness-e2e.ps1` and `scripts/test-harness-unattended.ps1` use `plan` instead of `develop` as the unsupported-stage example, because `develop` is now supported; the asserted exit code (4), the protocol and the byte-identical checks are unchanged. `scripts/test-harness-concurrency.ps1` and `scripts/test-harness-scan-context.ps1` add `approve` and `develop` to the RN-11 lock pins (FR-503, OQ-514); their other checks are kept.
+- **AC-511, footprint (QA-03, open point 5a).** The cumulative footprint check (one check over the whole evaluation) is accepted for this phase. The next live evaluation takes one footprint check per run.

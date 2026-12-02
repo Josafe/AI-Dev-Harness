@@ -18,6 +18,16 @@
       - AC-U06 shares: golden values and the four edge cases;
       - AC-U08 read-only: file hashes before and after, -OutFile rules, static scan;
       - AC-U09 forms and exit codes: JSON fields, text caveats, exit 2 cases.
+    Package B (fixtures claude-periods and local-periods, records on every period boundary):
+      - AC-U07 -Since (inclusive) and -Until (exclusive) on records exactly at the bound; -GroupBy
+        day, week (Monday first) and month; -ByPhase with "at" times and with git tags (a temporary
+        repository, SKIPPED without git), an unknown tag, phases that add up to the total; the
+        de-duplication happens before the window;
+      - -BySession: session and run rows, ranking, kind, project label, no content (sentinels);
+      - AC-U11 in offline form: the second method (non-empty lines, Measure-Object -Sum, distinct
+        message ids read with another JSON reader) equals the report on the fixtures;
+      - mutations of the window, the phase bound, the week start, the order of window and
+        de-duplication, and the session id fallback; AC-U12 README section.
     Expected values are literal numbers worked out by hand in tests\fixtures\usage\expected-summary.json,
     never computed with the script. Mutations run a changed COPY of the script in TEMP.
     Everything is written under TEMP only. The file is ASCII only.
@@ -148,6 +158,19 @@ $claudeNeither = Join-Path $work "claudeNeither"
 $rootNoSource = New-HarnessRoot "rootNoSource" $false
 $claudeNoUsage = Join-Path $work "claudeNoUsage"
 Copy-FixtureTree (Join-Path $fixtures "claude-nousage") $claudeNoUsage $keyA
+
+# Package B: a root whose records sit on period and phase boundaries (claude-periods, local-periods)
+function New-PeriodRoot {
+    param([string]$Name)
+    $path = New-HarnessRoot $Name $false
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $path "logs"))
+    [System.IO.File]::Copy((Join-Path $fixtures "local-periods\model-calls.jsonl"), (Join-Path $path "logs\model-calls.jsonl"), $false)
+    return $path
+}
+$rootP = New-PeriodRoot "rootP"
+$keyP = Get-ProjectKeyOf $rootP
+$claudeP = Join-Path $work "claudeP"
+Copy-FixtureTree (Join-Path $fixtures "claude-periods") $claudeP $keyP
 
 $testConfig = Join-Path $fixtures "config.test.json"
 $testConfigText = [System.IO.File]::ReadAllText($testConfig)
@@ -325,7 +348,8 @@ Test-Case "AC-U01 the fixture files exist, each is below 20 KB, and they are ASC
         "claude\HARNESS_KEY\s-main.jsonl", "claude\HARNESS_KEY\s-extra-SENTINEL-FILE.jsonl", "claude\HARNESS_KEY\s-main\subagents\agent-x1.jsonl",
         "claude\HARNESS_KEY--claude-worktrees-wt1-abc123\w1.jsonl", "claude\HARNESS_KEY-sibling\z.jsonl",
         "claude\C--fake-excluded\e1.jsonl", "claude\C--fake-other-project\o1.jsonl", "claude-nousage\HARNESS_KEY\n1.jsonl",
-        "local\root-model-calls.jsonl", "local\wt1-model-calls.jsonl", "config.test.json", "expected-summary.json")
+        "claude-periods\HARNESS_KEY\p1.jsonl", "claude-periods\HARNESS_KEY\p-SENTINEL-NOSESSION.jsonl", "claude-periods\HARNESS_KEY\sess-a\subagents\agent-1.jsonl",
+        "local\root-model-calls.jsonl", "local\wt1-model-calls.jsonl", "local-periods\model-calls.jsonl", "config.test.json", "expected-summary.json")
     foreach ($relative in $expectedFiles) {
         $path = Join-Path $fixtures $relative
         Assert-True "$relative exists" (Test-Path -LiteralPath $path -PathType Leaf)
@@ -342,7 +366,8 @@ Test-Case "AC-U01 the fixture files exist, each is below 20 KB, and they are ASC
 Test-Case "AC-U01 the local log starts with a BOM, and the golden parses with the scenarios of the suite" {
     $head = [System.IO.File]::ReadAllBytes((Join-Path $fixtures "local\root-model-calls.jsonl"))
     Assert-True "BOM bytes" ($head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF)
-    foreach ($name in @("default", "include_other_project", "share_cases")) { Assert-True "golden has $name" (Test-HasProp $golden $name) }
+    foreach ($name in @("default", "include_other_project", "share_cases", "periods_all", "window_since_until", "default_window_until", "default_window_after_duplicates",
+            "group_day", "group_week", "group_month", "group_phase", "group_phase_git", "sessions_periods", "sessions_default")) { Assert-True "golden has $name" (Test-HasProp $golden $name) }
 }
 
 Test-Case "AC-U01 the sentinels really are in the fixtures (so the privacy checks can fail)" {
@@ -516,6 +541,15 @@ Test-Case "AC-U05 the shipped .ai\usage-report.json is well formed: numeric or n
     Assert-True "excludeLocalModels lists synthetic-test" (@($config.excludeLocalModels) -contains "synthetic-test")
     Assert-True "excludeKeys is a list" (Test-HasProp $config "excludeKeys")
     Assert-True "knownVersions is a list" (@($config.knownVersions).Count -ge 1)
+    # package B: the ordered phases of the shipped config
+    $phaseNames = @{}
+    foreach ($phase in @($config.phases)) {
+        Assert-True "a phase has a name" ($phase.name -is [string] -and $phase.name -match '^[A-Za-z0-9._:+-]{1,40}$')
+        Assert-True "phase name is unique: $($phase.name)" (-not $phaseNames.ContainsKey($phase.name))
+        $phaseNames[$phase.name] = $true
+        Assert-True "phase $($phase.name) has a tag or an at time" ((Test-HasProp $phase "tag") -or (Test-HasProp $phase "at"))
+    }
+    Assert-True "the shipped config lists at least 2 phases" ($phaseNames.Count -ge 2)
 }
 
 Test-Case "AC-U05 the shipped config runs: the reference model prices the local tokens (a run against the fixtures)" {
@@ -570,7 +604,9 @@ Test-Case "AC-U08 a run changes no fixture, no tracked script or config, no temp
     }
     $first = Invoke-Report ($defaultArgs + @("-IncludeProject", "C:\fake\other-project"))
     $second = Invoke-Report ($defaultArgs + @("-Json"))
-    Assert-Equal "exit codes" "0,0" "$($first.ExitCode),$($second.ExitCode)"
+    $third = Invoke-Report ($defaultArgs + @("-ByPhase", "-BySession", "-Since", "2026-03-01", "-Until", "2026-04-01"))
+    $fourth = Invoke-Report ($defaultArgs + @("-GroupBy", "week", "-BySession", "-Json"))
+    Assert-Equal "exit codes" "0,0,0,0" "$($first.ExitCode),$($second.ExitCode),$($third.ExitCode),$($fourth.ExitCode)"
     foreach ($name in @("fixtures", "scripts", "ai", "work")) {
         $path = $fixtures
         if ($name -eq "scripts") { $path = Join-Path $root "scripts" }
@@ -620,6 +656,13 @@ Test-Case "AC-U08 a static scan finds no writing, deleting, network or process c
     }
     Assert-Equal "findings" "" ($findings -join "; ")
     Assert-True "files are opened with FileShare.ReadWrite" ($scriptText.Contains("FileShare]::ReadWrite"))
+    # the only other program the script runs is the read-only git of -ByPhase (FR-U07, FR-U09)
+    Assert-Equal "processes started" 1 ([regex]::Matches($scriptText, 'Process\]::Start')).Count
+    Assert-Equal "the one program is git" 1 ([regex]::Matches($scriptText, 'FileName = "git"')).Count
+    Assert-Equal "git subcommands" 1 ([regex]::Matches($scriptText, '--no-optional-locks for-each-ref')).Count
+    foreach ($word in @(" commit ", " tag ", " fetch ", " pull ", " push ", " checkout ", " reset ", " clean ", " gc ")) {
+        Assert-True "the git call does not use '$($word.Trim())'" (-not [regex]::IsMatch($scriptText, '(?m)Arguments = .*' + [regex]::Escape($word)))
+    }
 }
 
 # ===========================================================================
@@ -696,6 +739,469 @@ Test-Case "AC-U09 the script obeys the suite contract: it parses, has no mandato
     Assert-True "an explicit exit" ($exits.Count -ge 1)
     $last = $ast.EndBlock.Statements[$ast.EndBlock.Statements.Count - 1]
     Assert-True "the script ends with an exit statement" ($last -is [System.Management.Automation.Language.ExitStatementAst])
+}
+
+# ===========================================================================
+# Package B: periods, phases, sessions
+# ===========================================================================
+
+$periodArgs = Get-StdArgs $rootP $claudeP $testConfig
+
+# Compares the periods[] of a report with a golden list: labels in order, then the fields the golden lists.
+function Assert-Periods {
+    param($Periods, $Expected, [string]$Name)
+    $actual = @($Periods)
+    $wanted = @($Expected)
+    Assert-Equal "$Name number of periods" $wanted.Count $actual.Count
+    for ($i = 0; $i -lt $wanted.Count; $i++) {
+        $e = $wanted[$i]
+        $p = $actual[$i]
+        Assert-Equal "$Name label $i" $e.label $p.label
+        foreach ($side in @("claude", "local")) {
+            foreach ($field in $e.$side.PSObject.Properties) {
+                $tolerance = 0
+                if ($field.Name -ceq "cost" -or $field.Name -ceq "equivalent") { $tolerance = $moneyTolerance }
+                Assert-Number "$Name $($e.label) $side $($field.Name)" $field.Value (Get-Prop (Get-Prop $p.totals $side) $field.Name) $tolerance
+            }
+        }
+        if (Test-HasProp $e "share") {
+            foreach ($shareName in @("out_share", "cost_share", "all_tokens_share")) {
+                $value = Get-Prop $p.shares $shareName
+                if ($null -ne $value) { $value = [math]::Round([double]$value, 1, [System.MidpointRounding]::AwayFromZero) }
+                Assert-Number "$Name $($e.label) $shareName" $e.share $value 1e-9
+            }
+        }
+    }
+}
+
+# Compares the sessions of one source with a golden list: same order, then the listed fields.
+function Assert-Sessions {
+    param($Sessions, $Expected, [string]$Source, [string]$Name)
+    $actual = @($Sessions | Where-Object { $_.source -ceq $Source })
+    $wanted = @($Expected)
+    Assert-Equal "$Name number of $Source sessions" $wanted.Count $actual.Count
+    for ($i = 0; $i -lt $wanted.Count; $i++) {
+        $e = $wanted[$i]
+        $s = $actual[$i]
+        foreach ($field in $e.PSObject.Properties) {
+            if ($field.Value -is [string]) { Assert-Equal "$Name $Source session $i $($field.Name)" $field.Value (Get-Prop $s $field.Name) }
+            else {
+                $tolerance = 0
+                if ($field.Name -ceq "cost") { $tolerance = $moneyTolerance }
+                Assert-Number "$Name $Source session $i $($field.Name)" $field.Value (Get-Prop $s $field.Name) $tolerance
+            }
+        }
+    }
+}
+
+function Skip-Case {
+    param([string]$Id)
+    $script:skippedIds.Add($Id)
+    Write-Host "[SKIP] $Id" -ForegroundColor Yellow
+}
+
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "=== AC-U07: -Since, -Until, -GroupBy ===" -ForegroundColor Cyan
+
+Test-Case "AC-U07 without a window the period fixtures add up to the golden (so the window cases compare with known totals)" {
+    $report = Get-JsonReport $periodArgs
+    Assert-Scenario $report $golden.periods_all "periods fixtures" $false
+    Assert-Equal "no periods without grouping" 0 @($report.periods).Count
+    Assert-Equal "no sessions without -BySession" 0 @($report.sessions).Count
+}
+
+Test-Case "AC-U07 -Since is inclusive and -Until is exclusive: records exactly on a bound (Claude and local)" {
+    $both = Get-JsonReport ($periodArgs + @("-Since", "2026-03-01", "-Until", "2026-04-01"))
+    Assert-Scenario $both $golden.window_since_until "since and until"
+    Assert-Equal "filter since" "2026-03-01T00:00:00Z" $both.filter.since
+    Assert-Equal "filter until" "2026-04-01T00:00:00Z" $both.filter.until
+    $sinceOnly = Get-JsonReport ($periodArgs + @("-Since", "2026-03-02"))
+    Assert-Scenario $sinceOnly $golden.window_since_only "since only"
+    $untilOnly = Get-JsonReport ($periodArgs + @("-Until", "2026-03-02"))
+    Assert-Scenario $untilOnly $golden.window_until_only "until only"
+    $timed = Get-JsonReport ($periodArgs + @("-Since", "2026-03-01T23:59:59Z", "-Until", "2026-03-02T00:00:00Z"))
+    Assert-Equal "a time window of one second holds the record at 23:59:59" 1 $timed.totals.claude.calls
+    Assert-Equal "and no local record" 0 $timed.totals.local.calls
+}
+
+Test-Case "AC-U07 a window on the default fixtures: records of one day, and a window after every first sight keeps the duplicates out (de-duplication first)" {
+    $until = Get-JsonReport ($defaultArgs + @("-Until", "2026-03-02"))
+    Assert-Scenario $until $golden.default_window_until "default until"
+    $after = Get-JsonReport ($defaultArgs + @("-Since", "2026-03-05"))
+    Assert-Scenario $after $golden.default_window_after_duplicates "default since after"
+    Assert-Equal "no rows" 0 @($after.rows).Count
+}
+
+Test-Case "AC-U07 -GroupBy day: 23:59:59Z and 00:00:00Z of the next day are different days (golden)" {
+    $report = Get-JsonReport ($periodArgs + @("-GroupBy", "day"))
+    Assert-Periods $report.periods $golden.group_day "day"
+    Assert-Equal "period kind" "day" $report.periods[0].kind
+    Assert-Equal "the totals still hold the whole selection" 8 $report.totals.claude.calls
+}
+
+Test-Case "AC-U07 -GroupBy week: weeks start on Monday, a Sunday and the next Monday are different weeks (golden)" {
+    $report = Get-JsonReport ($periodArgs + @("-GroupBy", "week"))
+    Assert-Periods $report.periods $golden.group_week "week"
+    Assert-Equal "period kind" "week" $report.periods[0].kind
+}
+
+Test-Case "AC-U07 -GroupBy month: months in UTC (golden)" {
+    $report = Get-JsonReport ($periodArgs + @("-GroupBy", "month"))
+    Assert-Periods $report.periods $golden.group_month "month"
+}
+
+Test-Case "AC-U07 the periods of every grouping add up to the all-time total" {
+    foreach ($mode in @("day", "week", "month")) {
+        $report = Get-JsonReport ($periodArgs + @("-GroupBy", $mode))
+        $calls = 0; $out = 0L; $cost = 0.0; $localCalls = 0; $localOut = 0L; $equivalent = 0.0
+        foreach ($p in @($report.periods)) {
+            $calls += $p.totals.claude.calls; $out += $p.totals.claude.out; $cost += [double]$p.totals.claude.cost
+            $localCalls += $p.totals.local.calls; $localOut += $p.totals.local.out; $equivalent += [double]$p.totals.local.equivalent
+        }
+        Assert-Equal "$mode claude calls" 8 $calls
+        Assert-Equal "$mode claude out" 25500 $out
+        Assert-Number "$mode claude cost" 0.765 $cost 1e-9
+        Assert-Equal "$mode local calls" 5 $localCalls
+        Assert-Equal "$mode local out" 3100 $localOut
+        Assert-Number "$mode local equivalent" 0.093 $equivalent 1e-9
+    }
+}
+
+Test-Case "AC-U07 -GroupBy and -Since together: only the window is grouped; -GroupBy none and a missing value are the default" {
+    $report = Get-JsonReport ($periodArgs + @("-GroupBy", "month", "-Since", "2026-04-01"))
+    Assert-Equal "periods" 1 @($report.periods).Count
+    Assert-Equal "label" "2026-04" $report.periods[0].label
+    Assert-Equal "calls" 2 $report.periods[0].totals.claude.calls
+    $none = Get-JsonReport ($periodArgs + @("-GroupBy", "none"))
+    Assert-Equal "none gives no periods" 0 @($none.periods).Count
+}
+
+Test-Case "AC-U07 the text report shows one block per period, the window and the grouping" {
+    $text = (Invoke-Report ($periodArgs + @("-GroupBy", "week", "-Since", "2026-02-01", "-Until", "2026-06-01"))).Out
+    foreach ($token in @("Week of 2026-02-23", "Week of 2026-03-02", "Week of 2026-03-09", "Week of 2026-03-30", "Window (UTC): since 2026-02-01T00:00:00Z (inclusive), until 2026-06-01T00:00:00Z (exclusive)", "Shares: output")) {
+        Assert-True "the text holds '$token'" ($text.Contains($token))
+    }
+}
+
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "=== AC-U07: -ByPhase ===" -ForegroundColor Cyan
+
+Test-Case "AC-U07 -ByPhase with at times: phase windows are (previous bound, own bound]; every record is in exactly one phase (golden)" {
+    $report = Get-JsonReport ($periodArgs + @("-ByPhase"))
+    Assert-Periods $report.periods $golden.group_phase "phase"
+    Assert-Equal "kind" "phase" $report.periods[0].kind
+    Assert-Equal "the windows are marked approximate" "True" ([string]$report.periods[0].approximate)
+    Assert-Equal "interval" "start_exclusive_end_inclusive" $report.periods[1].interval
+    Assert-Equal "alpha start" "" ([string]$report.periods[0].start)
+    Assert-Equal "beta start is the end of alpha" "2026-02-28T23:59:59Z" $report.periods[1].start
+    Assert-Equal "beta end" "2026-03-31T23:59:59Z" $report.periods[1].end
+    Assert-Equal "after:gamma has no end" "" ([string]$report.periods[3].end)
+    Assert-Equal "filter by_phase" "True" ([string]$report.filter.by_phase)
+    Assert-Equal "claude calls add up" 8 (@($report.periods | ForEach-Object { $_.totals.claude.calls } | Measure-Object -Sum).Sum)
+    Assert-Equal "local calls add up" 5 (@($report.periods | ForEach-Object { $_.totals.local.calls } | Measure-Object -Sum).Sum)
+}
+
+Test-Case "AC-U07 -ByPhase and -GroupBy together: the phases are the rows and a warning says the periods are not shown" {
+    $report = Get-JsonReport ($periodArgs + @("-ByPhase", "-GroupBy", "day"))
+    Assert-Periods $report.periods $golden.group_phase "phase with group"
+    Assert-Equal "group_by_ignored warnings" 1 @($report.warnings | Where-Object { $_.code -ceq "group_by_ignored" }).Count
+}
+
+Test-Case "AC-U07 the text report marks the phase windows as approximate" {
+    $text = (Invoke-Report ($periodArgs + @("-ByPhase"))).Out
+    foreach ($token in @("APPROXIMATE", "Phase alpha", "Phase beta", "Phase gamma", "Phase after:gamma", "tag date is when the tag was set")) {
+        Assert-True "the text holds '$token'" ($text.Contains($token))
+    }
+}
+
+Test-Case "AC-U07 an unknown tag is a warning and its window merges into the next phase" {
+    $merged = Write-WorkFile "config-ghost.json" ([regex]::Replace($testConfigText, '"phases"\s*:\s*\[[^\]]*\]',
+            '"phases": [ { "name": "first", "at": "2026-02-28T23:59:59Z" }, { "name": "ghost", "tag": "no-such-tag-anywhere" }, { "name": "last", "at": "2026-04-01T00:00:00Z" } ]'))
+    $report = Get-JsonReport ((Get-StdArgs $rootP $claudeP $merged) + @("-ByPhase"))
+    $labels = @($report.periods | ForEach-Object { $_.label }) -join ","
+    Assert-Equal "labels (ghost is gone)" "first,last,after:last" $labels
+    Assert-Equal "warnings for the unknown tag" 1 @($report.warnings | Where-Object { $_.code -ceq "phase_unresolved" -and $_.text.Contains("ghost") }).Count
+    # first = alpha; last = (02-28T23:59:59, 04-01T00:00:00] = beta + gamma; after = the record of 04-02
+    Assert-Equal "first claude calls" 1 $report.periods[0].totals.claude.calls
+    Assert-Equal "merged claude calls" 6 $report.periods[1].totals.claude.calls
+    Assert-Equal "merged claude out" 19000 $report.periods[1].totals.claude.out
+    Assert-Equal "merged local out" 3000 $report.periods[1].totals.local.out
+    Assert-Equal "after claude calls" 1 $report.periods[2].totals.claude.calls
+}
+
+Test-Case "AC-U07 -ByPhase without any usable phase: a warning and an ungrouped report; a config with a broken phase exits 2" {
+    $none = Write-WorkFile "config-nophases.json" ([regex]::Replace($testConfigText, '"phases"\s*:\s*\[[^\]]*\]', '"phases": [ ]'))
+    $report = Get-JsonReport ((Get-StdArgs $rootP $claudeP $none) + @("-ByPhase"))
+    Assert-Equal "no_phases warnings" 1 @($report.warnings | Where-Object { $_.code -ceq "no_phases" }).Count
+    Assert-Equal "periods" 0 @($report.periods).Count
+    Assert-Equal "the totals are still there" 8 $report.totals.claude.calls
+    $bad = @{
+        "no tag and no at" = '"phases": [ { "name": "x" } ]'
+        "bad at time"      = '"phases": [ { "name": "x", "at": "not a time" } ]'
+        "bad tag"          = '"phases": [ { "name": "x", "tag": "-bad tag" } ]'
+        "no name"          = '"phases": [ { "tag": "t" } ]'
+        "not a list"       = '"phases": 5'
+    }
+    foreach ($key in $bad.Keys) {
+        $path = Write-WorkFile ("config-phase-" + ($key -replace '\W', "") + ".json") ([regex]::Replace($testConfigText, '"phases"\s*:\s*\[[^\]]*\]', $bad[$key]))
+        $run = Invoke-Report ((Get-StdArgs $rootP $claudeP $path) + @("-ByPhase"))
+        Assert-Equal "exit code of '$key'" 2 $run.ExitCode
+        Assert-True "first line of '$key' starts with ERROR: config_unreadable:" (@($run.Out -split "\r?\n")[0].StartsWith("ERROR: config_unreadable:"))
+    }
+}
+
+# A temporary git repository with two tags: a lightweight one and an annotated one, at fixed dates.
+$gitCommand = Get-Command git -ErrorAction SilentlyContinue
+function Invoke-GitFixture {
+    param([string]$Directory, [string[]]$GitArguments, [string]$When)
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = "git"
+    $startInfo.Arguments = '-C "' + $Directory + '" -c user.name=tester -c user.email=tester@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false ' + ($GitArguments -join ' ')
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    if ($When) {
+        $startInfo.EnvironmentVariables["GIT_AUTHOR_DATE"] = $When
+        $startInfo.EnvironmentVariables["GIT_COMMITTER_DATE"] = $When
+    }
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $process.StandardInput.Close()
+        $outTask = $process.StandardOutput.ReadToEndAsync()
+        $errTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(60000)) { try { $process.Kill() } catch { }; throw "git timed out" }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "git failed with exit code $($process.ExitCode)" }
+    }
+    finally { $process.Dispose() }
+}
+
+if ($null -ne $gitCommand) {
+    Test-Case "AC-U07 a tag without an at time is read from git (creator date, UTC): lightweight and annotated tags, an unknown tag in the middle (golden)" {
+        $rootG = New-PeriodRoot "rootG"
+        $claudeG = Join-Path $work "claudeG"
+        Copy-FixtureTree (Join-Path $fixtures "claude-periods") $claudeG (Get-ProjectKeyOf $rootG)
+        Invoke-GitFixture $rootG @("init", "--quiet") $null
+        Invoke-GitFixture $rootG @("commit", "--quiet", "--allow-empty", "-m", "one") "2026-03-01 12:00:00 +0000"
+        Invoke-GitFixture $rootG @("tag", "t-early") $null
+        Invoke-GitFixture $rootG @("commit", "--quiet", "--allow-empty", "-m", "two") "2026-03-31 12:00:00 +0000"
+        Invoke-GitFixture $rootG @("tag", "-a", "t-late", "-m", "late") "2026-03-31 12:00:00 +0000"
+        $configGit = Write-WorkFile "config-git.json" ([regex]::Replace($testConfigText, '"phases"\s*:\s*\[[^\]]*\]',
+                '"phases": [ { "name": "early", "tag": "t-early" }, { "name": "missing", "tag": "no-such-tag" }, { "name": "late", "tag": "t-late" } ]'))
+        $before = Get-TreeFingerprint (Join-Path $rootG ".git")
+        $report = Get-JsonReport ((Get-StdArgs $rootG $claudeG $configGit) + @("-ByPhase"))
+        Assert-Equal "the repository is unchanged by the report" $before (Get-TreeFingerprint (Join-Path $rootG ".git"))
+        $expected = @($golden.group_phase_git.phases)
+        Assert-Equal "number of phases" $expected.Count @($report.periods).Count
+        for ($i = 0; $i -lt $expected.Count; $i++) {
+            Assert-Equal "label $i" $expected[$i].label $report.periods[$i].label
+            Assert-Equal "claude calls of $($expected[$i].label)" $expected[$i].claude.calls $report.periods[$i].totals.claude.calls
+            Assert-Equal "claude out of $($expected[$i].label)" $expected[$i].claude.out $report.periods[$i].totals.claude.out
+            Assert-Equal "local calls of $($expected[$i].label)" $expected[$i].local.calls $report.periods[$i].totals.local.calls
+            Assert-Equal "local out of $($expected[$i].label)" $expected[$i].local.out $report.periods[$i].totals.local.out
+        }
+        Assert-Equal "early ends at the creator date of the tag" "2026-03-01T12:00:00Z" $report.periods[0].end
+        Assert-Equal "late ends at the tagger date" "2026-03-31T12:00:00Z" $report.periods[1].end
+        Assert-Equal "warnings for the unknown tag" 1 @($report.warnings | Where-Object { $_.code -ceq "phase_unresolved" -and $_.text.Contains("missing") }).Count
+    }
+}
+else {
+    Skip-Case "AC-U07 git tags (git is not installed)"
+}
+
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "=== AC-U07: -Since, -Until, -GroupBy, -ByPhase: bad arguments ===" -ForegroundColor Cyan
+
+Test-Case "AC-U07 AC-U09 a bad -GroupBy, -Since or -Until exits 2 with ERROR: invalid_arguments: first" {
+    $cases = @(
+        @{ Name = "GroupBy year"; Args = @("-GroupBy", "year") },
+        @{ Name = "Since text"; Args = @("-Since", "yesterday") },
+        @{ Name = "Until local format"; Args = @("-Until", "03/04/2026") },
+        @{ Name = "Since after Until"; Args = @("-Since", "2026-04-01", "-Until", "2026-03-01") },
+        @{ Name = "Since equals Until"; Args = @("-Since", "2026-03-01", "-Until", "2026-03-01") })
+    foreach ($case in $cases) {
+        $run = Invoke-Report ($periodArgs + $case.Args)
+        Assert-Equal "exit code of '$($case.Name)'" 2 $run.ExitCode
+        Assert-True "first line of '$($case.Name)' starts with ERROR: invalid_arguments: (got '$(@($run.Out -split "\r?\n")[0])')" (@($run.Out -split "\r?\n")[0].StartsWith("ERROR: invalid_arguments:"))
+    }
+    $ok = Invoke-Report ($periodArgs + @("-GroupBy", "Week", "-Since", "2026-03-01T00:00:00Z", "-Until", "2026-03-02"))
+    Assert-Equal "a capital letter and the time form are accepted" 0 $ok.ExitCode
+}
+
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "=== -BySession ===" -ForegroundColor Cyan
+
+Test-Case "AC-U07 -BySession: one row per Claude session id and kind, one per local run id, ranked by cost, with counts only (golden)" {
+    $report = Get-JsonReport ($periodArgs + @("-BySession"))
+    Assert-Sessions $report.sessions $golden.sessions_periods.claude "claude" "periods"
+    Assert-Sessions $report.sessions $golden.sessions_periods.local "local" "periods"
+    foreach ($s in @($report.sessions)) {
+        $names = @($s.PSObject.Properties.Name) -join ","
+        Assert-Equal "the fields of a session row" "source,session_id,short_id,kind,project,models,calls,in,cache_write,cache_read,out,cost,cost_kind,rows_left_out" $names
+    }
+    Assert-Equal "short id of sess-a" "sess-a" (@($report.sessions | Where-Object { $_.session_id -ceq "sess-a" })[0].short_id)
+    Assert-Equal "claude sessions first" "claude" $report.sessions[0].source
+    Assert-Equal "local sessions last" "local" $report.sessions[@($report.sessions).Count - 1].source
+    Assert-Equal "by_session in the filter" "True" ([string]$report.filter.by_session)
+}
+
+Test-Case "AC-U07 -BySession on the default fixtures: subagent and main are separate rows, a worktree is a short label, an unpriced model is left out and counted" {
+    $report = Get-JsonReport ($defaultArgs + @("-BySession"))
+    Assert-Sessions $report.sessions $golden.sessions_default.claude "claude" "default"
+    Assert-Sessions $report.sessions $golden.sessions_default.local "local" "default"
+    $ids = @($report.sessions | ForEach-Object { $_.session_id })
+    Assert-True "the sessions of the sibling, excluded and unrelated folders are not listed" (-not ($ids -contains "s-other"))
+    $with = Get-JsonReport ($defaultArgs + @("-BySession", "-IncludeProject", "C:\fake\other-project"))
+    Assert-True "-IncludeProject adds the session of the other project" (@($with.sessions | ForEach-Object { $_.session_id }) -contains "s-other")
+    $other = @($with.sessions | Where-Object { $_.session_id -ceq "s-other" })[0]
+    Assert-Equal "its project label is the last path segment" "other-project" $other.project
+}
+
+Test-Case "AC-U07 -BySession: the sessions of a run add up to the totals, and a window applies to them" {
+    $report = Get-JsonReport ($periodArgs + @("-BySession"))
+    $claudeSessions = @($report.sessions | Where-Object { $_.source -ceq "claude" })
+    Assert-Equal "claude calls add up" $report.totals.claude.calls (($claudeSessions | Measure-Object -Property calls -Sum).Sum)
+    Assert-Equal "claude out adds up" $report.totals.claude.out (($claudeSessions | Measure-Object -Property out -Sum).Sum)
+    $localSessions = @($report.sessions | Where-Object { $_.source -ceq "local" })
+    Assert-Equal "local calls add up" $report.totals.local.calls (($localSessions | Measure-Object -Property calls -Sum).Sum)
+    $window = Get-JsonReport ($periodArgs + @("-BySession", "-Since", "2026-03-02", "-Until", "2026-03-31"))
+    Assert-Equal "one claude session in the window" 1 @($window.sessions | Where-Object { $_.source -ceq "claude" }).Count
+    Assert-Equal "it is sess-b" "sess-b" (@($window.sessions | Where-Object { $_.source -ceq "claude" })[0].session_id)
+    Assert-Equal "with the one call at 00:00:00 on 03-02" 1 (@($window.sessions | Where-Object { $_.source -ceq "claude" })[0].calls)
+}
+
+Test-Case "AC-U07 AC-U04 the text of -BySession shows the short id, the kind and the project label, and says that ids are not content" {
+    $text = (Invoke-Report ($periodArgs + @("-BySession"))).Out
+    foreach ($token in @("Sessions (counts and cost only", "sess-a", "sess-b", "subagent", "harness", "run-b", "(no run)", "(none)")) {
+        Assert-True "the text holds '$token'" ($text.Contains($token))
+    }
+}
+
+Test-Case "AC-U04 -BySession, -GroupBy and -ByPhase never print a sentinel, a user name, a path, the file name or the key (text and JSON)" {
+    $runs = @{
+        "periods text sessions" = (Invoke-Report ($periodArgs + @("-BySession"))).Out
+        "periods json sessions" = (Invoke-Report ($periodArgs + @("-BySession", "-Json"))).Out
+        "periods text phase"    = (Invoke-Report ($periodArgs + @("-ByPhase", "-BySession"))).Out
+        "periods json week"     = (Invoke-Report ($periodArgs + @("-GroupBy", "week", "-BySession", "-Json"))).Out
+        "default text sessions" = (Invoke-Report ($defaultArgs + @("-BySession"))).Out
+        "default json sessions" = (Invoke-Report ($defaultArgs + @("-BySession", "-Json", "-IncludeProject", "C:\fake\other-project"))).Out
+    }
+    foreach ($name in $runs.Keys) {
+        Assert-True "$name has output" ($runs[$name].Length -gt 200)
+        Assert-Equal "privacy findings of $name" "" ((Get-PrivacyFindings $runs[$name] @($keyP, "NOSESSION", "agent-1", "p-SENTINEL", "fake-other-project")) -join "; ")
+    }
+}
+
+Test-Case "AC-U04 a session id that is not id-like is not echoed (the id field never carries text)" {
+    $dir = Join-Path $work "claude-badid"
+    $keyB = Get-ProjectKeyOf $rootP
+    $folder = Join-Path $dir $keyB
+    [void][System.IO.Directory]::CreateDirectory($folder)
+    $line = '{"type":"assistant","uuid":"b1","timestamp":"2026-03-01T10:00:00.000Z","sessionId":"SENTINEL-CONTENT with spaces and C:\\fake\\path","isSidechain":false,"version":"1.0.0","requestId":"r","message":{"id":"m","model":"claude-sonnet-test","usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}'
+    [System.IO.File]::WriteAllText((Join-Path $folder "b.jsonl"), $line + "`r`n")
+    $run = Invoke-Report ((Get-StdArgs $rootP $dir $testConfig) + @("-BySession"))
+    Assert-Equal "exit code" 0 $run.ExitCode
+    Assert-Equal "privacy findings" "" ((Get-PrivacyFindings $run.Out @($keyP)) -join "; ")
+    Assert-True "the row is listed under (none)" ($run.Out.Contains("(none)"))
+}
+
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "=== AC-U11 (offline form): a second method on the fixtures ===" -ForegroundColor Cyan
+
+Test-Case "AC-U11 the second method (non-empty lines, Measure-Object -Sum, distinct message ids read with another JSON reader) equals the report on the period fixtures" {
+    $report = Get-JsonReport $periodArgs
+    # local: lines of the log minus the excluded, sums of the two fields
+    $logLines = @([System.IO.File]::ReadAllLines((Join-Path $rootP "logs\model-calls.jsonl")) | Where-Object { $_.Trim().Length -gt 0 })
+    $records = @($logLines | ForEach-Object { $_ | ConvertFrom-Json })
+    $real = @($records | Where-Object { $_.model -cne "synthetic-test" })
+    Assert-Equal "local calls = non-empty lines minus the excluded" $real.Count $report.totals.local.calls
+    Assert-Equal "local in = Measure-Object -Sum" ($real | Measure-Object -Property prompt_eval_count -Sum).Sum $report.totals.local.in
+    Assert-Equal "local out = Measure-Object -Sum" ($real | Measure-Object -Property eval_count -Sum).Sum $report.totals.local.out
+    # Claude: distinct message ids over all transcript files, ConvertFrom-Json instead of the script's reader
+    $seen = @{}
+    $inSum = 0L; $outSum = 0L
+    foreach ($file in [System.IO.Directory]::GetFiles($claudeP, "*.jsonl", [System.IO.SearchOption]::AllDirectories)) {
+        foreach ($line in [System.IO.File]::ReadAllLines($file)) {
+            if ($line.Trim().Length -eq 0) { continue }
+            $record = $line | ConvertFrom-Json
+            if ($record.type -cne "assistant" -or $null -eq $record.message.usage) { continue }
+            $id = [string]$record.message.id + "|" + [string]$record.requestId
+            if ($seen.ContainsKey($id)) { continue }
+            $seen[$id] = $true
+            $inSum += [long]$record.message.usage.input_tokens
+            $outSum += [long]$record.message.usage.output_tokens
+        }
+    }
+    Assert-Equal "claude calls = distinct message ids" $seen.Count $report.totals.claude.calls
+    Assert-Equal "claude in" $inSum $report.totals.claude.in
+    Assert-Equal "claude out" $outSum $report.totals.claude.out
+}
+
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "=== AC-U07: mutations (changed copies of the script must fail the golden) ===" -ForegroundColor Cyan
+
+Test-Case "AC-U07 mutation: an inclusive -Until (the record exactly at the bound is counted) differs from the golden" {
+    $mutated = New-MutatedScript "untilinclusive" '$Time -ge $script:UntilTime' '$Time -gt $script:UntilTime'
+    $report = Get-JsonReport ($periodArgs + @("-Since", "2026-03-01", "-Until", "2026-04-01")) $mutated
+    Assert-Equal "the mutated Claude calls (the golden is 5)" 6 $report.totals.claude.calls
+    Assert-Equal "the mutated local calls (the golden is 3)" 4 $report.totals.local.calls
+}
+
+Test-Case "AC-U07 mutation: an exclusive -Since (the record exactly at the bound is lost) differs from the golden" {
+    $mutated = New-MutatedScript "sinceexclusive" '$Time -lt $script:SinceTime' '$Time -le $script:SinceTime'
+    $report = Get-JsonReport ($periodArgs + @("-Since", "2026-03-01", "-Until", "2026-04-01")) $mutated
+    Assert-Equal "the mutated Claude calls (the golden is 5)" 4 $report.totals.claude.calls
+    Assert-Equal "the mutated local calls (the golden is 3)" 2 $report.totals.local.calls
+}
+
+Test-Case "AC-U07 mutation: a phase that excludes its own end (the tag instant) moves the boundary records" {
+    $mutated = New-MutatedScript "phaseend" '$Time -le $phases[$i].Bound' '$Time -lt $phases[$i].Bound'
+    $report = Get-JsonReport ($periodArgs + @("-ByPhase")) $mutated
+    Assert-Equal "alpha claude calls (the golden is 1)" 0 $report.periods[0].totals.claude.calls
+}
+
+Test-Case "AC-U07 mutation: weeks that start on Sunday change the week labels" {
+    $mutated = New-MutatedScript "weeksunday" '$day.AddDays(-(([int]$day.DayOfWeek + 6) % 7))' '$day.AddDays(-([int]$day.DayOfWeek))'
+    $report = Get-JsonReport ($periodArgs + @("-GroupBy", "week")) $mutated
+    Assert-True "the first label is no longer the Monday 2026-02-23 (got $($report.periods[0].label))" ($report.periods[0].label -cne "2026-02-23")
+}
+
+Test-Case "AC-U07 mutation: filtering before the de-duplication counts a duplicate of a message that began before the window" {
+    $mutated = New-MutatedScript "filterfirst" '$claudeSeen[$key] = [pscustomobject]@{ Targets = $null; Vector = $null }' '$null = 0'
+    $report = Get-JsonReport ($defaultArgs + @("-Since", "2026-03-05")) $mutated
+    Assert-Equal "the mutated Claude calls (the golden is 0)" 2 $report.totals.claude.calls
+}
+
+Test-Case "AC-U04 mutation: a session id that falls back to the file name is found by the sentinel scan" {
+    $mutated = New-MutatedScript "sessionfile" '(Get-Node $rec @("sessionId")) "(none)"' '(Get-Node $rec @("sessionId")) ([System.IO.Path]::GetFileName($Path))'
+    $run = Invoke-Report ($periodArgs + @("-BySession", "-Json")) $mutated
+    Assert-True "the file name reached the output" ((Get-PrivacyFindings $run.Out @($keyP)).Count -ge 1)
+}
+
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "=== AC-U12: README ===" -ForegroundColor Cyan
+
+Test-Case "AC-U12 FR-U10 the README has a Usage report section: the command, the parameters, what the shares mean, the caveats, the price table maintenance" {
+    $readme = [System.IO.File]::ReadAllText((Join-Path $root "README.md"))
+    $start = $readme.IndexOf("## Usage report")
+    Assert-True "the section heading exists" ($start -ge 0)
+    $rest = $readme.Substring($start + 5)
+    $next = $rest.IndexOf("`n## ")
+    $section = $rest
+    if ($next -ge 0) { $section = $rest.Substring(0, $next) }
+    foreach ($token in @("scripts\usage-report.ps1", "-Since", "-Until", "-GroupBy", "-ByPhase", "-BySession", "-IncludeProject", "-Json", "-OutFile",
+            "output tokens", "cost", "all tokens", "cache reads", "list price", "not a bill", "approximate", ".ai\usage-report.json", "source_url", "retrieved", "referenceModel", "excludeKeys", "logs\")) {
+        Assert-True "the section holds '$token'" ($section.Contains($token))
+    }
 }
 
 # ---------------------------------------------------------------------------

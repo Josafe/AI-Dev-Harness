@@ -45,5 +45,121 @@
     "no_claude_rows": { "out_share": 100.0, "cost_share": 100.0, "all_tokens_share": 100.0 },
     "neither": { "out_share": null, "cost_share": null, "all_tokens_share": null },
     "unknown_cost": { "out_share": 57.5, "cost_share": null, "all_tokens_share": 37.8 }
+  },
+  "_comment_package_b": "Package B. The claude-periods and local-periods fixtures hold records whose size is 1000*k tokens in and 100*k out, k = 1, 2, 4, ..., so that cost (sonnet test price in 2, out 10) = 0.003*k, local equivalent = 0.003*k and every share is the same ratio. Claude: k=1 at 02-28T23:59:59 (sess-a), 2 at 03-01T00:00:00, 4 at 03-01T23:59:59 (sess-a), 128 at 03-01T12:00:00 (sess-a subagent), 8 at 03-02T00:00:00, 16 at 03-31T23:59:59, 32 at 04-01T00:00:00 (sess-b), 64 at 04-02T12:00:00 (no session id). Local k=1 02-28T12:00, 2 03-01T00:00, 4 03-02T00:00, 8 04-01T00:00 (run-a run-a run-b run-b), 16 03-15T00:00 (no run id). Phase bounds alpha 02-28T23:59:59, beta 03-31T23:59:59, gamma 04-01T00:00:00 (end inclusive). Never produced by the script.",
+  "periods_all": {
+    "totals": {
+      "claude": { "calls": 8, "in": 255000, "out": 25500, "cost": 0.765, "rows_left_out": 0 },
+      "local": { "calls": 5, "in": 31000, "out": 3100, "equivalent": 0.093, "rows_left_out": 0 }
+    },
+    "shares": { "out_share": 10.8, "cost_share": 10.8, "all_tokens_share": 10.8 }
+  },
+  "window_since_until": {
+    "totals": {
+      "claude": { "calls": 5, "in": 158000, "out": 15800, "cost": 0.474 },
+      "local": { "calls": 3, "in": 22000, "out": 2200, "equivalent": 0.066 }
+    },
+    "shares": { "out_share": 12.2, "cost_share": 12.2, "all_tokens_share": 12.2 },
+    "counters": { "claude": { "records_counted": 5, "out_of_range": 3 }, "local": { "records_counted": 3, "out_of_range": 2 } }
+  },
+  "window_since_only": {
+    "totals": {
+      "claude": { "calls": 4, "in": 120000, "out": 12000, "cost": 0.36 },
+      "local": { "calls": 3, "in": 28000, "out": 2800, "equivalent": 0.084 }
+    },
+    "counters": { "claude": { "out_of_range": 4 }, "local": { "out_of_range": 2 } }
+  },
+  "window_until_only": {
+    "totals": {
+      "claude": { "calls": 4, "in": 135000, "out": 13500, "cost": 0.405 },
+      "local": { "calls": 2, "in": 3000, "out": 300, "equivalent": 0.009 }
+    },
+    "counters": { "claude": { "out_of_range": 4 }, "local": { "out_of_range": 3 } }
+  },
+  "default_window_until": {
+    "_comment": "default fixtures, -Until 2026-03-02: the records of 03-01 only; msg_V sits exactly at the bound and is out (exclusive). Claude sonnet-test A+B+D: in 117, cache write 1000 5m + 500 1h, read 2000, out 93; opus-test C: in 200, read 4000, out 100; local c0..c4.",
+    "totals": {
+      "claude": { "calls": 4, "in": 317, "cache_write_5m": 1000, "cache_write_1h": 500, "cache_read": 6000, "out": 193, "thinking": 35, "in_all": 7817, "cost": 0.017064, "rows_left_out": 0 },
+      "local": { "calls": 5, "failed_calls": 1, "calls_without_counts": 1, "in": 6100, "out": 1050, "wall_ms": 10500, "equivalent": 0.0227, "rows_left_out": 0 }
+    },
+    "shares": { "out_share": 84.5, "cost_share": 57.1, "all_tokens_share": 47.2 },
+    "counters": {
+      "claude": { "records_counted": 4, "duplicates_dropped": 5, "snapshots_replaced": 1, "out_of_range": 7 },
+      "local": { "records_counted": 5, "out_of_range": 2, "excluded_records": 1, "no_call_records": 1, "duplicates_dropped": 2 }
+    }
+  },
+  "default_window_after_duplicates": {
+    "_comment": "default fixtures, -Since 2026-03-05: every first sight is before the window; msg_A (04-01) and msg_B (04-02) appear again later in the window as duplicates and must NOT count (de-duplication first). The two 2027 synthetic or all-zero records are in the window and counted as skipped.",
+    "totals": {
+      "claude": { "calls": 0, "in": 0, "out": 0 },
+      "local": { "calls": 0, "in": 0, "out": 0 }
+    },
+    "shares": { "out_share": null, "cost_share": null, "all_tokens_share": null },
+    "counters": {
+      "claude": { "records_counted": 0, "duplicates_dropped": 0, "snapshots_replaced": 0, "skipped_synthetic_or_zero": 2, "out_of_range": 11 },
+      "local": { "records_counted": 0, "out_of_range": 7, "excluded_records": 1, "no_call_records": 1 }
+    }
+  },
+  "group_day": [
+    { "label": "2026-02-28", "claude": { "calls": 1, "in": 1000, "out": 100, "cost": 0.003 }, "local": { "calls": 1, "in": 1000, "out": 100, "equivalent": 0.003 }, "share": 50.0 },
+    { "label": "2026-03-01", "claude": { "calls": 3, "in": 134000, "out": 13400, "cost": 0.402 }, "local": { "calls": 1, "in": 2000, "out": 200, "equivalent": 0.006 }, "share": 1.5 },
+    { "label": "2026-03-02", "claude": { "calls": 1, "in": 8000, "out": 800, "cost": 0.024 }, "local": { "calls": 1, "in": 4000, "out": 400, "equivalent": 0.012 }, "share": 33.3 },
+    { "label": "2026-03-15", "claude": { "calls": 0, "in": 0, "out": 0, "cost": 0 }, "local": { "calls": 1, "in": 16000, "out": 1600, "equivalent": 0.048 }, "share": 100.0 },
+    { "label": "2026-03-31", "claude": { "calls": 1, "in": 16000, "out": 1600, "cost": 0.048 }, "local": { "calls": 0, "in": 0, "out": 0, "equivalent": 0 }, "share": 0.0 },
+    { "label": "2026-04-01", "claude": { "calls": 1, "in": 32000, "out": 3200, "cost": 0.096 }, "local": { "calls": 1, "in": 8000, "out": 800, "equivalent": 0.024 }, "share": 20.0 },
+    { "label": "2026-04-02", "claude": { "calls": 1, "in": 64000, "out": 6400, "cost": 0.192 }, "local": { "calls": 0, "in": 0, "out": 0, "equivalent": 0 }, "share": 0.0 }
+  ],
+  "group_week": [
+    { "label": "2026-02-23", "claude": { "calls": 4, "in": 135000, "out": 13500, "cost": 0.405 }, "local": { "calls": 2, "in": 3000, "out": 300, "equivalent": 0.009 }, "share": 2.2 },
+    { "label": "2026-03-02", "claude": { "calls": 1, "in": 8000, "out": 800, "cost": 0.024 }, "local": { "calls": 1, "in": 4000, "out": 400, "equivalent": 0.012 }, "share": 33.3 },
+    { "label": "2026-03-09", "claude": { "calls": 0, "in": 0, "out": 0, "cost": 0 }, "local": { "calls": 1, "in": 16000, "out": 1600, "equivalent": 0.048 }, "share": 100.0 },
+    { "label": "2026-03-30", "claude": { "calls": 3, "in": 112000, "out": 11200, "cost": 0.336 }, "local": { "calls": 1, "in": 8000, "out": 800, "equivalent": 0.024 }, "share": 6.7 }
+  ],
+  "group_month": [
+    { "label": "2026-02", "claude": { "calls": 1, "in": 1000, "out": 100, "cost": 0.003 }, "local": { "calls": 1, "in": 1000, "out": 100, "equivalent": 0.003 }, "share": 50.0 },
+    { "label": "2026-03", "claude": { "calls": 5, "in": 158000, "out": 15800, "cost": 0.474 }, "local": { "calls": 3, "in": 22000, "out": 2200, "equivalent": 0.066 }, "share": 12.2 },
+    { "label": "2026-04", "claude": { "calls": 2, "in": 96000, "out": 9600, "cost": 0.288 }, "local": { "calls": 1, "in": 8000, "out": 800, "equivalent": 0.024 }, "share": 7.7 }
+  ],
+  "group_phase": [
+    { "label": "alpha", "claude": { "calls": 1, "in": 1000, "out": 100, "cost": 0.003 }, "local": { "calls": 1, "in": 1000, "out": 100, "equivalent": 0.003 }, "share": 50.0 },
+    { "label": "beta", "claude": { "calls": 5, "in": 158000, "out": 15800, "cost": 0.474 }, "local": { "calls": 3, "in": 22000, "out": 2200, "equivalent": 0.066 }, "share": 12.2 },
+    { "label": "gamma", "claude": { "calls": 1, "in": 32000, "out": 3200, "cost": 0.096 }, "local": { "calls": 1, "in": 8000, "out": 800, "equivalent": 0.024 }, "share": 20.0 },
+    { "label": "after:gamma", "claude": { "calls": 1, "in": 64000, "out": 6400, "cost": 0.192 }, "local": { "calls": 0, "in": 0, "out": 0, "equivalent": 0 }, "share": 0.0 }
+  ],
+  "group_phase_git": {
+    "_comment": "tags in a temporary git repository: t-early (lightweight, 2026-03-01T12:00:00Z) and t-late (annotated, 2026-03-31T12:00:00Z); the phase between them has an unknown tag and merges into the next. early = k 1+2+128 (Claude) and 1+2 (local); late = (03-01T12:00, 03-31T12:00] = 4+8 and 4+16; after = 16+32+64 and 8.",
+    "phases": [
+      { "label": "early", "claude": { "calls": 3, "out": 13100 }, "local": { "calls": 2, "out": 300 } },
+      { "label": "late", "claude": { "calls": 2, "out": 1200 }, "local": { "calls": 2, "out": 2000 } },
+      { "label": "after:late", "claude": { "calls": 3, "out": 11200 }, "local": { "calls": 1, "out": 800 } }
+    ]
+  },
+  "sessions_periods": {
+    "claude": [
+      { "session_id": "sess-a", "kind": "subagent", "project": "harness", "calls": 1, "in": 128000, "out": 12800, "cost": 0.384 },
+      { "session_id": "(none)", "kind": "main", "project": "harness", "calls": 1, "in": 64000, "out": 6400, "cost": 0.192 },
+      { "session_id": "sess-b", "kind": "main", "project": "harness", "calls": 3, "in": 56000, "out": 5600, "cost": 0.168 },
+      { "session_id": "sess-a", "kind": "main", "project": "harness", "calls": 3, "in": 7000, "out": 700, "cost": 0.021 }
+    ],
+    "local": [
+      { "session_id": "(no run)", "kind": "local", "project": "harness", "calls": 1, "in": 16000, "out": 1600, "cost": 0.048 },
+      { "session_id": "run-b", "kind": "local", "project": "harness", "calls": 2, "in": 12000, "out": 1200, "cost": 0.036 },
+      { "session_id": "run-a", "kind": "local", "project": "harness", "calls": 2, "in": 3000, "out": 300, "cost": 0.009 }
+    ]
+  },
+  "sessions_default": {
+    "_comment": "default fixtures, -BySession. Claude by cost: s-main main (A B C D V U N: sonnet 0.006064, opus-test 0.011 + 0.00006, two models unpriced), s-main subagent (S1 = 0.00435), s-wt1 (X = 0.00121), s-extra (W Y = 0.000336). Local by equivalent (sonnet-ref in 2, out 10): run-1 c1..c3 = 0.022, run-5 c7 c8 = 0.00207, no run c0 = 0.0007, run-2 c4 (no counts) = 0.",
+    "claude": [
+      { "session_id": "s-main", "kind": "main", "project": "harness", "models": 4, "calls": 7, "cost": 0.017124, "rows_left_out": 2 },
+      { "session_id": "s-main", "kind": "subagent", "project": "harness", "models": 1, "calls": 1, "cost": 0.00435, "rows_left_out": 0 },
+      { "session_id": "s-wt1", "kind": "main", "project": "worktree:wt1-abc123", "models": 1, "calls": 1, "cost": 0.00121, "rows_left_out": 0 },
+      { "session_id": "s-extra", "kind": "main", "project": "harness", "models": 1, "calls": 2, "cost": 0.000336, "rows_left_out": 0 }
+    ],
+    "local": [
+      { "session_id": "run-1", "kind": "local", "calls": 3, "cost": 0.022 },
+      { "session_id": "run-5", "kind": "local", "calls": 2, "cost": 0.00207 },
+      { "session_id": "(no run)", "kind": "local", "calls": 1, "cost": 0.0007 },
+      { "session_id": "run-2", "kind": "local", "calls": 1, "cost": 0 }
+    ]
   }
 }

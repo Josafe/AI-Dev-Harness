@@ -1,0 +1,1 @@
+{"type":"assistant","uuid":"p8","timestamp":"2026-03-01T12:00:00.000Z","sessionId":"sess-a","isSidechain":true,"version":"1.0.0","requestId":"req_p8","message":{"id":"msg_p8","model":"claude-sonnet-test","role":"assistant","content":[],"usage":{"input_tokens":128000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":12800}}}

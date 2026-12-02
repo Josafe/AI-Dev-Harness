@@ -46,6 +46,7 @@
 . (Join-Path $PSScriptRoot 'agent-exec.ps1')
 . (Join-Path $PSScriptRoot 'manifest.ps1')
 . (Join-Path $PSScriptRoot 'workflow.ps1')
+. (Join-Path $PSScriptRoot 'proposal.ps1')
 
 $script:HarnessCliLibDirectory = $PSScriptRoot
 
@@ -54,7 +55,7 @@ $script:HarnessCliLibDirectory = $PSScriptRoot
 # ---------------------------------------------------------------------------
 
 # Every option name, canonical spelling; the three switches take no value.
-$script:HarnessCliOptionNames = @('TargetPath', 'Name', 'Task', 'TaskFile', 'Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck', 'Revision', 'SpecFile', 'Last', 'Agent', 'Json')
+$script:HarnessCliOptionNames = @('TargetPath', 'Name', 'Task', 'TaskFile', 'Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck', 'Revision', 'SpecFile', 'Last', 'Agent', 'Json', 'ApprovedBy')
 $script:HarnessCliSwitchNames = @('Json', 'Overwrite', 'LoadCheck')
 
 # Command -> Required, OneOf (exactly one of the two), Optional. Order of the table is
@@ -75,13 +76,15 @@ $script:HarnessCliCommands = [ordered]@{
     plan           = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
     qa             = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
     'code-review'  = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
-    develop        = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
+    develop        = @{ Required = @('TargetPath', 'Name'); OneOf = @('Task', 'TaskFile'); Optional = @('Include', 'Model', 'Profile', 'RunId') }
+    approve        = @{ Required = @('TargetPath', 'Name', 'Revision', 'ApprovedBy'); OneOf = @(); Optional = @('Mode', 'RunId', 'Overwrite') }
 }
 
 $script:HarnessCliModes = @('requirements', 'baseline', 'documentation')
 
-# The five commands without a local agent (FR-308): exit 4, one stage of kind unsupported.
-$script:HarnessCliUnsupported = @('architecture', 'plan', 'qa', 'code-review', 'develop')
+# The commands without a local agent (FR-308): exit 4, one stage of kind unsupported.
+# Phase 5 (FR-503): develop is supported.
+$script:HarnessCliUnsupported = @('architecture', 'plan', 'qa', 'code-review')
 
 # The table of 'harness stages' (FR-309): name, supported, agent, reason.
 $script:HarnessCliStageTable = @(
@@ -95,7 +98,8 @@ $script:HarnessCliStageTable = @(
     @{ name = 'plan'; supported = $false; agent = $null; reason = 'no_local_agent' },
     @{ name = 'qa'; supported = $false; agent = $null; reason = 'no_local_agent' },
     @{ name = 'code-review'; supported = $false; agent = $null; reason = 'no_local_agent' },
-    @{ name = 'develop'; supported = $false; agent = 'developer'; reason = 'planned_phase_5' }
+    @{ name = 'approve'; supported = $true; agent = $null; reason = $null },
+    @{ name = 'develop'; supported = $true; agent = 'developer'; reason = $null }
 )
 
 # Command -> handler function. B4, B5 and B8 replace the stubs by defining a function of
@@ -116,10 +120,11 @@ $script:HarnessCliHandlers = @{
     plan           = 'Invoke-HarnessCommandUnsupported'
     qa             = 'Invoke-HarnessCommandUnsupported'
     'code-review'  = 'Invoke-HarnessCommandUnsupported'
-    develop        = 'Invoke-HarnessCommandUnsupported'
+    develop        = 'Invoke-HarnessCommandDevelop'
+    approve        = 'Invoke-HarnessCommandApprove'
 }
 
-$script:HarnessCliStageScriptKeys = @('runner', 'validator', 'reviewer', 'reviser', 'scan', 'context')
+$script:HarnessCliStageScriptKeys = @('runner', 'validator', 'reviewer', 'reviser', 'scan', 'context', 'developer')
 
 # ---------------------------------------------------------------------------
 # Output
@@ -368,6 +373,12 @@ function Test-HarnessCliInvocation {
     if ($normalized.Contains('Name') -and -not (Test-HarnessCliName -Name ([string]$normalized['Name']))) {
         return (& $failure "'-Name' is not a valid specification name.")
     }
+    # FR-505: -ApprovedBy is a label of 1 to 64 characters of [A-Za-z0-9 ._-]; approve
+    # -Revision is at most 999 (the range the approval check accepts).
+    if ($normalized.Contains('ApprovedBy') -and [string]$normalized['ApprovedBy'] -cnotmatch '\A[A-Za-z0-9 ._-]{1,64}\z') {
+        return (& $failure "'-ApprovedBy' must be 1 to 64 characters of letters, digits, space, '.', '_' or '-'.")
+    }
+    if ($canonicalCommand -ceq 'approve' -and [int]$normalized['Revision'] -gt 999) { return (& $failure "'-Revision' of 'approve' must be at most 999.") }
     if ($normalized.Contains('RunId')) {
         $runId = [string]$normalized['RunId']
         $valid = $false
@@ -391,8 +402,11 @@ function Test-HarnessCliInvocation {
 
     # review and revise read existing files: a missing input is an argument error, before
     # any run exists (FR-319).
-    if ($canonicalCommand -ceq 'review' -or $canonicalCommand -ceq 'revise') {
-        foreach ($input in @(Get-HarnessCliSpecInputs -Command $canonicalCommand -TargetPath ([string]$normalized['TargetPath']) -Name ([string]$normalized['Name']) -Revision ([int]$normalized['Revision']))) {
+    # FR-505: approve reads the revision file it approves (the file review would read).
+    if ($canonicalCommand -ceq 'review' -or $canonicalCommand -ceq 'revise' -or $canonicalCommand -ceq 'approve') {
+        $inputCommand = $canonicalCommand
+        if ($inputCommand -ceq 'approve') { $inputCommand = 'review' }
+        foreach ($input in @(Get-HarnessCliSpecInputs -Command $inputCommand -TargetPath ([string]$normalized['TargetPath']) -Name ([string]$normalized['Name']) -Revision ([int]$normalized['Revision']))) {
             if (-not [System.IO.File]::Exists($input)) { return (& $failure ("the input file '" + [System.IO.Path]::GetFileName($input) + "' does not exist in the target's .ai-harness\specs folder.")) }
         }
     }
@@ -1536,6 +1550,9 @@ function Save-HarnessCliRun {
         $listed.Add($relative.ToLowerInvariant())
         $artifacts.Add([ordered]@{ role = [string]$roles[[string]$stage.id]; root = 'target'; path = $relative; sha256 = [string]$stage.output.sha256; trust = 'untrusted-draft' })
     }
+    # Phase 5 (approve, develop): the artifacts the run lists itself (approval record,
+    # proposal-raw, proposal).
+    if ($null -ne $Run.Extra) { foreach ($artifact in $Run.Extra) { $artifacts.Add($artifact) } }
     $manifest.artifacts = @($artifacts.ToArray())
 
     Write-HarnessManifest -Path $Run.ManifestPath -Manifest $manifest
@@ -1562,6 +1579,8 @@ function Invoke-HarnessCliSpecifyEvent {
         $stage.startedAtUtc = Get-HarnessUtcTimestamp
         # FR-313: an agent stage that begins in a run with a context got it.
         if (([string]$stage.kind) -ceq 'agent' -and -not [string]::IsNullOrEmpty([string]$Run.ContextSha256)) { $stage.contextSha256 = [string]$Run.ContextSha256 }
+        # FR-506 (develop): the per-part budget the CLI computed before the stage.
+        if ($null -ne $Run.StageBudget -and $Run.StageBudget.ContainsKey($id) -and $null -ne $Run.StageBudget[$id]) { $stage.budget = $Run.StageBudget[$id] }
         $clock = @{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); Offset = 0L }
         if (([string]$stage.kind) -ceq 'agent') {
             $offset = Get-HarnessCliTelemetryOffset -HarnessRoot $Run.Root
@@ -1600,7 +1619,10 @@ function Invoke-HarnessCliSpecifyEvent {
                 $stage.engineAttempts = $fields.engineAttempts
                 $stage.callDurationMs = $fields.callDurationMs
                 $stage.resolution = $fields.resolution
-                $stage.budget = $fields.budget
+                if ($null -ne $Run.StageBudget -and $Run.StageBudget.ContainsKey($id) -and $null -ne $Run.StageBudget[$id]) {
+                    $stage.budget = Merge-HarnessCliStageBudget -Breakdown $Run.StageBudget[$id] -Telemetry $fields
+                }
+                else { $stage.budget = $fields.budget }
                 Add-HarnessCliStageWarning -Stage $stage -Codes @($fields.warnings)
             }
             Add-HarnessCliStageWarning -Stage $stage -Codes @($telemetry.Warnings)
@@ -1909,7 +1931,7 @@ function Complete-HarnessCliWorkflowOutcome {
     if ($category -ceq 'stage_failed' -and $null -ne $decider) {
         $useRecord = $false
         $deciderId = [string]$decider.id
-        if ($deciderId -ceq 'spec-generate' -or $deciderId -ceq 'spec-revise') {
+        if ($deciderId -ceq 'spec-generate' -or $deciderId -ceq 'spec-revise' -or $deciderId -ceq 'develop-generate') {
             $useRecord = (([string]$result.errorSource) -ceq 'stage') -or ($null -ne $decider.exitCode -and [int]$decider.exitCode -ne 0)
         }
         elseif ($deciderId -ceq 'spec-review') {
@@ -2616,6 +2638,732 @@ function Invoke-HarnessCommandScan { param($Command, $Options, $Context) Invoke-
 function Invoke-HarnessCommandContext { param($Command, $Options, $Context) Invoke-HarnessCliScanCommand -Command $Command -Options $Options -Context $Context }
 
 # ---------------------------------------------------------------------------
+# Handlers: approve and develop (Phase 5 package C; FR-503, FR-505, FR-506, FR-507,
+# NFR-502, NFR-503, D-519)
+#
+#   approve: spec-validate (validate-spec.ps1 -Mode), then approval-write, which writes
+#   <target>\.ai-harness\approvals\<Name>.approval.json (the only target file a Phase 5
+#   command writes) and lists it as the artifact 'approval' (root target, trust
+#   deterministic-check). The manifest carries request.approval.
+#   develop: approval-check (the record, its derived spec file and hash, its binding to a
+#   succeeded approve run of this harness), [scan, context with -Include],
+#   develop-generate (propose-change.ps1, budget enforced there; the CLI records the
+#   per-part breakdown first), proposal-parse (lib\proposal.ps1 on proposal\raw.md,
+#   writes proposal.json and files\NN.txt under runs\<id>\proposal\). develop writes
+#   nothing in the target. The answer is untrusted text: the console gets counts, codes,
+#   line numbers and only the paths of files with no validation error (NFR-503).
+#   Both take the artifact lock of the name, as specify, review and revise do.
+# ---------------------------------------------------------------------------
+
+$script:HarnessApprovalMaxBytes = 16384
+
+function Get-HarnessCliApprovalDirectory {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+    return (Join-Path (Join-Path $TargetPath '.ai-harness') 'approvals')
+}
+
+function Get-HarnessCliApprovalFile {
+    param([Parameter(Mandatory = $true)][string]$TargetPath, [Parameter(Mandatory = $true)][string]$Name)
+    return (Join-Path (Get-HarnessCliApprovalDirectory -TargetPath $TargetPath) ($Name + '.approval.json'))
+}
+
+# FR-505: the spec file of a revision, relative to <target>\.ai-harness (the record's
+# specFile), always derived from the name and the revision.
+function Get-HarnessCliApprovedSpecRelative {
+    param([Parameter(Mandatory = $true)][string]$Name, [Parameter(Mandatory = $true)][int]$Revision)
+    if ($Revision -gt 0) { return ('specs/' + $Name + '.revised-v' + $Revision + '.md') }
+    return ('specs/' + $Name + '.md')
+}
+
+# FR-505: the artifact folders of approve (and <target>\.ai-harness\approvals) must not be
+# reparse points or files. $null when safe, else the text of an invalid_arguments line.
+function Test-HarnessCliApprovalDirectory {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+
+    $unsafe = Test-HarnessCliArtifactDirectory -TargetPath $TargetPath
+    if ($null -ne $unsafe) { return $unsafe }
+    $directory = Get-HarnessCliApprovalDirectory -TargetPath $TargetPath
+    if ([System.IO.Directory]::Exists($directory)) {
+        if (Test-HarnessCliReparsePoint -Path $directory) { return '<target>\.ai-harness\approvals is a reparse point (junction or symbolic link).' }
+    }
+    elseif ([System.IO.File]::Exists($directory)) { return '<target>\.ai-harness\approvals is a file, not a folder.' }
+    return $null
+}
+
+# The local review verdict of a revision (FR-505): the '## Status' contract of
+# review-spec.ps1 in <stem>.review.md; $null when there is no review file or no status.
+function Get-HarnessCliLocalReviewVerdict {
+    param([Parameter(Mandatory = $true)][string]$SpecPath)
+
+    $reviewPath = $SpecPath.Substring(0, $SpecPath.Length - 3) + '.review.md'
+    if (-not [System.IO.File]::Exists($reviewPath)) { return $null }
+    try { $text = Read-HarnessTextFile -Path $reviewPath } catch { return $null }
+    $match = [regex]::Match($text, '(?im)^##\s+Status\s*\r?\n\s*(PASS|FAIL)\s*$')
+    if (-not $match.Success) { return $null }
+    return $match.Groups[1].Value.ToUpperInvariant()
+}
+
+function Test-HarnessCliJsonInteger {
+    param($Value)
+    return ($Value -is [int] -or $Value -is [long])
+}
+
+# FR-505 "Approval check" (review F-01, F-02; D-519). Reads only <target>\.ai-harness\ and
+# runs\<runId>\manifest.json of this harness; the record's specFile is compared, never used
+# as a path. Result { ok, message, record, recordSha256, recordRelative, specPath,
+# specRelative, specBytes, specSha256 }; message is fixed wording.
+# A failed approval check (fixed wording).
+function New-HarnessCliApprovalFailure {
+    param([Parameter(Mandatory = $true)][string]$Message)
+    return [pscustomobject]@{ ok = $false; message = $Message }
+}
+
+function Test-HarnessCliApproval {
+    param(
+        [Parameter(Mandatory = $true)][string]$HarnessRoot,
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    $leaf = $Name + '.approval.json'
+    $directory = Get-HarnessCliApprovalDirectory -TargetPath $TargetPath
+    $file = Join-Path $directory $leaf
+    $invalid = 'Approval record invalid: <target>\.ai-harness\approvals\' + $leaf
+
+    # (1) exists, at most 16 KB, not a reparse point, JSON with every field of the right type.
+    if ([System.IO.Directory]::Exists($directory) -and (Test-HarnessCliReparsePoint -Path $directory)) { return (New-HarnessCliApprovalFailure ($invalid + ': the approvals folder is a reparse point.')) }
+    if (-not [System.IO.File]::Exists($file)) {
+        return (New-HarnessCliApprovalFailure ('Approval record missing: <target>\.ai-harness\approvals\' + $leaf + " does not exist; the human approves a revision with 'harness approve'."))
+    }
+    if (Test-HarnessCliReparsePoint -Path $file) { return (New-HarnessCliApprovalFailure ($invalid + ' is a reparse point.')) }
+    if ((New-Object System.IO.FileInfo($file)).Length -gt $script:HarnessApprovalMaxBytes) { return (New-HarnessCliApprovalFailure ($invalid + ' is larger than 16 KB.')) }
+    $bytes = [System.IO.File]::ReadAllBytes($file)
+    $recordSha = Get-HarnessProposalBytesSha256 -Bytes $bytes
+    $record = $null
+    try {
+        $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes)
+        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+        $record = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+    }
+    catch { return (New-HarnessCliApprovalFailure ($invalid + ' is not valid UTF-8 JSON.')) }
+    if ($null -eq $record -or -not ($record -is [System.Management.Automation.PSCustomObject])) { return (New-HarnessCliApprovalFailure ($invalid + ' is not a JSON object.')) }
+    foreach ($field in @('schemaVersion', 'name', 'revision', 'specFile', 'specSha256', 'mode', 'approvedBy', 'approvedAtUtc', 'runId', 'localReviewVerdict')) {
+        if ($null -eq $record.PSObject.Properties[$field]) { return (New-HarnessCliApprovalFailure ($invalid + ": the field '" + $field + "' is missing.")) }
+    }
+    $typeOk = (Test-HarnessCliJsonInteger $record.schemaVersion) -and [int]$record.schemaVersion -eq 1 -and
+        ($record.name -is [string]) -and (Test-HarnessCliJsonInteger $record.revision) -and
+        ($record.specFile -is [string]) -and ($record.specSha256 -is [string]) -and ([string]$record.specSha256 -cmatch '\A[0-9a-f]{64}\z') -and
+        ($record.mode -is [string]) -and ($script:HarnessCliModes -ccontains [string]$record.mode) -and
+        ($record.approvedBy -is [string]) -and ([string]$record.approvedBy -cmatch '\A[A-Za-z0-9 ._-]{1,64}\z') -and
+        ($record.approvedAtUtc -is [string]) -and ($record.runId -is [string]) -and (Test-HarnessRunId -Id ([string]$record.runId)) -and
+        (($null -eq $record.localReviewVerdict) -or ([string]$record.localReviewVerdict -ceq 'PASS') -or ([string]$record.localReviewVerdict -ceq 'FAIL'))
+    if (-not $typeOk) { return (New-HarnessCliApprovalFailure ($invalid + ': a field has the wrong type or value, or schemaVersion is not 1.')) }
+
+    # (2) the name of -Name, a revision from 0 to 999.
+    if (-not [string]::Equals([string]$record.name, $Name, [System.StringComparison]::Ordinal)) { return (New-HarnessCliApprovalFailure ($invalid + ': its name is not the -Name of this run.')) }
+    $revision = [long]$record.revision
+    if ($revision -lt 0 -or $revision -gt 999) { return (New-HarnessCliApprovalFailure ($invalid + ': its revision is not between 0 and 999.')) }
+
+    # (3) the spec path is derived from -Name and revision; specFile must equal it.
+    $specRelative = Get-HarnessCliApprovedSpecRelative -Name $Name -Revision ([int]$revision)
+    if (-not [string]::Equals([string]$record.specFile, $specRelative, [System.StringComparison]::Ordinal)) {
+        return (New-HarnessCliApprovalFailure ($invalid + ': its specFile is not the file derived from the name and the revision (' + $specRelative + ').'))
+    }
+    $specPath = Join-Path (Get-HarnessCliSpecDirectory -TargetPath $TargetPath) ($specRelative.Substring(6))
+
+    # (4) the derived file exists, is not a reparse point, and has the approved hash.
+    if (-not [System.IO.File]::Exists($specPath)) { return (New-HarnessCliApprovalFailure ('Approval stale: the approved file ' + $specRelative + " no longer exists; run 'harness approve' again.")) }
+    if (Test-HarnessCliReparsePoint -Path $specPath) { return (New-HarnessCliApprovalFailure ($invalid + ': the approved file ' + $specRelative + ' is a reparse point.')) }
+    $specBytes = [System.IO.File]::ReadAllBytes($specPath)
+    $specSha = Get-HarnessProposalBytesSha256 -Bytes $specBytes
+    if (-not [string]::Equals($specSha, [string]$record.specSha256, [System.StringComparison]::Ordinal)) {
+        return (New-HarnessCliApprovalFailure ('Approval stale: ' + $specRelative + " changed after it was approved (SHA-256 differs); review it and run 'harness approve' again."))
+    }
+
+    # (5) binding (OQ-519): a succeeded approve run of this harness wrote exactly these bytes.
+    $unbound = "Approval not bound: no succeeded 'harness approve' run of this harness wrote this record (copied with the target, edited, or approved from another checkout); run 'harness approve -Overwrite'."
+    $manifestPath = Get-HarnessManifestPath -HarnessRoot $HarnessRoot -RunId ([string]$record.runId)
+    $read = Read-HarnessCliRunManifest -ManifestPath $manifestPath
+    if (-not $read.ok) { return (New-HarnessCliApprovalFailure $unbound) }
+    $bound = $read.manifest
+    $boundOk = $false
+    try {
+        $canonicalTarget = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd([char]'\')
+        $boundTarget = $null
+        if (-not [string]::IsNullOrEmpty([string]$bound.target.root)) { $boundTarget = [System.IO.Path]::GetFullPath([string]$bound.target.root).TrimEnd([char]'\') }
+        $approval = $null
+        if ($null -ne $bound.request.PSObject.Properties['approval']) { $approval = $bound.request.approval }
+        $artifactOk = $false
+        foreach ($artifact in @($bound.artifacts)) {
+            if (([string]$artifact.role) -ceq 'approval' -and ([string]$artifact.sha256) -ceq $recordSha) { $artifactOk = $true }
+        }
+        $boundOk = (([string]$bound.workflow) -ceq 'approve') -and (([string]$bound.status) -ceq 'succeeded') -and
+            ($null -ne $boundTarget) -and [string]::Equals($boundTarget, $canonicalTarget, [System.StringComparison]::OrdinalIgnoreCase) -and
+            ([string]::Equals([string]$bound.request.name, $Name, [System.StringComparison]::Ordinal)) -and
+            ($null -ne $approval) -and (Test-HarnessCliJsonInteger $approval.specRevision) -and ([long]$approval.specRevision -eq $revision) -and
+            (([string]$approval.specSha256) -ceq [string]$record.specSha256) -and $artifactOk
+    }
+    catch { $boundOk = $false }
+    if (-not $boundOk) { return (New-HarnessCliApprovalFailure $unbound) }
+
+    return [pscustomobject]@{
+        ok             = $true
+        message        = $null
+        record         = $record
+        recordSha256   = $recordSha
+        recordRelative = ('.ai-harness\approvals\' + $leaf)
+        specPath       = $specPath
+        specRelative   = $specRelative
+        specBytes      = $specBytes
+        specSha256     = $specSha
+    }
+}
+
+# FR-505: true when a revision newer than -Revision of the name exists in the specs folder.
+function Test-HarnessCliNewerRevision {
+    param([Parameter(Mandatory = $true)][string]$TargetPath, [Parameter(Mandatory = $true)][string]$Name, [Parameter(Mandatory = $true)][int]$Revision)
+
+    foreach ($file in @(Get-HarnessCliSpecFamily -SpecDirectory (Get-HarnessCliSpecDirectory -TargetPath $TargetPath) -Name $Name)) {
+        $match = [regex]::Match([System.IO.Path]::GetFileName($file), '\.revised-v([0-9]{1,9})\.md\z', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($match.Success -and [long]$match.Groups[1].Value -gt $Revision) { return $true }
+    }
+    return $false
+}
+
+# ---------- approve ----------
+
+function Invoke-HarnessCliApproveRun {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)]$Options, [Parameter(Mandatory = $true)]$Context)
+
+    $name = [string]$Options['Name']
+    $revision = [int]$Options['Revision']
+    $mode = [string]$Options['Mode']
+    $specPath = @(Get-HarnessCliSpecInputs -Command 'review' -TargetPath $Run.TargetPath -Name $name -Revision $revision)[0]
+    $specRelative = Get-HarnessCliApprovedSpecRelative -Name $name -Revision $revision
+    $recordPath = Get-HarnessCliApprovalFile -TargetPath $Run.TargetPath -Name $name
+    $recordRelative = '.ai-harness\approvals\' + $name + '.approval.json'
+
+    $manifest = New-HarnessCliManifest -RunId $Run.RunId -Workflow 'approve' -HarnessRoot $Run.Root -TargetPath $Run.TargetPath -Warnings @($Run.Warnings)
+    $manifest.request = [ordered]@{
+        name         = $name
+        mode         = $mode
+        maxRevisions = $null
+        taskSha256   = $null
+        taskFile     = $null
+        include      = @()
+        revision     = $revision
+        overrides    = [ordered]@{ model = $null; profile = $null }
+        approval     = $null
+    }
+    $Run.Manifest = $manifest
+    $Run.Stages.Add((New-HarnessCliStage -Id 'spec-validate' -Kind 'deterministic'))
+    $Run.Stages.Add((New-HarnessCliStage -Id 'approval-write' -Kind 'deterministic'))
+    Save-HarnessCliRun -Run $Run
+
+    $Run.ArtifactLock = Enter-HarnessArtifactLock -TargetPath $Run.TargetPath -Name $name
+    if (-not $Run.ArtifactLock.Acquired) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'artifact_in_use' -Message (Get-HarnessArtifactLockMessage -State $Run.ArtifactLock -Name $name)
+        return
+    }
+    if (-not [System.IO.File]::Exists($specPath)) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'invalid_arguments' -Message ("The revision file '" + [System.IO.Path]::GetFileName($specPath) + "' does not exist in the target's .ai-harness\specs folder.")
+        return
+    }
+    # FR-319 pattern: an existing record is refused before any stage; with -Overwrite it is
+    # moved only after the validation passed (a failed validation writes nothing).
+    if ([System.IO.File]::Exists($recordPath) -and -not $Options.Contains('Overwrite')) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'artifact_exists' -Message ("The approval record '" + $name + ".approval.json' already exists in <target>\.ai-harness\approvals; use -Overwrite to replace it.")
+        return
+    }
+
+    $hook = { param($EventName, $Data) Invoke-HarnessCliSpecifyEvent -Run $harnessSpecifyRun -EventName $EventName -Data $Data }
+    $result = @{}
+    Invoke-ApproveValidateWorkflow -ValidatorScript ([string]$Context.StageScripts['validator']) -SpecFile $specPath -Mode $mode -Hook $hook -Result $result
+    if (([string]$result.outcome) -cne 'passed') {
+        Complete-HarnessCliWorkflowOutcome -Run $Run -Result $result
+        return
+    }
+
+    Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_begin' -Data @{ id = 'approval-write'; kind = 'deterministic'; agent = $null; attempt = 1 }
+    $unsafe = Test-HarnessCliApprovalDirectory -TargetPath $Run.TargetPath
+    if ($null -ne $unsafe) {
+        Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_end' -Data @{ id = 'approval-write'; status = 'failed'; exitCode = $null; outputPath = $null; verdict = $null; reason = $unsafe }
+        Stop-HarnessCliStageRun -Run $Run -StageId 'approval-write' -Category 'invalid_arguments' -Message $unsafe
+        return
+    }
+    $specSha = Get-HarnessProposalBytesSha256 -Bytes ([System.IO.File]::ReadAllBytes($specPath))
+    $verdict = Get-HarnessCliLocalReviewVerdict -SpecPath $specPath
+    if ([System.IO.File]::Exists($recordPath)) {
+        $listMoved = { param($moved) $Run.Replaced.Add([ordered]@{ role = 'replaced'; root = 'run'; path = ('replaced\' + $moved.name); sha256 = [string]$moved.sha256; trust = 'untrusted-draft' }) }.GetNewClosure()
+        [void](Move-HarnessCliSpecFamily -Files @($recordPath) -Destination (Join-Path $Run.RunPath 'replaced') -OnMoved $listMoved)
+        Save-HarnessCliRun -Run $Run
+    }
+    [void][System.IO.Directory]::CreateDirectory((Get-HarnessCliApprovalDirectory -TargetPath $Run.TargetPath))
+    $record = [ordered]@{
+        schemaVersion      = 1
+        name               = $name
+        revision           = $revision
+        specFile           = $specRelative
+        specSha256         = $specSha
+        mode               = $mode
+        approvedBy         = [string]$Options['ApprovedBy']
+        approvedAtUtc      = (Get-HarnessUtcTimestamp)
+        runId              = $Run.RunId
+        localReviewVerdict = $verdict
+    }
+    # The atomic write of the manifest (temporary file in the same folder, then a move).
+    Write-HarnessManifest -Path $recordPath -Manifest $record
+    $recordSha = Get-HarnessFileSha256 -Path $recordPath
+    $Run.Extra.Add([ordered]@{ role = 'approval'; root = 'target'; path = $recordRelative; sha256 = $recordSha; trust = 'deterministic-check' })
+    $manifest.request.approval = [ordered]@{ file = $recordRelative; sha256 = $recordSha; specFile = $specRelative; specRevision = $revision; specSha256 = $specSha; mode = $mode }
+    $verdictText = 'none'
+    if ($null -ne $verdict) { $verdictText = $verdict }
+    if ($verdict -ceq 'FAIL') { Add-HarnessCliStageWarning -Stage $Run.Current -Codes @('approved_with_local_fail') }
+    Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_end' -Data @{ id = 'approval-write'; status = 'succeeded'; exitCode = $null; outputPath = $null; verdict = $null; reason = ('approval record written for revision ' + $revision + ' (local review verdict: ' + $verdictText + ')') }
+    Complete-HarnessCliSpecifyRun -Run $Run -Status 'succeeded' -ExitCode 0 -RunError $null
+}
+
+# ---------- develop ----------
+
+# FR-506 (review F-06): the budget of the developer call, computed in process with the
+# same builder and inputs as propose-change.ps1 (pure: no request, no telemetry). Returns
+# the stage budget { contextWindow, estimatedPromptTokens, withinBudget, estTokens,
+# reservedOutputTokens, margin, available, parts[] {name, chars, estTokens} } or $null
+# when an input cannot be read (the stage script then reports it). The CLI never refuses
+# on it: the engine's refusal in the stage script is the only one.
+function Get-HarnessCliDevelopBudget {
+    param(
+        [Parameter(Mandatory = $true)][string]$HarnessRoot,
+        [Parameter(Mandatory = $true)]$Registry,
+        [Parameter(Mandatory = $true)]$Execution,
+        [Parameter(Mandatory = $true)][string]$TaskText,
+        [Parameter(Mandatory = $true)][string]$SpecFile,
+        [AllowNull()][string]$ContextFile = $null
+    )
+
+    try {
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $arguments = @{
+            ProjectInstructions = [System.IO.File]::ReadAllText((Join-Path $HarnessRoot 'AGENTS.md'), $utf8)
+            AgentContract       = [System.IO.File]::ReadAllText((Join-Path $HarnessRoot '.ai\rules\agent-contract.md'), $utf8)
+            AgentInstructions   = [System.IO.File]::ReadAllText((Join-Path $HarnessRoot '.ai\agents\developer.md'), $utf8)
+            Specification       = [System.IO.File]::ReadAllText($SpecFile, $utf8)
+            Task                = $TaskText
+        }
+        if (-not [string]::IsNullOrEmpty($ContextFile)) { $arguments.RepositoryContext = [System.IO.File]::ReadAllText($ContextFile, $utf8) }
+        $built = New-DeveloperProposalPrompt @arguments
+        $check = Test-AgentContextBudget -Execution $Execution -Registry $Registry -System $built.system -Prompt $built.prompt -Parts $built.parts
+    }
+    catch { return $null }
+
+    $charsPerToken = [decimal]$Registry.defaults.charsPerToken
+    $order = New-Object 'System.Collections.Generic.List[string]'
+    $chars = @{}
+    foreach ($section in @($check.sections)) {
+        $partName = [string]$section.name
+        if (-not $chars.ContainsKey($partName)) { $order.Add($partName); $chars[$partName] = [long]0 }
+        $chars[$partName] = [long]$chars[$partName] + [long]$section.chars
+    }
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($partName in $order) {
+        $rows.Add([ordered]@{ name = $partName; chars = [long]$chars[$partName]; estTokens = [long][math]::Ceiling([decimal]$chars[$partName] / $charsPerToken) })
+    }
+    $within = $null
+    if (([string]$check.status) -ceq 'ok') { $within = $true } elseif (([string]$check.status) -ceq 'exceeded') { $within = $false }
+    return [ordered]@{
+        contextWindow         = $check.contextWindow
+        estimatedPromptTokens = $null
+        withinBudget          = $within
+        estTokens             = $check.estTokens
+        reservedOutputTokens  = $check.reserved
+        margin                = $check.margin
+        available             = $check.available
+        parts                 = @($rows.ToArray())
+    }
+}
+
+# The stage budget after the call: the CLI breakdown with the telemetry values of the
+# record (contextWindow, estimatedPromptTokens, withinBudget); a call refused by the
+# budget (engine category context_budget_exceeded) is never within the budget.
+function Merge-HarnessCliStageBudget {
+    param([Parameter(Mandatory = $true)]$Breakdown, [Parameter(Mandatory = $true)]$Telemetry)
+
+    $merged = [ordered]@{}
+    foreach ($key in @($Breakdown.Keys)) { $merged[$key] = $Breakdown[$key] }
+    if ($null -ne $Telemetry.budget) {
+        $merged.contextWindow = $Telemetry.budget.contextWindow
+        $merged.estimatedPromptTokens = $Telemetry.budget.estimatedPromptTokens
+        $merged.withinBudget = $Telemetry.budget.withinBudget
+    }
+    if (([string]$Telemetry.engineCategory) -ceq 'context_budget_exceeded') { $merged.withinBudget = $false }
+    return $merged
+}
+
+# NFR-503: a proposed path reaches the console only when its file has no validation error:
+# printable ASCII (the sanitized text equals it), rule 1 passes, an action was derived,
+# and no validation error names it.
+function Test-HarnessCliProposalPathShown {
+    param($File, $ValidationErrors)
+
+    $path = [string]$File.path
+    if ([string]::IsNullOrEmpty($path) -or [string]::IsNullOrEmpty([string]$File.action)) { return $false }
+    if ((ConvertTo-HarnessProposalSafeText -Text $path) -cne $path) { return $false }
+    if ($null -ne (Test-HarnessProposalPathForm -Path $path)) { return $false }
+    foreach ($validationError in @($ValidationErrors)) {
+        if ($null -ne $validationError.path -and [string]::Equals([string]$validationError.path, $path, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
+}
+
+# The console summary of a proposal (Write-Host, never the success stream): counts, codes,
+# line numbers, and the paths of the files Test-HarnessCliProposalPathShown allows.
+function Write-HarnessCliProposalSummary {
+    param([Parameter(Mandatory = $true)]$Document)
+
+    Write-Host ''
+    Write-Host ('Proposal: ' + [string]$Document.status + ' (untrusted draft): ' + @($Document.files).Count + ' files, ' + @($Document.changes).Count + ' changes, ' + @($Document.openQuestions).Count + ' open questions, ' + @($Document.parseErrors).Count + ' parse errors, ' + @($Document.validationErrors).Count + ' validation errors')
+    foreach ($parseError in @($Document.parseErrors)) {
+        $line = 'Parse error: ' + (Format-HarnessCliText -Text ([string]$parseError.code) -MaxLength 60)
+        if ($null -ne $parseError.line) { $line = $line + ' at line ' + [string][long]$parseError.line }
+        Write-Host $line
+    }
+    foreach ($validationError in @($Document.validationErrors)) { Write-Host ('Validation error: ' + (Format-HarnessCliText -Text ([string]$validationError.code) -MaxLength 60)) }
+    $seen = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($warning in @($Document.warnings)) {
+        $code = Format-HarnessCliText -Text ([string]$warning.code) -MaxLength 60
+        if (-not $seen.Contains($code)) { $seen.Add($code); Write-Host ('Warning: ' + $code) }
+    }
+    foreach ($file in @($Document.files)) {
+        $number = ([int]$file.index).ToString('00', [System.Globalization.CultureInfo]::InvariantCulture)
+        if (Test-HarnessCliProposalPathShown -File $file -ValidationErrors $Document.validationErrors) { Write-Host ('File ' + $number + ': ' + [string]$file.path + ' (' + [string]$file.action + ')') }
+        else { Write-Host ('File ' + $number + ': path not shown (it has a validation error)') }
+    }
+}
+
+# FR-501, FR-502, FR-507 and the outcome table of FR-503 (stage proposal-parse).
+function Invoke-HarnessCliProposalParse {
+    param(
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)]$Approval,
+        [Parameter(Mandatory = $true)]$Execution,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_begin' -Data @{ id = 'proposal-parse'; kind = 'deterministic'; agent = $null; attempt = 1 }
+    $proposalDirectory = Join-Path $Run.RunPath 'proposal'
+    $rawPath = Join-Path $proposalDirectory 'raw.md'
+    $Run.Extra.Add([ordered]@{ role = 'proposal-raw'; root = 'run'; path = 'proposal\raw.md'; sha256 = (Get-HarnessFileSha256 -Path $rawPath); trust = 'untrusted-draft' })
+
+    $generate = Find-HarnessCliStage -Run $Run -Id 'develop-generate'
+    $truncated = ($null -ne $generate -and @($generate.warnings) -ccontains 'output_truncated')
+    $rawText = [System.IO.File]::ReadAllText($rawPath, (New-Object System.Text.UTF8Encoding($false)))
+    $proposal = ConvertFrom-HarnessProposalText -Text $rawText -OutputTruncated:$truncated
+    $contextFiles = @()
+    if ($null -ne $Run.Manifest.context) { $contextFiles = @($Run.Manifest.context.files) }
+    [void](Test-HarnessProposal -Proposal $proposal -TargetRoot $Run.TargetPath -ContextFiles $contextFiles)
+
+    $profileName = [string]$Execution.profile
+    $model = [string]$Execution.model
+    if ($null -ne $generate -and $null -ne $generate.resolution) {
+        if (-not [string]::IsNullOrEmpty([string]$generate.resolution.profile)) { $profileName = [string]$generate.resolution.profile }
+        if (-not [string]::IsNullOrEmpty([string]$generate.resolution.model)) { $model = [string]$generate.resolution.model }
+    }
+    $spec = [pscustomobject]@{ name = $Name; revision = [int]$Approval.record.revision; file = $Approval.specRelative; sha256 = $Approval.specSha256 }
+    $modelInfo = [pscustomobject]@{ agent = 'developer'; profile = $profileName; model = $model }
+    $contextSha = $null
+    if (-not [string]::IsNullOrEmpty([string]$Run.ContextSha256)) { $contextSha = [string]$Run.ContextSha256 }
+    $document = New-HarnessProposalDocument -Proposal $proposal -RunId $Run.RunId -Spec $spec -ContextSha256 $contextSha -Model $modelInfo
+    $written = Write-HarnessProposalArtifacts -Document $document -OutputDirectory $proposalDirectory
+    $Run.Extra.Add([ordered]@{ role = 'proposal'; root = 'run'; path = 'proposal\proposal.json'; sha256 = [string]$written.sha256; trust = 'untrusted-draft' })
+
+    $status = [string]$document.status
+    $parseCount = @($document.parseErrors).Count
+    $validationCount = @($document.validationErrors).Count
+    $questionCount = @($document.openQuestions).Count
+    $Run.Manifest.proposal = [ordered]@{
+        status           = $status
+        file             = 'proposal\proposal.json'
+        sha256           = [string]$written.sha256
+        files            = @($document.files).Count
+        changes          = @($document.changes).Count
+        openQuestions    = $questionCount
+        parseErrors      = $parseCount
+        validationErrors = $validationCount
+    }
+    Write-HarnessCliProposalSummary -Document $document
+
+    $reason = 'proposal ' + $status + ': ' + @($document.files).Count + ' files, ' + @($document.changes).Count + ' changes, ' + $questionCount + ' open questions, ' + $parseCount + ' parse errors, ' + $validationCount + ' validation errors'
+    $stageStatus = 'succeeded'
+    if ($status -ceq 'invalid') { $stageStatus = 'failed' }
+    Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_end' -Data @{ id = 'proposal-parse'; status = $stageStatus; exitCode = $null; outputPath = $null; verdict = $null; reason = $reason }
+    $stage = Find-HarnessCliStage -Run $Run -Id 'proposal-parse'
+
+    # The outcome table (OQ-510) and the fixed ERROR wording (review F-09): codes and
+    # counts only, never a path or other model text.
+    if ($status -ceq 'invalid') {
+        $category = 'validation_failed'
+        $first = $null
+        $firstLine = $null
+        if ($parseCount -gt 0) {
+            $category = 'invalid_output_format'
+            $first = [string]@($document.parseErrors)[0].code
+            $firstLine = @($document.parseErrors)[0].line
+        }
+        else { $first = [string]@($document.validationErrors)[0].code }
+        $message = 'proposal invalid with ' + $parseCount + ' parse errors and ' + $validationCount + ' validation errors; first: ' + $first
+        if ($null -ne $firstLine) { $message = $message + ' at line ' + [string][long]$firstLine }
+        $runError = New-HarnessCliError -Category $category -Message $message
+        $stage.error = $runError
+        Complete-HarnessCliSpecifyRun -Run $Run -Status 'failed' -ExitCode 1 -RunError $runError
+        return
+    }
+    if ($status -ceq 'needs_input') {
+        $runError = New-HarnessCliError -Category 'needs_human_input' -Message ('proposal needs_input with ' + $questionCount + ' open questions; the files are stored for review.')
+        Complete-HarnessCliSpecifyRun -Run $Run -Status 'needs_input' -ExitCode 3 -RunError $runError
+        return
+    }
+    Complete-HarnessCliSpecifyRun -Run $Run -Status 'succeeded' -ExitCode 0 -RunError $null
+}
+
+function Invoke-HarnessCliDevelopRun {
+    param(
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)]$Options,
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)][string]$TaskText,
+        [AllowNull()][string]$TaskFile = $null
+    )
+
+    $root = $Run.Root
+    $name = [string]$Options['Name']
+
+    # NFR-305 / O-14: the task text is written here and nowhere else by the CLI.
+    $inputs = Join-Path $Run.RunPath 'inputs'
+    [void][System.IO.Directory]::CreateDirectory($inputs)
+    $taskPath = Join-Path $inputs 'task.md'
+    [System.IO.File]::WriteAllText($taskPath, $TaskText, (New-Object System.Text.UTF8Encoding($false)))
+
+    $manifest = New-HarnessCliManifest -RunId $Run.RunId -Workflow 'develop' -HarnessRoot $root -TargetPath $Run.TargetPath -Warnings @($Run.Warnings)
+    $modelOverride = $null
+    $profileOverride = $null
+    if ($Options.Contains('Model')) { $modelOverride = [string]$Options['Model'] }
+    if ($Options.Contains('Profile')) { $profileOverride = [string]$Options['Profile'] }
+    $taskFileValue = $null
+    if (-not [string]::IsNullOrEmpty($TaskFile)) { $taskFileValue = $TaskFile }
+    $manifest.request = [ordered]@{
+        name         = $name
+        mode         = $null
+        maxRevisions = $null
+        taskSha256   = (Get-HarnessFileSha256 -Path $taskPath)
+        taskFile     = $taskFileValue
+        include      = @()
+        revision     = $null
+        overrides    = [ordered]@{ model = $modelOverride; profile = $profileOverride }
+        approval     = $null
+    }
+    $Run.Manifest = $manifest
+    $Run.Stages.Add((New-HarnessCliStage -Id 'approval-check' -Kind 'deterministic'))
+    if ($Options.Contains('Include')) {
+        $manifest.request.include = @(Get-HarnessCliIncludeEntries -Include ([string]$Options['Include']))
+        $Run.Stages.Add((New-HarnessCliStage -Id 'scan' -Kind 'deterministic'))
+        $Run.Stages.Add((New-HarnessCliStage -Id 'context' -Kind 'deterministic'))
+    }
+    $Run.Stages.Add((New-HarnessCliStage -Id 'develop-generate' -Kind 'agent' -Agent 'developer'))
+    $Run.Stages.Add((New-HarnessCliStage -Id 'proposal-parse' -Kind 'deterministic'))
+    Add-HarnessCliConcurrentWarning -Run $Run -Manifest $manifest
+    Save-HarnessCliRun -Run $Run
+
+    # OQ-514: the artifact lock of the name, so approve -Overwrite cannot change the spec
+    # under this run.
+    $Run.ArtifactLock = Enter-HarnessArtifactLock -TargetPath $Run.TargetPath -Name $name
+    if (-not $Run.ArtifactLock.Acquired) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'artifact_in_use' -Message (Get-HarnessArtifactLockMessage -State $Run.ArtifactLock -Name $name)
+        return
+    }
+
+    # Checked before the first stage (FR-308): the registry, the resolution of the
+    # developer agent (an unknown -Profile included), its agent file.
+    $registry = $null
+    $execution = $null
+    try {
+        $registry = Get-HarnessCliRegistry -HarnessRoot $root
+        $resolveArguments = @{ Agent = 'developer'; Registry = $registry }
+        if ($null -ne $modelOverride) { $resolveArguments.Model = $modelOverride }
+        if ($null -ne $profileOverride) { $resolveArguments.Profile = $profileOverride }
+        $execution = Resolve-HarnessExecution @resolveArguments
+    }
+    catch {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'registry_invalid' -Message (Get-HarnessCliTokenText -Message ([string]$_.Exception.Message) -Token 'registry_invalid')
+        return
+    }
+    if (-not [System.IO.File]::Exists((Join-Path (Join-Path (Join-Path $root '.ai') 'agents') 'developer.md'))) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'agent_not_found' -Message 'The agent file .ai\agents\developer.md does not exist.'
+        return
+    }
+
+    # approval-check (FR-505): missing, invalid, stale or unbound is needs_input, exit 3.
+    Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_begin' -Data @{ id = 'approval-check'; kind = 'deterministic'; agent = $null; attempt = 1 }
+    $approval = Test-HarnessCliApproval -HarnessRoot $root -TargetPath $Run.TargetPath -Name $name
+    if (-not $approval.ok) {
+        Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_end' -Data @{ id = 'approval-check'; status = 'failed'; exitCode = $null; outputPath = $null; verdict = $null; reason = $approval.message }
+        $runError = New-HarnessCliError -Category 'needs_human_input' -Message $approval.message
+        (Find-HarnessCliStage -Run $Run -Id 'approval-check').error = $runError
+        Complete-HarnessCliSpecifyRun -Run $Run -Status 'needs_input' -ExitCode 3 -RunError $runError
+        return
+    }
+    $specCopy = Join-Path $inputs 'spec.md'
+    [System.IO.File]::WriteAllBytes($specCopy, [byte[]]$approval.specBytes)
+    $revision = [int]$approval.record.revision
+    $manifest.request.revision = $revision
+    $manifest.request.mode = [string]$approval.record.mode
+    $manifest.request.approval = [ordered]@{
+        file         = $approval.recordRelative
+        sha256       = $approval.recordSha256
+        specFile     = $approval.specRelative
+        specRevision = $revision
+        specSha256   = $approval.specSha256
+        mode         = [string]$approval.record.mode
+    }
+    if (Test-HarnessCliNewerRevision -TargetPath $Run.TargetPath -Name $name -Revision $revision) { Add-HarnessCliStageWarning -Stage $Run.Current -Codes @('newer_revision_exists') }
+    Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_end' -Data @{ id = 'approval-check'; status = 'succeeded'; exitCode = $null; outputPath = $null; verdict = $null; reason = ('revision ' + $revision + ' approved; hash and binding checked') }
+
+    # FR-313: with -Include the scan and context stages, exactly as specify.
+    if ($Options.Contains('Include')) {
+        $includeOutcome = @{}
+        Invoke-HarnessCliIncludeStages -Run $Run -Context $Context -Include ([string]$Options['Include']) -Outcome $includeOutcome
+        if (-not $includeOutcome.ok) { return }
+    }
+    if (-not (Initialize-HarnessCliRunContext -Run $Run -Context $Context)) { return }
+
+    # FR-506 (F-06): the per-part breakdown, recorded on the stage when it begins.
+    $contextArgument = $null
+    if (-not [string]::IsNullOrEmpty([string]$Run.ContextFile)) { $contextArgument = [string]$Run.ContextFile }
+    $Run.StageBudget = @{ 'develop-generate' = (Get-HarnessCliDevelopBudget -HarnessRoot $root -Registry $registry -Execution $execution -TaskText $TaskText -SpecFile $specCopy -ContextFile $contextArgument) }
+
+    $proposalDirectory = Join-Path $Run.RunPath 'proposal'
+    [void][System.IO.Directory]::CreateDirectory($proposalDirectory)
+    $hook = { param($EventName, $Data) Invoke-HarnessCliSpecifyEvent -Run $harnessSpecifyRun -EventName $EventName -Data $Data }
+    $result = @{}
+    $workflowArguments = @{
+        DeveloperScript = [string]$Context.StageScripts['developer']
+        SpecFile        = $specCopy
+        OutputFile      = (Join-Path $proposalDirectory 'raw.md')
+        Task            = $TaskText
+        Hook            = $hook
+        Result          = $result
+    }
+    if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
+    if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
+    if ($null -ne $contextArgument) { $workflowArguments.ContextFile = $contextArgument }
+    Invoke-DevelopWorkflow @workflowArguments
+    if (([string]$result.outcome) -cne 'passed') {
+        Complete-HarnessCliWorkflowOutcome -Run $Run -Result $result
+        return
+    }
+
+    Invoke-HarnessCliProposalParse -Run $Run -Approval $approval -Execution $execution -Name $name
+}
+
+# The handler of approve and develop: the protocol of specify (RUN_ID first, ERROR then
+# MANIFEST last, AI_HARNESS_RUN_ID set and restored, the lock released in the finally).
+function Invoke-HarnessCliPhase5Command {
+    param($Command, $Options, $Context)
+
+    $root = [string]$Context.HarnessRoot
+    $targetPath = [string]$Options['TargetPath']
+
+    # Before the claim: one ERROR line, exit 2, nothing written (FR-308, FR-505).
+    $unsafe = $null
+    if ($Command -ceq 'approve') { $unsafe = Test-HarnessCliApprovalDirectory -TargetPath $targetPath }
+    else { $unsafe = Test-HarnessCliArtifactDirectory -TargetPath $targetPath }
+    if ($null -ne $unsafe) {
+        Write-HarnessCliError -Token 'invalid_arguments' -Text $unsafe
+        $Context.ExitCode = 2
+        return
+    }
+    $taskFile = $null
+    $taskText = $null
+    if ($Command -ceq 'develop') {
+        if ($Options.Contains('TaskFile')) {
+            $taskFile = [string]$Options['TaskFile']
+            try { $taskText = Read-HarnessTextFile -Path $taskFile }
+            catch { Write-HarnessCliError -Token 'invalid_arguments' -Text '-TaskFile cannot be read.'; $Context.ExitCode = 2; return }
+            if ([string]::IsNullOrWhiteSpace($taskText)) { Write-HarnessCliError -Token 'invalid_arguments' -Text '-TaskFile is empty.'; $Context.ExitCode = 2; return }
+        }
+        else { $taskText = [string]$Options['Task'] }
+    }
+
+    $runIdArgument = $null
+    if ($Options.Contains('RunId')) { $runIdArgument = [string]$Options['RunId'] }
+    $previousRunId = $env:AI_HARNESS_RUN_ID
+    $claim = $null
+    try { $claim = New-HarnessRunClaim -HarnessRoot $root -RunId $runIdArgument -EnvRunId $previousRunId }
+    catch {
+        $message = [string]$_.Exception.Message
+        if ($message.StartsWith('invalid_arguments:', [System.StringComparison]::Ordinal)) { Write-HarnessCliError -Token 'invalid_arguments' -Text (Get-HarnessCliTokenText -Message $message -Token 'invalid_arguments') }
+        else { Write-HarnessCliError -Token 'internal_error' -Text (Get-HarnessCliTokenText -Message $message -Token 'internal_error') }
+        $Context.ExitCode = 2
+        return
+    }
+    Write-Output ('RUN_ID: ' + $claim.RunId)
+
+    # The same variable name as the specify handler: the workflow hooks read it through
+    # the call stack.
+    $harnessSpecifyRun = @{
+        Root             = $root
+        RunId            = [string]$claim.RunId
+        RunPath          = [string]$claim.RunPath
+        ManifestPath     = [string]$claim.ManifestPath
+        TargetPath       = $targetPath
+        SpecDirectory    = (Get-HarnessCliSpecDirectory -TargetPath $targetPath)
+        Warnings         = @($claim.Warnings)
+        Manifest         = $null
+        Stages           = (New-Object 'System.Collections.Generic.List[object]')
+        Replaced         = (New-Object 'System.Collections.Generic.List[object]')
+        Extra            = (New-Object 'System.Collections.Generic.List[object]')
+        StageBudget      = $null
+        Current          = $null
+        CurrentTelemetry = $null
+        Clock            = $null
+        ExternalHook     = $Context.Hook
+        ExitCode         = 2
+        Error            = $null
+        ArtifactLock     = $null
+        ContextFile      = $null
+        ContextSha256    = $null
+    }
+    try {
+        # FR-304: the stages see the run id; telemetry run_id equals the manifest runId.
+        $env:AI_HARNESS_RUN_ID = $claim.RunId
+        if ($Command -ceq 'approve') { Invoke-HarnessCliApproveRun -Run $harnessSpecifyRun -Options $Options -Context $Context }
+        else { Invoke-HarnessCliDevelopRun -Run $harnessSpecifyRun -Options $Options -Context $Context -TaskText $taskText -TaskFile $taskFile }
+    }
+    catch {
+        $internal = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message)
+        $harnessSpecifyRun.ExitCode = 2
+        $harnessSpecifyRun.Error = $internal
+        try { Complete-HarnessCliInternalError -Run $harnessSpecifyRun -Workflow $Command -RunError $internal }
+        catch { $harnessSpecifyRun.Error = New-HarnessCliError -Category 'internal_error' -Message ([string]$_.Exception.Message) }
+    }
+    finally {
+        $env:AI_HARNESS_RUN_ID = $previousRunId
+        Exit-HarnessArtifactLock -State $harnessSpecifyRun.ArtifactLock
+    }
+
+    if ($harnessSpecifyRun.ExitCode -ne 0) {
+        $category = 'internal_error'
+        $text = 'The run failed.'
+        if ($null -ne $harnessSpecifyRun.Error) { $category = [string]$harnessSpecifyRun.Error.category; $text = [string]$harnessSpecifyRun.Error.message }
+        Write-HarnessCliError -Token $category -Text $text
+    }
+    Write-Output ('MANIFEST: ' + $claim.ManifestPath)
+    $Context.ExitCode = [int]$harnessSpecifyRun.ExitCode
+}
+
+function Invoke-HarnessCommandApprove { param($Command, $Options, $Context) Invoke-HarnessCliPhase5Command -Command $Command -Options $Options -Context $Context }
+function Invoke-HarnessCommandDevelop { param($Command, $Options, $Context) Invoke-HarnessCliPhase5Command -Command $Command -Options $Options -Context $Context }
+
+# ---------------------------------------------------------------------------
 # The entry point
 # ---------------------------------------------------------------------------
 
@@ -2633,6 +3381,7 @@ function Resolve-HarnessCliStageScripts {
         reviser   = (Join-Path $scripts 'revise-spec.ps1')
         scan      = (Join-Path $scripts 'scan-repository.ps1')
         context   = (Join-Path $scripts 'build-context.ps1')
+        developer = (Join-Path $scripts 'propose-change.ps1')
     }
     if ($null -ne $StageScripts) {
         if (-not ($StageScripts -is [System.Collections.IDictionary])) { throw 'invalid_arguments: -StageScripts must be a dictionary.' }

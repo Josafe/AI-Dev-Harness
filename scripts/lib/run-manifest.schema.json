@@ -71,7 +71,35 @@
             "model": { "type": ["string", "null"] },
             "profile": { "type": ["string", "null"] }
           }
+        },
+        "approval": {
+          "$comment": "Phase 5 (FR-503, FR-505), optional: the approval record approve wrote, or the one develop checked.",
+          "type": ["object", "null"],
+          "required": ["file", "sha256", "specFile", "specRevision", "specSha256", "mode"],
+          "properties": {
+            "file": { "type": "string" },
+            "sha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" },
+            "specFile": { "type": "string" },
+            "specRevision": { "type": "integer", "minimum": 0 },
+            "specSha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" },
+            "mode": { "type": "string", "enum": ["requirements", "baseline", "documentation"] }
+          }
         }
+      }
+    },
+    "proposal": {
+      "$comment": "Phase 5 (FR-503), optional: counts of the proposal of a develop run; the proposal itself is runs/<id>/proposal/proposal.json.",
+      "type": ["object", "null"],
+      "required": ["status", "file", "sha256", "files", "changes", "openQuestions", "parseErrors", "validationErrors"],
+      "properties": {
+        "status": { "type": "string", "enum": ["valid", "invalid", "needs_input"] },
+        "file": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" },
+        "files": { "type": "integer", "minimum": 0 },
+        "changes": { "type": "integer", "minimum": 0 },
+        "openQuestions": { "type": "integer", "minimum": 0 },
+        "parseErrors": { "type": "integer", "minimum": 0 },
+        "validationErrors": { "type": "integer", "minimum": 0 }
       }
     },
     "context": {
@@ -124,7 +152,24 @@
             "properties": {
               "contextWindow": { "type": ["integer", "null"], "minimum": 0 },
               "estimatedPromptTokens": { "type": ["integer", "null"], "minimum": 0 },
-              "withinBudget": { "type": ["boolean", "null"] }
+              "withinBudget": { "type": ["boolean", "null"] },
+              "estTokens": { "type": ["integer", "null"], "minimum": 0 },
+              "reservedOutputTokens": { "type": ["integer", "null"], "minimum": 0 },
+              "margin": { "type": ["integer", "null"], "minimum": 0 },
+              "available": { "type": ["integer", "null"] },
+              "parts": {
+                "$comment": "Phase 5 (FR-506, review F-06), optional: the per-part estimate the CLI computed before the develop-generate call.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "chars", "estTokens"],
+                  "properties": {
+                    "name": { "type": "string", "enum": ["template", "project-instructions", "agent-contract", "agent-role", "approved-specification", "repository-context", "task"] },
+                    "chars": { "type": "integer", "minimum": 0 },
+                    "estTokens": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
             }
           },
           "callId": { "type": ["string", "null"] },

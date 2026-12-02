@@ -1026,3 +1026,140 @@ function Invoke-ReviseWorkflow {
             -ErrorRecord $_ -ErrorSource "workflow"
     }
 }
+
+# ---------------------------------------------------------------------------
+# The stages of 'harness approve' and 'harness develop' (Phase 5 package C; FR-503,
+# FR-505, FR-506, D-514). Same stage contract, hook and -Result keys as above. The
+# deterministic stages after them (approval-write, approval-check, proposal-parse) run
+# in lib\cli.ps1.
+# ---------------------------------------------------------------------------
+
+# FR-505: the structural validation of the revision 'harness approve' approves (stage
+# spec-validate). Exit 0 passes; exit 1 is validation_failed (CLI exit 1); exit 3 is
+# needs_human_input (outcome needs_input, CLI exit 3); another code or a throw is
+# stage_failed (exit 2). -Mode is passed as 'harness validate' passes it. Never calls exit.
+function Invoke-ApproveValidateWorkflow {
+    param(
+        [Parameter(Mandatory = $true)][string]$ValidatorScript,
+        [Parameter(Mandatory = $true)][string]$SpecFile,
+        [Parameter(Mandatory = $true)][string]$Mode,
+        [scriptblock]$Hook,
+        [Parameter(Mandatory = $true)][hashtable]$Result
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    Set-HarnessWorkflowResult -Result $Result -Outcome "failed" -Category "internal_error" `
+        -LegacyExitCode 2 -CliExitCode 2 -Message "The workflow did not finish."
+    $Result.specFile = $SpecFile
+    $Result.reviewFile = $null
+    $Result.revisions = 0
+
+    try {
+        if (-not (Test-Path -LiteralPath $ValidatorScript)) { throw "Specification validator not found: $ValidatorScript" }
+
+        $state = @{}
+        Invoke-HarnessStage -Id "spec-validate" -Kind "deterministic" -Script $ValidatorScript `
+            -Arguments @{ SpecFile = $SpecFile; Mode = $Mode } -Hook $Hook -State $state
+        if (Test-HarnessStageAborted -State $state -Result $Result -Hook $Hook) { return }
+        $validatorExitCode = Get-HarnessStageExitCode $state.exitCode
+
+        if ($validatorExitCode -eq 1) {
+            Stop-HarnessWorkflowStage -State $state -Result $Result -Outcome "failed" -Category "validation_failed" `
+                -LegacyExitCode 1 -CliExitCode 1 -Hook $Hook `
+                -Message "Stage 'spec-validate' failed structural validation (exit code 1); nothing was approved."
+            return
+        }
+        if ($validatorExitCode -eq 3) {
+            Stop-HarnessWorkflowStage -State $state -Result $Result -Outcome "needs_input" -Category "needs_human_input" `
+                -LegacyExitCode 3 -CliExitCode 3 -Hook $Hook `
+                -Message "Stage 'spec-validate' needs human input (exit code 3); nothing was approved."
+            return
+        }
+        if ($validatorExitCode -ne 0) {
+            Stop-HarnessWorkflowStage -State $state -Result $Result -Outcome "failed" -Category "stage_failed" `
+                -LegacyExitCode 2 -CliExitCode 2 -Hook $Hook `
+                -Message "Stage 'spec-validate' failed with exit code $(Format-HarnessExitCode $validatorExitCode)."
+            return
+        }
+        Complete-HarnessStage -State $state -Status "succeeded" -Hook $Hook
+        if (Test-HarnessStageAborted -State $state -Result $Result) { return }
+        Set-HarnessWorkflowResult -Result $Result -Outcome "passed" -Stage "spec-validate" -LegacyExitCode 0 -CliExitCode 0
+    }
+    catch {
+        Set-HarnessWorkflowResult -Result $Result -Outcome "failed" -Category "internal_error" -Stage $Result.stage `
+            -LegacyExitCode 2 -CliExitCode 2 -Message "The workflow failed outside a stage." `
+            -ErrorRecord $_ -ErrorSource "workflow"
+    }
+}
+
+# FR-506: the developer call (stage develop-generate, agent developer) through the stage
+# script propose-change.ps1 (D-514), which writes the raw answer to -OutputFile. Exit 0
+# with a non-empty -OutputFile passes; any other exit code, a throw or a missing or empty
+# output is stage_failed (exit 2; the CLI maps the engine category of the telemetry
+# record, FR-307). -ContextFile, -Model and -Profile are passed only when bound. The
+# answer is never read or printed here (NFR-503). Never calls exit.
+function Invoke-DevelopWorkflow {
+    param(
+        [Parameter(Mandatory = $true)][string]$DeveloperScript,
+        [Parameter(Mandatory = $true)][string]$SpecFile,
+        [Parameter(Mandatory = $true)][string]$OutputFile,
+        [Parameter(Mandatory = $true)][string]$Task,
+        [string]$Model,
+        [string]$Profile,
+        [string]$ContextFile,
+        [scriptblock]$Hook,
+        [Parameter(Mandatory = $true)][hashtable]$Result
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    Set-HarnessWorkflowResult -Result $Result -Outcome "failed" -Category "internal_error" `
+        -LegacyExitCode 2 -CliExitCode 2 -Message "The workflow did not finish."
+    $Result.specFile = $SpecFile
+    $Result.reviewFile = $null
+    $Result.revisions = 0
+
+    try {
+        if ($PSBoundParameters.ContainsKey("Model") -and $PSBoundParameters.ContainsKey("Profile")) {
+            $message = "-Model and -Profile cannot be used together."
+            Set-HarnessWorkflowResult -Result $Result -Outcome "failed" -Category "invalid_arguments" `
+                -LegacyExitCode 2 -CliExitCode 2 -Message $message `
+                -ErrorRecord (New-HarnessWorkflowErrorRecord $message) -ErrorSource "workflow"
+            return
+        }
+        if (-not (Test-Path -LiteralPath $DeveloperScript)) { throw "Developer stage script not found: $DeveloperScript" }
+
+        $stageArgs = @{ SpecFile = $SpecFile; OutputFile = $OutputFile; Task = $Task }
+        if ($PSBoundParameters.ContainsKey("ContextFile")) { $stageArgs.ContextFile = $ContextFile }
+        if ($PSBoundParameters.ContainsKey("Model")) { $stageArgs.Model = $Model }
+        if ($PSBoundParameters.ContainsKey("Profile")) { $stageArgs.Profile = $Profile }
+
+        $state = @{}
+        Invoke-HarnessStage -Id "develop-generate" -Kind "agent" -Agent "developer" `
+            -Script $DeveloperScript -Arguments $stageArgs -Hook $Hook -State $state
+        if (Test-HarnessStageAborted -State $state -Result $Result -OutputPath $OutputFile -Hook $Hook) { return }
+        $developerExitCode = Get-HarnessStageExitCode $state.exitCode
+
+        if ($developerExitCode -ne 0) {
+            Stop-HarnessWorkflowStage -State $state -Result $Result -Outcome "failed" -Category "stage_failed" `
+                -LegacyExitCode 2 -CliExitCode 2 -OutputPath $OutputFile -Hook $Hook `
+                -Message "Stage 'develop-generate' failed with exit code $(Format-HarnessExitCode $developerExitCode)."
+            return
+        }
+        if (-not (Test-HarnessStageOutput $OutputFile)) {
+            Stop-HarnessWorkflowStage -State $state -Result $Result -Outcome "failed" -Category "stage_failed" `
+                -LegacyExitCode 2 -CliExitCode 2 -OutputPath $OutputFile -Hook $Hook `
+                -Message "Stage 'develop-generate' failed: exit code 0, output file missing or empty."
+            return
+        }
+        Complete-HarnessStage -State $state -Status "succeeded" -OutputPath $OutputFile -Hook $Hook
+        if (Test-HarnessStageAborted -State $state -Result $Result) { return }
+        Set-HarnessWorkflowResult -Result $Result -Outcome "passed" -Stage "develop-generate" -LegacyExitCode 0 -CliExitCode 0
+    }
+    catch {
+        Set-HarnessWorkflowResult -Result $Result -Outcome "failed" -Category "internal_error" -Stage $Result.stage `
+            -LegacyExitCode 2 -CliExitCode 2 -Message "The workflow failed outside a stage." `
+            -ErrorRecord $_ -ErrorSource "workflow"
+    }
+}

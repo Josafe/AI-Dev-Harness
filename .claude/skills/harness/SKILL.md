@@ -37,6 +37,8 @@ Run every harness command with the Bash tool when it is available: the allow rul
 
 The shell must stay in the harness root: never change the shell's directory before a harness command, because a target with its own `scripts/harness.ps1` would then run its code. Pass the target only as `-TargetPath "{absolute target path}"`. Placeholders below are in braces.
 
+In Bash, quote the target and use forward slashes, as in `-TargetPath "<drive>:/path/to/target"`: an unquoted backslash path loses its backslashes and the run stops with exit 2 `invalid_arguments`.
+
 ## Steps
 
 1. **Clarify.** Establish four things: the task text, the mode (`requirements`, `baseline` or `documentation`), the absolute target path, and the spec name (README "Unified CLI", value rules). Ask when one is missing or ambiguous; never invent a requirement.

@@ -335,7 +335,7 @@ $expectedAllowCommands = @(
 $expectedAskCommands = @(
     "$canon specify *", "$canon review *", "$canon revise *", "$canon scan *", "$canon context *",
     "$canon architecture *", "$canon plan *", "$canon qa *", "$canon code-review *", "$canon develop *",
-    "git push", "git push *"
+    "$canon approve *", "git push", "git push *"
 )
 $expectedDenyPatterns = @(
     ".env*", "*.pem", "*.key", ".credentials.json", "*.p12", "*.pfx", "*.ppk", "id_rsa*", "id_ed25519*",
@@ -351,6 +351,8 @@ foreach ($p in $expectedDenyPatterns) { $expectedDeny += "Read(**/$p)" }
 foreach ($p in $expectedDenyPatterns) { $expectedDeny += "Read(//**/$p)" }   # CC-12: reaches a target outside the cwd
 $expectedDeny += "Edit(/runs/**)"
 $expectedDeny += "Edit(/logs/**)"
+$expectedDeny += "Edit(**/.ai-harness/approvals/**)"
+$expectedDeny += "Edit(//**/.ai-harness/approvals/**)"
 
 # Sample commands: the text after "<canon> " (or a whole command when Whole is set) and the
 # expected decision. They are decided for both tools, with the same result.
@@ -379,6 +381,7 @@ $commandSamples = @(
     @{ Cmd = "qa -TargetPath x"; Want = "ask" },
     @{ Cmd = "code-review -TargetPath x"; Want = "ask" },
     @{ Cmd = "develop -TargetPath x"; Want = "ask" },
+    @{ Cmd = "approve -TargetPath x -Name n -Revision 0 -ApprovedBy h"; Want = "ask" },
     @{ Cmd = "specify -TargetPath x -Name n -Task t > out.txt"; Want = "ask" },
     @{ Cmd = "status -RunId x > out.txt"; Want = "none" },
     @{ Cmd = "status -RunId x >> out.txt"; Want = "none" },
@@ -415,6 +418,9 @@ $editSamples = @(
     @{ Path = "runs/x/manifest.json"; Want = "deny" },
     @{ Path = "logs/model-calls.jsonl"; Want = "deny" },
     @{ Path = ".env"; Want = "deny" },
+    @{ Path = ".ai-harness/approvals/x.approval.json"; Want = "deny" },
+    @{ Path = "D:\other\target\.ai-harness\approvals\x.approval.json"; Want = "deny" },
+    @{ Path = ".ai-harness/specs/x.md"; Want = "none" },
     @{ Path = "specs/a.md"; Want = "none" },
     @{ Path = "docs/runs/x.md"; Want = "none" },
     @{ Path = "scripts/logs/x.txt"; Want = "none" }
@@ -527,9 +533,20 @@ function Get-ClaudeMdFindings {
 
     & $need ((Remove-CodeFromMarkdown $Text) -match '(?m)^@AGENTS\.md[ \t]*$') "a line @AGENTS.md outside any code span or fence"
     & $need ($Text.Contains("powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1")) "the canonical invocation"
-    foreach ($w in @("RUN_ID:", "ERROR:", "MANIFEST:", "status -RunId", ".ai-harness", "runs", "[UNTRUSTED DRAFT]", "/harness", "harness-reviewer")) {
+    foreach ($w in @("RUN_ID:", "ERROR:", "MANIFEST:", "status -RunId", ".ai-harness", "runs", "[UNTRUSTED DRAFT]", "/harness", "harness-reviewer",
+            "develop", "approve", "Phase 6", "Phases 4 and 5 apply nothing", ".ai-harness\approvals")) {
         & $need ($Text.Contains($w)) "the text '$w'"
     }
+    # FR-508: develop and approve are workflow commands; the unsupported list keeps four.
+    $unsupportedLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Unsupported \(exit 4\)' } | Select-Object -First 1)
+    if ($unsupportedLine.Count -eq 0) { $found.Add("CLAUDE.md lacks: a line 'Unsupported (exit 4)'") }
+    else {
+        foreach ($c in @("architecture", "plan", "qa", "code-review")) { & $need (([string]$unsupportedLine[0]).Contains("``$c``")) "the unsupported command '$c'" }
+        foreach ($c in @("develop", "approve")) { & $need (-not ([string]$unsupportedLine[0]).Contains("``$c``")) "no '$c' on the unsupported line (FR-508)" }
+    }
+    $workflowLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Workflow commands' } | Select-Object -First 1)
+    if ($workflowLine.Count -eq 0) { $found.Add("CLAUDE.md lacks: a line 'Workflow commands'") }
+    else { foreach ($c in @("develop", "approve")) { & $need (([string]$workflowLine[0]).Contains("``$c``")) "'$c' among the workflow commands (FR-508)" } }
     $codeLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Exit codes' } | Select-Object -First 1)
     if ($codeLine.Count -eq 0) { $found.Add("CLAUDE.md lacks: a line 'Exit codes'") }
     else {
@@ -658,7 +675,8 @@ function Get-AgentBodyFindings {
     $found = New-Object 'System.Collections.Generic.List[string]'
     $body = Get-FrontmatterBody $Text
     foreach ($w in @("REVIEW: PASS", "REVIEW: FAIL", "REVIEW: INCONCLUSIVE", "blocking", "major", "minor", "untrusted", "not verification",
-            "I ran no command; this review is an opinion, not verification.")) {
+            "I ran no command; this review is an opinion, not verification.",
+            "## Proposal checklist", "proposal.json", "placeholder", "secret", "No claim of execution", "Open questions")) {
         if (-not $body.Contains($w)) { $found.Add("subagent body lacks '$w'") }
     }
     $sentences = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
@@ -683,7 +701,7 @@ function Get-AgentBodyFindings {
 
 $expectedStepTitles = @("Clarify", "Select context", "Run", "Read the manifest", "Review", "Report", "Verify", "Ask")
 $readOnlyCommands = @("status", "list", "stages", "config", "validate", "doctor")
-$askCommands = @("specify", "review", "revise", "scan", "context", "architecture", "plan", "qa", "code-review", "develop")
+$askCommands = @("specify", "review", "revise", "scan", "context", "architecture", "plan", "qa", "code-review", "develop", "approve")
 
 # AC-407 for the skill body (FR-402, FR-407). Every "powershell.exe ..." in the skill uses the
 # canonical form; each read-only command line gets allow from the AC-405 matcher and each
@@ -700,8 +718,17 @@ function Get-SkillBodyFindings {
         if (-not $steps[$i].StartsWith($want, [System.StringComparison]::Ordinal)) { $found.Add("skill step $($i + 1) does not start with [$want]: [$($steps[$i])]") }
     }
 
-    foreach ($w in @("-RunId", "run_in_background", "harness-reviewer", "[UNTRUSTED DRAFT]", "[CHECKED:", "harness root", '$ARGUMENTS')) {
+    foreach ($w in @("-RunId", "run_in_background", "harness-reviewer", "[UNTRUSTED DRAFT]", "[CHECKED:", "harness root", '$ARGUMENTS',
+            "develop", "approve", "proposal.json", "Phase 6", "approval.json")) {
         if (-not $body.Contains($w)) { $found.Add("skill lacks the text '$w'") }
+    }
+    # FR-508: develop is no longer an unsupported command, and runs in the background.
+    $sentences0 = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
+    if (@($sentences0 | Where-Object { $_ -match 'exit 4' -and $_ -match '`develop`' }).Count -gt 0) {
+        $found.Add("skill still lists develop among the unsupported commands (FR-508)")
+    }
+    if (@($sentences0 | Where-Object { $_ -match 'run_in_background' -and $_ -match '`develop`' }).Count -eq 0) {
+        $found.Add("skill does not run develop with run_in_background (FR-508)")
     }
     $sentences = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
     if (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'directory' }).Count -eq 0) { $found.Add("skill lacks one sentence with 'harness root' and 'directory' (F-01)") }
@@ -929,8 +956,8 @@ Test-Case "AC-405 the structure: only FR-404 keys, allow, ask and deny equal the
     Assert-True "settings.json was parsed" ($null -ne $settings)
     Assert-NoFindings "structure" (Get-SettingsFindings $settings)
     Assert-Equal "allow count" 20 @($settings.permissions.allow).Count
-    Assert-Equal "ask count" 24 @($settings.permissions.ask).Count
-    Assert-Equal "deny count" 34 @($settings.permissions.deny).Count
+    Assert-Equal "ask count" 26 @($settings.permissions.ask).Count
+    Assert-Equal "deny count" 36 @($settings.permissions.deny).Count
 }
 
 Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 'specify *' fails it too (both tools)" {

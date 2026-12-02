@@ -81,7 +81,9 @@ An option is `-Name value` (the next element, whatever it starts with). `-Json`,
 | `stages` | none | `-Json` | Lists the commands and stages, with `supported`, the agent and a reason. |
 | `config` | none | `-Agent -Model -Profile -Json` | Prints the resolved model settings of every agent file; sends no request. |
 | `doctor` | none | `-Json -LoadCheck` | Checks the registry, the Ollama server and the installed models; prints free VRAM and `ollama ps` when available. |
-| `architecture`, `plan`, `qa`, `code-review`, `develop` | none | `-TargetPath -RunId` | Unsupported: no local agent implements them (exit 4). |
+| `approve` | `-TargetPath -Name -Revision -ApprovedBy` | `-Mode -RunId -Overwrite` | Records the human approval of one revision of a spec: `<target>\.ai-harness\approvals\<Name>.approval.json`. |
+| `develop` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Include -Model -Profile -RunId` | Asks the `developer` agent for a proposal for the approved spec; writes it under `runs\<id>\proposal\` only. See "Developer proposals". |
+| `architecture`, `plan`, `qa`, `code-review` | none | `-TargetPath -RunId` | Unsupported: no local agent implements them (exit 4). |
 
 Value rules:
 
@@ -103,7 +105,7 @@ Value rules:
 
 `manifest.exitCode` equals the process exit code. A failure has one category in `error.category`: `invalid_arguments`, `registry_invalid`, `agent_not_found`, `ollama_unreachable`, `model_not_installed`, `model_load_failed`, `context_budget_exceeded`, `context_invalid`, `timeout`, `http_error`, `empty_output`, `invalid_output_format`, `validation_failed`, `review_failed`, `max_revisions_reached`, `needs_human_input`, `unsupported_stage`, `artifact_exists`, `artifact_in_use`, `stage_failed` or `internal_error`.
 
-A command that makes a run (`specify`, `review`, `revise`, `scan`, `context` and the five unsupported commands) prints:
+A command that makes a run (`specify`, `review`, `revise`, `scan`, `context`, `approve`, `develop` and the four unsupported commands) prints:
 
 * `RUN_ID: <id>` as its first line, once the arguments are valid and the run directory is claimed;
 * `ERROR: <category>: <text>` just before the last line, only when the exit code is not 0;
@@ -138,7 +140,7 @@ A failure before the claim (a bad argument, a taken `-RunId`) prints only the `E
 
 ### Concurrent runs and the artifact lock
 
-* `specify`, `review` and `revise` take a lock on the specification name in the target (a named mutex derived from the resolved target path and the name, so relative, absolute, trailing-backslash and 8.3 spellings give the same lock). If another run holds it, the command exits 2 with `artifact_in_use` and touches nothing. The lock is released when the process ends, also when it is killed. `scan`, `context` and the read-only commands take no lock.
+* `specify`, `review`, `revise`, `approve` and `develop` take a lock on the specification name in the target (a named mutex derived from the resolved target path and the name, so relative, absolute, trailing-backslash and 8.3 spellings give the same lock). If another run holds it, the command exits 2 with `artifact_in_use` and touches nothing. The lock is released when the process ends, also when it is killed. `scan`, `context` and the read-only commands take no lock.
 * When a run starts while another run recorded as `running`, with a live process and the same Ollama URL, exists (the 50 newest run folders are checked), the new run records the warning `concurrent_run_detected`. Nothing is queued or refused.
 * The telemetry files are appended under a named mutex, so concurrent runs do not interleave records.
 
@@ -150,6 +152,16 @@ A failure before the claim (a bad argument, a taken `-RunId`) prints only the `E
 * The rules of `build-context.ps1` decide: no absolute, drive-qualified or rooted path, no `..`, no duplicates, only files that the scan lists, no sensitive names (such as `.env` or `.pem`), only the allowed extensions, no reparse points, at most 24000 characters in total and 20000 bytes per file. Any rejection is `context_invalid` (exit 2) and no model is called.
 * The scan leaves out a top-level `.ai-harness\` folder (a folder of that name deeper in the tree is still scanned). A target that equals or contains the harness root is refused, so `runs\` is never scanned.
 * Without `-Include` no context stage runs and the prompts are the ones of the legacy scripts.
+
+### Developer proposals
+
+`develop` turns an approved specification into a proposal: the answer of the `developer` agent, parsed and checked, never applied (applying is Phase 6). It is an untrusted draft.
+
+1. A human approves one revision: `approve -TargetPath <t> -Name <n> -Revision <N> -ApprovedBy <label>`. This writes the approval record (the SHA-256 of that revision file) and needs `validate-spec.ps1` to pass; an existing record is `artifact_exists` unless `-Overwrite`.
+2. `develop -TargetPath <t> -Name <n> -Task <text>` first checks the record (`approval-check`): it exists, matches the file's current hash and was written by an `approve` run of this harness. A missing, stale or unbound record is `needs_human_input` (exit 3) before any model call. Then it runs `develop-generate` (the agent; the request is refused before sending when the prompt does not fit the context window) and `proposal-parse`.
+3. Outcome of `proposal-parse`: parse errors exit 1 (`invalid_output_format`); validation errors exit 1 (`validation_failed`); open questions exit 3 (`needs_human_input`); otherwise exit 0.
+
+The proposal is in `runs\<id>\proposal\`: `raw.md` (the answer), `proposal.json` (status `valid`, `invalid` or `needs_input`, the files with content and SHA-256, changes, assumptions, risks, open questions, suggested verification, errors) and `files\NN.txt` (one file per proposed file). `develop` writes nothing in the target, and nothing in this folder is run: suggested verification is stored as text with `executed: false`. A proposal has at most 5 files; a path outside the target, a protected tooling path (such as `.claude` or `AGENTS.md`), a placeholder line or a stale file is a validation error.
 
 ### Retention of `runs\`
 
@@ -173,7 +185,7 @@ Four files configure it:
 The files are active only in a session that starts in the harness root (or a worktree of it). The target is added as a directory and reaches the CLI as `-TargetPath <absolute path>`. Do not start in the target and add the harness: the harness settings and `CLAUDE.md` would not load.
 
 * **CLI:** run `claude --add-dir <target>` in the harness root. Claude Code then loads the target's skills and subagents (untrusted; the skill lists them) but not its `CLAUDE.md` or its permission rules. For a target whose `.claude/` content you do not trust, put the target in `permissions.additionalDirectories` of the untracked `.claude/settings.local.json` instead: it gets file access and loads no configuration.
-* **Desktop app (Code tab):** create a local session on the harness folder, then add the target with "+" next to the prompt box, then "Add folder". Keep Worktree off for any session that runs `specify`, `review`, `revise`, `scan` or `context`: in a worktree, `runs\` and `logs\` are written inside the worktree and lost when it is removed (D-416). Worktree on is fine for sessions that only edit the harness. For an untrusted target, use `permissions.additionalDirectories` as in the CLI.
+* **Desktop app (Code tab):** create a local session on the harness folder, then add the target with "+" next to the prompt box, then "Add folder". Keep Worktree off for any session that runs `specify`, `review`, `revise`, `scan`, `context`, `approve` or `develop`: in a worktree, `runs\` and `logs\` are written inside the worktree and lost when it is removed (D-416). Worktree on is fine for sessions that only edit the harness. For an untrusted target, use `permissions.additionalDirectories` as in the CLI.
 
 Every harness command runs from the harness root, in this one spelling (forward slashes, so it works from Bash and from PowerShell). Claude never changes the shell's directory before one:
 
@@ -183,7 +195,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 <com
 
 ### The `/harness` skill
 
-`/harness <task text>` is started only by you (`disable-model-invocation: true`). It follows eight steps: **Clarify**, **Select context**, **Run**, **Read the manifest**, **Review**, **Report**, **Verify**, **Ask**. Long stages (`specify`, `review`, `revise`) run in the background with a `-RunId` that Claude chooses, so the manifest path is known before the end. The skill applies nothing: it asks before any edit, before applying anything and before another workflow run. While it is active, Edit, Write and NotebookEdit are removed until your next message; the text of step 8 is the control for the rest of the workflow.
+`/harness <task text>` is started only by you (`disable-model-invocation: true`). It follows eight steps: **Clarify**, **Select context**, **Run**, **Read the manifest**, **Review**, **Report**, **Verify**, **Ask**. Long stages (`specify`, `review`, `revise`) run in the background with a `-RunId` that Claude chooses, so the manifest path is known before the end. The same eight steps run the developer proposal workflow (`approve`, `develop`): Claude checks the approval record, runs `develop` in the background, reviews `proposal.json` and the files, and reports the status and error codes. It runs `approve` only when your own message approves that spec name and revision. The skill applies nothing (Phases 4 and 5; applying a proposal is Phase 6): it asks before any edit, before applying anything and before another workflow run. While it is active, Edit, Write and NotebookEdit are removed until your next message; the text of step 8 is the control for the rest of the workflow.
 
 ### Permissions
 
@@ -192,8 +204,8 @@ Each command rule exists for the Bash tool and for the PowerShell tool.
 | Decision | Rules |
 |---|---|
 | allow (no prompt) | `status`, `list`, `stages`, `config`, `validate`, `doctor`, `doctor -Json` |
-| ask | `specify`, `review`, `revise`, `scan`, `context`, `architecture`, `plan`, `qa`, `code-review`, `develop`; `git push` |
-| deny | reading `.env*`, `*.pem`, `*.key`, `.credentials.json`, `*.p12`, `*.pfx`, `*.ppk`, `id_rsa*`, `id_ed25519*`, `credentials`, `credentials.*`, `secrets`, `secrets.*`, `.npmrc`, `.pypirc`, `.netrc` (as `**/` and `//**/`); editing `runs/` and `logs/` |
+| ask | `specify`, `review`, `revise`, `scan`, `context`, `architecture`, `plan`, `qa`, `code-review`, `develop`, `approve`; `git push` |
+| deny | reading `.env*`, `*.pem`, `*.key`, `.credentials.json`, `*.p12`, `*.pfx`, `*.ppk`, `id_rsa*`, `id_ed25519*`, `credentials`, `credentials.*`, `secrets`, `secrets.*`, `.npmrc`, `.pypirc`, `.netrc` (as `**/` and `//**/`); editing `runs/`, `logs/` and `.ai-harness/approvals/` (Claude's own file tools cannot write an approval) |
 
 The ask rules give a prompt only in permission mode `default`; in `auto` a classifier decides and no prompt appears. Workflow runs that need the prompts must use `default` (CLI: `--permission-mode default`; desktop app: the mode picker).
 

@@ -215,10 +215,9 @@ if (@($call.meta.warnings) -ccontains 'prompt_truncation_detected') {
 if (@($call.meta.warnings) -ccontains 'possible_prompt_truncation') {
     Write-Host "Warning: possible_prompt_truncation (weak signal: the evaluated tokens, $($call.meta.promptEvalCount), reach the context window minus the reserved output tokens; it also fires on healthy prompts)." -ForegroundColor Yellow
 }
-# An answer cut at the window is written and reported: the parser fails it (FR-501).
-if (@($call.meta.warnings) -ccontains 'output_truncated') {
-    Write-Host "Warning: output_truncated (the answer was cut at the context window, so it is incomplete)." -ForegroundColor Yellow
-}
+# An answer cut at the window (output_truncated) prints no line, as in run-agent.ps1: the
+# warning stays in the telemetry record, which the CLI reads, and the parser fails the
+# answer (FR-501).
 
 # ---------- 7. Result ----------
 

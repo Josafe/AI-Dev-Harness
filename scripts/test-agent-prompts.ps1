@@ -126,7 +126,7 @@ try {
             $after = @(Get-ChildItem Function:\ | ForEach-Object { $_.Name })
             [pscustomobject]@{ Output = $output; New = @($after | Where-Object { $before -notcontains $_ } | Sort-Object) }
         }
-        $expected = @("Get-AgentErrorCategory", "Get-AgentLoadRetrySchedule", "Get-AgentRetryDelaySec", "Invoke-AgentModel", "Invoke-OllamaHttp", "New-AgentPrompt", "New-AgentPromptPart", "New-RunAgentPrompt", "New-SpecRevisePrompt", "New-SpecReviewPrompt", "Reset-AgentExecState", "Test-AgentContextBudget", "Test-OllamaLoadFailureText", "Test-OllamaModel", "Test-OllamaModelLoad") | Sort-Object
+        $expected = @("Get-AgentErrorCategory", "Get-AgentLoadRetrySchedule", "Get-AgentRetryDelaySec", "Invoke-AgentModel", "Invoke-OllamaHttp", "New-AgentPrompt", "New-AgentPromptPart", "New-DeveloperProposalPrompt", "New-RunAgentPrompt", "New-SpecRevisePrompt", "New-SpecReviewPrompt", "Reset-AgentExecState", "Test-AgentContextBudget", "Test-OllamaLoadFailureText", "Test-OllamaModel", "Test-OllamaModelLoad") | Sort-Object
         if ($result.Output.Count -ne 0) { "dot-sourcing produced output: $($result.Output -join '|')" }
         if (($result.New -join ",") -cne ($expected -join ",")) { "functions defined: $($result.New -join ', ')" }
     }
@@ -228,8 +228,8 @@ try {
         $cases += @{ Name = "revise-$mode"; Kind = "revise"; Mode = $mode; Ctx = $false; Role = "roleB" }
     }
 
-    Test-Case "AC-201 the golden files are exactly the expected 10 cases (system and prompt)" {
-        $expected = @($cases | ForEach-Object { "$($_.Name).system.txt"; "$($_.Name).prompt.txt" } | Sort-Object)
+    Test-Case "AC-201 the golden files are exactly the expected 10 cases (system and prompt), plus the 2 developer-proposal cases of Phase 5 (AC-507)" {
+        $expected = @(@($cases | ForEach-Object { "$($_.Name).system.txt"; "$($_.Name).prompt.txt" }) + @("develop-context.system.txt", "develop-context.prompt.txt", "develop-nocontext.system.txt", "develop-nocontext.prompt.txt") | Sort-Object)
         $actual = @(Get-ChildItem -LiteralPath $goldenDirectory -File | Where-Object { $_.Name -like "*.system.txt" -or $_.Name -like "*.prompt.txt" } | ForEach-Object { $_.Name } | Sort-Object)
         if (($actual -join ",") -cne ($expected -join ",")) { "golden files: $($actual -join ', ')" }
     }

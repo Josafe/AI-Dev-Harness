@@ -1,0 +1,19 @@
+SUMMARY:
+No RISKS section.
+
+FILE: src/m.js
+```js
+export const m = 1;
+```
+
+CHANGES TO EXISTING FILES:
+None
+
+ASSUMPTIONS:
+None
+
+OPEN QUESTIONS:
+None
+
+SUGGESTED VERIFICATION (NOT EXECUTED):
+None

@@ -1,0 +1,22 @@
+SUMMARY:
+RISKS before ASSUMPTIONS.
+
+FILE: src/o.js
+```js
+export const o = 1;
+```
+
+CHANGES TO EXISTING FILES:
+None
+
+RISKS:
+None
+
+ASSUMPTIONS:
+None
+
+OPEN QUESTIONS:
+None
+
+SUGGESTED VERIFICATION (NOT EXECUTED):
+None

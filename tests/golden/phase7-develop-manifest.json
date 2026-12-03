@@ -1,0 +1,382 @@
+{
+    "note":  "AC-701 golden (Phase 7 package A): the normalized manifests of a fake-transport develop run, stored from the code at phase7-base. Written by scripts\\test-providers.ps1 -WriteGolden.",
+    "manifests":  {
+                      "shipped":  {
+                                      "schemaVersion":  1,
+                                      "runId":  "\u003crunId\u003e",
+                                      "workflow":  "develop",
+                                      "status":  "succeeded",
+                                      "exitCode":  0,
+                                      "createdAtUtc":  "\u003cutc\u003e",
+                                      "startedAtUtc":  "\u003cutc\u003e",
+                                      "endedAtUtc":  "\u003cutc\u003e",
+                                      "warnings":  [
+
+                                                   ],
+                                      "error":  null,
+                                      "harness":  {
+                                                      "root":  "\u003ctemp\u003e\\harness",
+                                                      "gitCommit":  null,
+                                                      "gitDirty":  null,
+                                                      "registrySchemaVersion":  2,
+                                                      "registrySha256":  "31a8b54ae629874f282adc00074b55986c01c0648eb72b45e0128c7df8ccfd53",
+                                                      "ollamaUrl":  "http://127.0.0.1:9"
+                                                  },
+                                      "target":  {
+                                                     "root":  "\u003ctemp\u003e\\targets\\shipped",
+                                                     "artifactDir":  "\u003ctemp\u003e\\targets\\shipped\\.ai-harness\\specs"
+                                                 },
+                                      "process":  {
+                                                      "pid":  0,
+                                                      "processStartUtc":  "\u003cutc\u003e",
+                                                      "background":  false
+                                                  },
+                                      "request":  {
+                                                      "name":  "demo",
+                                                      "mode":  "requirements",
+                                                      "maxRevisions":  null,
+                                                      "taskSha256":  "40de4581b290ffb317ba5828336971ef784a27edea3c7fb58de103027ac18bca",
+                                                      "taskFile":  null,
+                                                      "include":  [
+
+                                                                  ],
+                                                      "revision":  0,
+                                                      "overrides":  {
+                                                                        "model":  null,
+                                                                        "profile":  null
+                                                                    },
+                                                      "approval":  {
+                                                                       "file":  ".ai-harness\\approvals\\demo.approval.json",
+                                                                       "sha256":  "\u003cvolatile-sha256\u003e",
+                                                                       "specFile":  "specs/demo.md",
+                                                                       "specRevision":  0,
+                                                                       "specSha256":  "86dfef214683fea9526c8a6c8679932e779494a553362a03f6a2d9e4b6860530",
+                                                                       "mode":  "requirements"
+                                                                   }
+                                                  },
+                                      "context":  null,
+                                      "stages":  [
+                                                     {
+                                                         "id":  "approval-check",
+                                                         "kind":  "deterministic",
+                                                         "agent":  null,
+                                                         "attempt":  1,
+                                                         "status":  "succeeded",
+                                                         "reason":  "revision 0 approved; hash and binding checked",
+                                                         "startedAtUtc":  "\u003cutc\u003e",
+                                                         "durationMs":  0,
+                                                         "exitCode":  null,
+                                                         "resolution":  null,
+                                                         "budget":  null,
+                                                         "callId":  null,
+                                                         "engineAttempts":  null,
+                                                         "callDurationMs":  null,
+                                                         "warnings":  [
+
+                                                                      ],
+                                                         "contextSha256":  null,
+                                                         "verdict":  null,
+                                                         "output":  null,
+                                                         "error":  null
+                                                     },
+                                                     {
+                                                         "id":  "develop-generate",
+                                                         "kind":  "agent",
+                                                         "agent":  "developer",
+                                                         "attempt":  1,
+                                                         "status":  "succeeded",
+                                                         "reason":  null,
+                                                         "startedAtUtc":  "\u003cutc\u003e",
+                                                         "durationMs":  0,
+                                                         "exitCode":  0,
+                                                         "resolution":  {
+                                                                            "profile":  "deep",
+                                                                            "model":  "qwen3.6:35b",
+                                                                            "modelSource":  "agent",
+                                                                            "timeoutSec":  900
+                                                                        },
+                                                         "budget":  {
+                                                                        "contextWindow":  16384,
+                                                                        "estimatedPromptTokens":  414,
+                                                                        "withinBudget":  true,
+                                                                        "estTokens":  414,
+                                                                        "reservedOutputTokens":  6144,
+                                                                        "margin":  1639,
+                                                                        "available":  8601,
+                                                                        "parts":  [
+                                                                                      {
+                                                                                          "name":  "template",
+                                                                                          "chars":  511,
+                                                                                          "estTokens":  128
+                                                                                      },
+                                                                                      {
+                                                                                          "name":  "project-instructions",
+                                                                                          "chars":  245,
+                                                                                          "estTokens":  62
+                                                                                      },
+                                                                                      {
+                                                                                          "name":  "agent-contract",
+                                                                                          "chars":  98,
+                                                                                          "estTokens":  25
+                                                                                      },
+                                                                                      {
+                                                                                          "name":  "agent-role",
+                                                                                          "chars":  79,
+                                                                                          "estTokens":  20
+                                                                                      },
+                                                                                      {
+                                                                                          "name":  "approved-specification",
+                                                                                          "chars":  667,
+                                                                                          "estTokens":  167
+                                                                                      },
+                                                                                      {
+                                                                                          "name":  "task",
+                                                                                          "chars":  56,
+                                                                                          "estTokens":  14
+                                                                                      }
+                                                                                  ]
+                                                                    },
+                                                         "callId":  "\u003ccallId\u003e",
+                                                         "engineAttempts":  1,
+                                                         "callDurationMs":  0,
+                                                         "warnings":  [
+
+                                                                      ],
+                                                         "contextSha256":  null,
+                                                         "verdict":  null,
+                                                         "output":  {
+                                                                        "path":  "\u003ctemp\u003e\\harness\\runs\\\u003crunId\u003e\\proposal\\raw.md",
+                                                                        "sha256":  "c1c7203aa401590b3450ca969840387794a3daddc0a8c229e01d7437a95ea1bb"
+                                                                    },
+                                                         "error":  null
+                                                     },
+                                                     {
+                                                         "id":  "proposal-parse",
+                                                         "kind":  "deterministic",
+                                                         "agent":  null,
+                                                         "attempt":  1,
+                                                         "status":  "succeeded",
+                                                         "reason":  "proposal valid: 2 files, 0 changes, 0 open questions, 0 parse errors, 0 validation errors",
+                                                         "startedAtUtc":  "\u003cutc\u003e",
+                                                         "durationMs":  0,
+                                                         "exitCode":  null,
+                                                         "resolution":  null,
+                                                         "budget":  null,
+                                                         "callId":  null,
+                                                         "engineAttempts":  null,
+                                                         "callDurationMs":  null,
+                                                         "warnings":  [
+
+                                                                      ],
+                                                         "contextSha256":  null,
+                                                         "verdict":  null,
+                                                         "output":  null,
+                                                         "error":  null
+                                                     }
+                                                 ],
+                                      "artifacts":  [
+                                                        {
+                                                            "role":  "proposal-raw",
+                                                            "root":  "run",
+                                                            "path":  "proposal\\raw.md",
+                                                            "sha256":  "c1c7203aa401590b3450ca969840387794a3daddc0a8c229e01d7437a95ea1bb",
+                                                            "trust":  "untrusted-draft"
+                                                        },
+                                                        {
+                                                            "role":  "proposal",
+                                                            "root":  "run",
+                                                            "path":  "proposal\\proposal.json",
+                                                            "sha256":  "\u003cvolatile-sha256\u003e",
+                                                            "trust":  "untrusted-draft"
+                                                        }
+                                                    ],
+                                      "verification":  [
+
+                                                       ],
+                                      "proposal":  {
+                                                       "status":  "valid",
+                                                       "file":  "proposal\\proposal.json",
+                                                       "sha256":  "\u003cvolatile-sha256\u003e",
+                                                       "files":  2,
+                                                       "changes":  0,
+                                                       "openQuestions":  0,
+                                                       "parseErrors":  0,
+                                                       "validationErrors":  0
+                                                   }
+                                  },
+                      "v1":  {
+                                 "schemaVersion":  1,
+                                 "runId":  "\u003crunId\u003e",
+                                 "workflow":  "develop",
+                                 "status":  "succeeded",
+                                 "exitCode":  0,
+                                 "createdAtUtc":  "\u003cutc\u003e",
+                                 "startedAtUtc":  "\u003cutc\u003e",
+                                 "endedAtUtc":  "\u003cutc\u003e",
+                                 "warnings":  [
+
+                                              ],
+                                 "error":  null,
+                                 "harness":  {
+                                                 "root":  "\u003ctemp\u003e\\harness",
+                                                 "gitCommit":  null,
+                                                 "gitDirty":  null,
+                                                 "registrySchemaVersion":  2,
+                                                 "registrySha256":  "85dac80f920cbdec78ccc1eb54a22ef8e7a2dd4101089431b96e45c73889f712",
+                                                 "ollamaUrl":  "http://127.0.0.1:9"
+                                             },
+                                 "target":  {
+                                                "root":  "\u003ctemp\u003e\\targets\\v1",
+                                                "artifactDir":  "\u003ctemp\u003e\\targets\\v1\\.ai-harness\\specs"
+                                            },
+                                 "process":  {
+                                                 "pid":  0,
+                                                 "processStartUtc":  "\u003cutc\u003e",
+                                                 "background":  false
+                                             },
+                                 "request":  {
+                                                 "name":  "demo",
+                                                 "mode":  "requirements",
+                                                 "maxRevisions":  null,
+                                                 "taskSha256":  "40de4581b290ffb317ba5828336971ef784a27edea3c7fb58de103027ac18bca",
+                                                 "taskFile":  null,
+                                                 "include":  [
+
+                                                             ],
+                                                 "revision":  0,
+                                                 "overrides":  {
+                                                                   "model":  null,
+                                                                   "profile":  null
+                                                               },
+                                                 "approval":  {
+                                                                  "file":  ".ai-harness\\approvals\\demo.approval.json",
+                                                                  "sha256":  "\u003cvolatile-sha256\u003e",
+                                                                  "specFile":  "specs/demo.md",
+                                                                  "specRevision":  0,
+                                                                  "specSha256":  "86dfef214683fea9526c8a6c8679932e779494a553362a03f6a2d9e4b6860530",
+                                                                  "mode":  "requirements"
+                                                              }
+                                             },
+                                 "context":  null,
+                                 "stages":  [
+                                                {
+                                                    "id":  "approval-check",
+                                                    "kind":  "deterministic",
+                                                    "agent":  null,
+                                                    "attempt":  1,
+                                                    "status":  "succeeded",
+                                                    "reason":  "revision 0 approved; hash and binding checked",
+                                                    "startedAtUtc":  "\u003cutc\u003e",
+                                                    "durationMs":  0,
+                                                    "exitCode":  null,
+                                                    "resolution":  null,
+                                                    "budget":  null,
+                                                    "callId":  null,
+                                                    "engineAttempts":  null,
+                                                    "callDurationMs":  null,
+                                                    "warnings":  [
+
+                                                                 ],
+                                                    "contextSha256":  null,
+                                                    "verdict":  null,
+                                                    "output":  null,
+                                                    "error":  null
+                                                },
+                                                {
+                                                    "id":  "develop-generate",
+                                                    "kind":  "agent",
+                                                    "agent":  "developer",
+                                                    "attempt":  1,
+                                                    "status":  "succeeded",
+                                                    "reason":  null,
+                                                    "startedAtUtc":  "\u003cutc\u003e",
+                                                    "durationMs":  0,
+                                                    "exitCode":  0,
+                                                    "resolution":  {
+                                                                       "profile":  "legacy:test-model-a",
+                                                                       "model":  "test-model-a",
+                                                                       "modelSource":  "default",
+                                                                       "timeoutSec":  444
+                                                                   },
+                                                    "budget":  {
+                                                                   "contextWindow":  null,
+                                                                   "estimatedPromptTokens":  null,
+                                                                   "withinBudget":  true,
+                                                                   "estTokens":  null,
+                                                                   "reservedOutputTokens":  null,
+                                                                   "margin":  null,
+                                                                   "available":  null,
+                                                                   "parts":  [
+
+                                                                             ]
+                                                               },
+                                                    "callId":  "\u003ccallId\u003e",
+                                                    "engineAttempts":  1,
+                                                    "callDurationMs":  0,
+                                                    "warnings":  [
+
+                                                                 ],
+                                                    "contextSha256":  null,
+                                                    "verdict":  null,
+                                                    "output":  {
+                                                                   "path":  "\u003ctemp\u003e\\harness\\runs\\\u003crunId\u003e\\proposal\\raw.md",
+                                                                   "sha256":  "c1c7203aa401590b3450ca969840387794a3daddc0a8c229e01d7437a95ea1bb"
+                                                               },
+                                                    "error":  null
+                                                },
+                                                {
+                                                    "id":  "proposal-parse",
+                                                    "kind":  "deterministic",
+                                                    "agent":  null,
+                                                    "attempt":  1,
+                                                    "status":  "succeeded",
+                                                    "reason":  "proposal valid: 2 files, 0 changes, 0 open questions, 0 parse errors, 0 validation errors",
+                                                    "startedAtUtc":  "\u003cutc\u003e",
+                                                    "durationMs":  0,
+                                                    "exitCode":  null,
+                                                    "resolution":  null,
+                                                    "budget":  null,
+                                                    "callId":  null,
+                                                    "engineAttempts":  null,
+                                                    "callDurationMs":  null,
+                                                    "warnings":  [
+
+                                                                 ],
+                                                    "contextSha256":  null,
+                                                    "verdict":  null,
+                                                    "output":  null,
+                                                    "error":  null
+                                                }
+                                            ],
+                                 "artifacts":  [
+                                                   {
+                                                       "role":  "proposal-raw",
+                                                       "root":  "run",
+                                                       "path":  "proposal\\raw.md",
+                                                       "sha256":  "c1c7203aa401590b3450ca969840387794a3daddc0a8c229e01d7437a95ea1bb",
+                                                       "trust":  "untrusted-draft"
+                                                   },
+                                                   {
+                                                       "role":  "proposal",
+                                                       "root":  "run",
+                                                       "path":  "proposal\\proposal.json",
+                                                       "sha256":  "\u003cvolatile-sha256\u003e",
+                                                       "trust":  "untrusted-draft"
+                                                   }
+                                               ],
+                                 "verification":  [
+
+                                                  ],
+                                 "proposal":  {
+                                                  "status":  "valid",
+                                                  "file":  "proposal\\proposal.json",
+                                                  "sha256":  "\u003cvolatile-sha256\u003e",
+                                                  "files":  2,
+                                                  "changes":  0,
+                                                  "openQuestions":  0,
+                                                  "parseErrors":  0,
+                                                  "validationErrors":  0
+                                              }
+                             }
+                  }
+}

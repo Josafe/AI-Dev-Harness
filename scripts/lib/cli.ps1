@@ -969,13 +969,28 @@ $script:HarnessCliEngineCategoryMap = [ordered]@{
     'context_budget_exceeded'   = 'context_budget_exceeded'
     'model_not_installed'       = 'model_not_installed'
     'model_load_failed'         = 'model_load_failed'
+    'auth_failed'               = 'auth_failed'
+    'rate_limited'              = 'rate_limited'
+    'provider_spend_limit'      = 'provider_spend_limit'
+    'provider_refused'          = 'provider_refused'
+    'provider_error'            = 'provider_error'
+    'provider_unavailable'      = 'provider_unavailable'
+    'credential_missing'        = 'credential_missing'
+    'egress_not_allowed'        = 'egress_not_allowed'
+    'spend_limit_exceeded'      = 'spend_limit_exceeded'
 }
 
 # The FR-308 category of an engine category, or $null for an empty or unknown one.
+# Phase 7 (FR-719): -ProviderType other than ollama maps transport_unreachable to
+# provider_unreachable; every row for type ollama (the default) is unchanged.
 function ConvertTo-HarnessCliCategory {
-    param([AllowNull()][string]$EngineCategory)
+    param([AllowNull()][string]$EngineCategory, [AllowNull()][string]$ProviderType = 'ollama')
 
     if ([string]::IsNullOrEmpty($EngineCategory)) { return $null }
+    if ([string]::Equals($EngineCategory, 'transport_unreachable', [System.StringComparison]::Ordinal) -and
+        -not [string]::IsNullOrEmpty($ProviderType) -and -not [string]::Equals($ProviderType, 'ollama', [System.StringComparison]::Ordinal)) {
+        return 'provider_unreachable'
+    }
     foreach ($key in $script:HarnessCliEngineCategoryMap.Keys) {
         if ([string]::Equals($key, $EngineCategory, [System.StringComparison]::Ordinal)) { return [string]$script:HarnessCliEngineCategoryMap[$key] }
     }

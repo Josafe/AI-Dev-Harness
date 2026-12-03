@@ -379,12 +379,19 @@ function Test-OllamaLoadFailureText {
 # when it reaches a caller its retries are exhausted and the hint says to reboot.
 # detail is Ollama's JSON "error" string (at most 500
 # characters) when there is one, else the exception type name and webStatus.
+#   Phase 7 (FR-719): -ProviderType (default ollama), -ProviderName and
+#   -CredentialVariable choose and fill the hint. For a type other than ollama, the
+#   hints that name Ollama are replaced by provider-neutral ones; the Ollama hints and
+#   every result for type ollama are unchanged.
 function Get-AgentErrorCategory {
     [CmdletBinding(DefaultParameterSetName = 'ByFailure')]
     param(
         [Parameter(ParameterSetName = 'ByFailure')][AllowNull()]$Failure = $null,
         [Parameter(ParameterSetName = 'ByFailure')][AllowNull()]$HttpStatus = $null,
-        [Parameter(Mandatory = $true, ParameterSetName = 'ByName')][AllowEmptyString()][string]$Category
+        [Parameter(Mandatory = $true, ParameterSetName = 'ByName')][AllowEmptyString()][string]$Category,
+        [AllowEmptyString()][string]$ProviderType = 'ollama',
+        [AllowEmptyString()][string]$ProviderName = '',
+        [AllowEmptyString()][string]$CredentialVariable = ''
     )
 
     $hints = [ordered]@{
@@ -400,17 +407,58 @@ function Get-AgentErrorCategory {
         'format_invalid'            = 'The answer did not have the expected format.'
         'model_not_installed'       = 'The model is not installed on the Ollama server. Pull it with ollama pull, or choose another profile.'
         'model_load_failed'         = 'The model could not be loaded by the Ollama server after 3 attempts. Rebooting the machine usually clears this fault.'
+        'auth_failed'               = 'The provider <name> refused the key in <VAR>.'
+        'rate_limited'              = 'The provider <name> limited the request rate.'
+        'provider_spend_limit'      = 'The provider <name> reports a spend or billing limit.'
+        'provider_refused'          = 'The model refused the request.'
+        'provider_error'            = 'claude -p failed (exit <n>).'
+        'provider_unavailable'      = '<command> was not found, is not a .exe, or the call folder is in a repository.'
+        'credential_missing'        = 'Set the environment variable <VAR>.'
+        'egress_not_allowed'        = 'Add an opt-in entry for this target and provider in <ApplicationData>\ai-harness\remote-optin.json.'
+        'spend_limit_exceeded'      = 'Raise spend in .ai/config.json or wait for the next UTC day.'
+    }
+
+    # Phase 7 (FR-719): the hints for a provider type other than ollama, where the hint
+    # above names Ollama or its settings. provider_unavailable of an HTTP type is the
+    # package A state without a provider transport.
+    $providerHints = [ordered]@{
+        'http_5xx'                  = 'The provider answered with a server error. A model request is repeated up to maxAttempts of the provider.'
+        'http_4xx'                  = 'The provider rejected the request. Check the model name and the options of the profile against what the provider and the model accept.'
+        'timeout'                   = 'The provider did not answer in time. The limit is timeoutSec of the profile (at most 600 seconds for a remote provider).'
+        'transport_unreachable'     = 'The provider could not be reached. Check its baseUrl and the network connection.'
+        'transport_reset'           = 'The connection to the provider was dropped. A model request is repeated up to maxAttempts of the provider.'
+        'transport_other'           = 'The request to the provider failed for a reason the harness does not classify. See the detail.'
+        'thinking_budget_exhausted' = 'The model spent its output budget on reasoning and returned no answer. Raise reservedOutputTokens of the profile.'
+        'model_not_installed'       = 'The model is not available from the provider. Check the model name of the profile.'
+        'model_load_failed'         = 'The provider could not load the model. Try again later or choose another profile.'
+        'provider_unavailable'      = 'The provider <name> cannot be called: this harness version has no transport for its type.'
+    }
+
+    $type = $ProviderType
+    if ([string]::IsNullOrEmpty($type)) { $type = 'ollama' }
+    $nameText = $ProviderName
+    if ([string]::IsNullOrEmpty($nameText)) { $nameText = '(unnamed)' }
+    $variableText = $CredentialVariable
+    if ([string]::IsNullOrEmpty($variableText)) { $variableText = '(none)' }
+    $hintFor = {
+        param($HintCategory)
+        $chosen = [string]$hints[$HintCategory]
+        if ($type -cne 'ollama' -and @($providerHints.Keys) -ccontains $HintCategory -and
+            -not ($HintCategory -ceq 'provider_unavailable' -and $type -ceq 'claude-cli')) {
+            $chosen = [string]$providerHints[$HintCategory]
+        }
+        return $chosen.Replace('<name>', $nameText).Replace('<VAR>', $variableText)
     }
 
     if ($PSCmdlet.ParameterSetName -eq 'ByName') {
         if (@($hints.Keys) -cnotcontains $Category) {
             throw "invalid_arguments: unknown error category '$Category'."
         }
-        $retryableByName = ($Category -ceq 'http_5xx' -or $Category -ceq 'transport_reset')
+        $retryableByName = ($Category -ceq 'http_5xx' -or $Category -ceq 'transport_reset' -or $Category -ceq 'rate_limited')
         return [pscustomobject][ordered]@{
             category  = $Category
             retryable = $retryableByName
-            hint      = [string]$hints[$Category]
+            hint      = (& $hintFor $Category)
             detail    = ''
         }
     }
@@ -461,7 +509,7 @@ function Get-AgentErrorCategory {
         }
         catch { $detail = $null }
     }
-    if ($name -ceq 'http_5xx' -and $null -ne $detail -and (Test-OllamaLoadFailureText -Text $detail)) { $name = 'model_load_failed' }
+    if ($type -ceq 'ollama' -and $name -ceq 'http_5xx' -and $null -ne $detail -and (Test-OllamaLoadFailureText -Text $detail)) { $name = 'model_load_failed' }
     if ($null -eq $detail) {
         $parts = @()
         if ($exceptionType.Length -gt 0) { $parts += $exceptionType }
@@ -474,7 +522,7 @@ function Get-AgentErrorCategory {
     return [pscustomobject][ordered]@{
         category  = $name
         retryable = ($name -ceq 'http_5xx' -or $name -ceq 'transport_reset')
-        hint      = [string]$hints[$name]
+        hint      = (& $hintFor $name)
         detail    = $detail
     }
 }
@@ -908,7 +956,11 @@ function Invoke-AgentModel {
         [AllowNull()][scriptblock]$ResponseCheck = $null,
         [AllowNull()]$Transport = $null,
         [AllowNull()][scriptblock]$Sleep = $null,
-        [AllowNull()][scriptblock]$OnRetry = $null
+        [AllowNull()][scriptblock]$OnRetry = $null,
+        [AllowNull()][string]$TargetRoot = $null,
+        [AllowNull()][string]$HarnessRoot = $null,
+        [AllowNull()][string]$ApplicationDataRoot = $null,
+        [AllowNull()]$NowUtc = $null
     )
 
     foreach ($member in @('model', 'timeoutSec', 'options', 'profile', 'modelSource', 'contextWindow', 'reservedOutputTokens')) {
@@ -939,6 +991,50 @@ function Invoke-AgentModel {
         if ([string]::IsNullOrWhiteSpace($telemetryAgent)) {
             throw "invalid_arguments: -TelemetryRoot needs -Agent (or an Execution with an agent)."
         }
+    }
+
+    # Phase 7 (FR-702, FR-718): the provider of the profile whose parameters apply. A
+    # registry without providers (built before Phase 7 or by hand) and the implicit ollama
+    # provider take the Ollama path below, unchanged; any other provider is called by
+    # lib\providers.ps1, the opt-in and the credential rule included.
+    $providerOfCall = $null
+    if ($null -ne $Registry.PSObject.Properties['providers'] -and $null -ne $Registry.providers -and
+        $null -ne $Execution.PSObject.Properties['parametersFrom'] -and -not [string]::IsNullOrWhiteSpace([string]$Execution.parametersFrom)) {
+        $profileOfCall = $Registry.profiles.PSObject.Properties[[string]$Execution.parametersFrom]
+        if ($null -ne $profileOfCall -and $null -ne $profileOfCall.Value.PSObject.Properties['provider']) {
+            $providerNameOfCall = [string]$profileOfCall.Value.provider
+            if ($providerNameOfCall -cne 'ollama') {
+                $providerMemberOfCall = $Registry.providers.PSObject.Properties[$providerNameOfCall]
+                if ($null -eq $providerMemberOfCall -or $providerMemberOfCall.Name -cne $providerNameOfCall) {
+                    throw "invalid_arguments: the provider '$providerNameOfCall' of the profile is not in -Registry."
+                }
+                $providerOfCall = $providerMemberOfCall.Value
+            }
+        }
+    }
+    if ($null -ne $providerOfCall) {
+        if (-not (Get-Command -Name Invoke-AgentProviderModel -CommandType Function -ErrorAction SilentlyContinue)) {
+            throw "invalid_arguments: a profile of the provider '$([string]$providerOfCall.name)' needs lib\providers.ps1 to be dot-sourced."
+        }
+        $providerArguments = @{
+            Execution           = $Execution
+            Registry            = $Registry
+            System              = $System
+            Prompt              = $Prompt
+            Parts               = $Parts
+            Agent               = $telemetryAgent
+            TelemetryRoot       = $TelemetryRoot
+            ResponseCheck       = $ResponseCheck
+            Transport           = $Transport
+            Sleep               = $Sleep
+            OnRetry             = $OnRetry
+            TargetRoot          = $TargetRoot
+            HarnessRoot         = $HarnessRoot
+            ApplicationDataRoot = $ApplicationDataRoot
+            NowUtc              = $NowUtc
+        }
+        if ([string]$providerOfCall.type -ceq 'ollama') { return (Invoke-AgentProviderOllama -Arguments $providerArguments -Provider $providerOfCall) }
+        return (Invoke-AgentProviderModel @providerArguments -Provider $providerOfCall)
     }
 
     if ($null -eq $script:AgentExecState) { Reset-AgentExecState }

@@ -47,6 +47,7 @@
 . (Join-Path $PSScriptRoot 'manifest.ps1')
 . (Join-Path $PSScriptRoot 'workflow.ps1')
 . (Join-Path $PSScriptRoot 'proposal.ps1')
+. (Join-Path $PSScriptRoot 'application.ps1')
 
 $script:HarnessCliLibDirectory = $PSScriptRoot
 
@@ -55,7 +56,7 @@ $script:HarnessCliLibDirectory = $PSScriptRoot
 # ---------------------------------------------------------------------------
 
 # Every option name, canonical spelling; the three switches take no value.
-$script:HarnessCliOptionNames = @('TargetPath', 'Name', 'Task', 'TaskFile', 'Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck', 'Revision', 'SpecFile', 'Last', 'Agent', 'Json', 'ApprovedBy')
+$script:HarnessCliOptionNames = @('TargetPath', 'Name', 'Task', 'TaskFile', 'Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck', 'Revision', 'SpecFile', 'Last', 'Agent', 'Json', 'ApprovedBy', 'Verify', 'RestoredFrom')
 $script:HarnessCliSwitchNames = @('Json', 'Overwrite', 'LoadCheck')
 
 # Command -> Required, OneOf (exactly one of the two), Optional. Order of the table is
@@ -78,6 +79,8 @@ $script:HarnessCliCommands = [ordered]@{
     'code-review'  = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
     develop        = @{ Required = @('TargetPath', 'Name'); OneOf = @('Task', 'TaskFile'); Optional = @('Include', 'Model', 'Profile', 'RunId') }
     approve        = @{ Required = @('TargetPath', 'Name', 'Revision', 'ApprovedBy'); OneOf = @(); Optional = @('Mode', 'RunId', 'Overwrite') }
+    # Phase 6 (FR-602, D-608): two tokens; -RunId names the develop run (A-606).
+    'proposal check' = @{ Required = @('TargetPath', 'RunId'); OneOf = @(); Optional = @('Verify', 'RestoredFrom') }
 }
 
 $script:HarnessCliModes = @('requirements', 'baseline', 'documentation')
@@ -99,7 +102,8 @@ $script:HarnessCliStageTable = @(
     @{ name = 'qa'; supported = $false; agent = $null; reason = 'no_local_agent' },
     @{ name = 'code-review'; supported = $false; agent = $null; reason = 'no_local_agent' },
     @{ name = 'approve'; supported = $true; agent = $null; reason = $null },
-    @{ name = 'develop'; supported = $true; agent = 'developer'; reason = $null }
+    @{ name = 'develop'; supported = $true; agent = 'developer'; reason = $null },
+    @{ name = 'proposal check'; supported = $true; agent = $null; reason = $null }
 )
 
 # Command -> handler function. B4, B5 and B8 replace the stubs by defining a function of
@@ -122,6 +126,7 @@ $script:HarnessCliHandlers = @{
     'code-review'  = 'Invoke-HarnessCommandUnsupported'
     develop        = 'Invoke-HarnessCommandDevelop'
     approve        = 'Invoke-HarnessCommandApprove'
+    'proposal check' = 'Invoke-HarnessCommandProposalCheck'
 }
 
 $script:HarnessCliStageScriptKeys = @('runner', 'validator', 'reviewer', 'reviser', 'scan', 'context', 'developer')
@@ -346,6 +351,7 @@ function Test-HarnessCliInvocation {
         if ($count -eq 2) { return (& $failure "'-Task' and '-TaskFile' cannot be used together.") }
     }
     if ($given.Contains('Model') -and $given.Contains('Profile')) { return (& $failure "'-Model' and '-Profile' cannot be used together.") }
+    if ($given.Contains('Verify') -and $given.Contains('RestoredFrom')) { return (& $failure "'-Verify' and '-RestoredFrom' cannot be used together.") }
 
     $normalized = [ordered]@{}
     foreach ($name in $given.Keys) { $normalized[$name] = $given[$name] }
@@ -366,6 +372,11 @@ function Test-HarnessCliInvocation {
     if ($normalized.Contains('Last')) {
         if ([string]$normalized['Last'] -cnotmatch '\A[0-9]{1,9}\z' -or [int]$normalized['Last'] -lt 1) { return (& $failure "'-Last' must be a positive integer.") }
         $normalized['Last'] = [int]$normalized['Last']
+    }
+    # FR-602: -RestoredFrom names a backup set, an integer of 1 or more.
+    if ($normalized.Contains('RestoredFrom')) {
+        if ([string]$normalized['RestoredFrom'] -cnotmatch '\A[0-9]{1,9}\z' -or [int]$normalized['RestoredFrom'] -lt 1) { return (& $failure "'-RestoredFrom' must be an integer of 1 or more.") }
+        $normalized['RestoredFrom'] = [int]$normalized['RestoredFrom']
     }
     if ($normalized.Contains('Name') -and ([string]$normalized['Name']).Length -gt $script:HarnessCliNameMaxLength) {
         return (& $failure "'-Name' is longer than $($script:HarnessCliNameMaxLength) characters.")
@@ -392,7 +403,7 @@ function Test-HarnessCliInvocation {
         if (-not $target.ok) { return (& $failure $target.message) }
         $normalized['TargetPath'] = $target.path
     }
-    foreach ($fileOption in @('TaskFile', 'SpecFile')) {
+    foreach ($fileOption in @('TaskFile', 'SpecFile', 'Verify')) {
         if ($normalized.Contains($fileOption)) {
             $file = Resolve-HarnessCliFile -Value ([string]$normalized[$fileOption]) -OptionName $fileOption
             if (-not $file.ok) { return (& $failure $file.message) }
@@ -429,8 +440,23 @@ function ConvertFrom-HarnessCliArguments {
     if ($items.Count -eq 0) { return (& $failure 'no command given.') }
     $commandToken = [string]$items[0]
     $canonicalCommand = $null
-    foreach ($name in $script:HarnessCliCommands.Keys) {
-        if ([string]::Equals($name, $commandToken, [System.StringComparison]::OrdinalIgnoreCase)) { $canonicalCommand = $name }
+    $index = 1
+    # D-608: 'proposal check' is two tokens. A single token holding a space never names a
+    # command; 'proposal' needs the sub-command 'check'.
+    if ([string]::Equals($commandToken, 'proposal', [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($items.Count -lt 2) { return (& $failure "the command 'proposal' needs its sub-command: 'proposal check'.") }
+        $subToken = [string]$items[1]
+        if (-not [string]::Equals($subToken, 'check', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return (& $failure ("unknown sub-command '" + (Format-HarnessIdForMessage -Id $subToken) + "' of 'proposal'; the only one is 'check'."))
+        }
+        $canonicalCommand = 'proposal check'
+        $index = 2
+    }
+    else {
+        foreach ($name in $script:HarnessCliCommands.Keys) {
+            if ($name.IndexOf([char]' ') -ge 0) { continue }
+            if ([string]::Equals($name, $commandToken, [System.StringComparison]::OrdinalIgnoreCase)) { $canonicalCommand = $name }
+        }
     }
     if ($null -eq $canonicalCommand) {
         if ($commandToken.StartsWith('-', [System.StringComparison]::Ordinal) -or $commandToken.Length -eq 0) { return (& $failure 'no command given: the first argument must be a command.') }
@@ -440,7 +466,6 @@ function ConvertFrom-HarnessCliArguments {
     $allowed = @($rule.Required) + @($rule.OneOf) + @($rule.Optional)
 
     $options = [ordered]@{}
-    $index = 1
     while ($index -lt $items.Count) {
         $token = [string]$items[$index]
         if (-not ($token.StartsWith('-', [System.StringComparison]::Ordinal) -and $token.Length -gt 1)) {
@@ -3362,6 +3387,553 @@ function Invoke-HarnessCliPhase5Command {
 
 function Invoke-HarnessCommandApprove { param($Command, $Options, $Context) Invoke-HarnessCliPhase5Command -Command $Command -Options $Options -Context $Context }
 function Invoke-HarnessCommandDevelop { param($Command, $Options, $Context) Invoke-HarnessCliPhase5Command -Command $Command -Options $Options -Context $Context }
+
+# ---------------------------------------------------------------------------
+# Handler: proposal check (Phase 6 package A; FR-602, FR-607, FR-608, D-605, D-607, D-608,
+# D-613, F-01, F-06, F-07, F-14, F-17, F-20)
+#
+#   proposal check -TargetPath <t> -RunId <develop run> [-Verify <file>]   apply check
+#   proposal check -TargetPath <t> -RunId <develop run> -RestoredFrom <n>  restore check
+#
+#   The preconditions refuse with one ERROR line and write nothing. Then the artifact lock
+#   of the target and the run's request.name (the lock of approve and develop), RUN_ID,
+#   the steps, the result file runs\<id>\application\check-<k>.json, and the develop
+#   manifest's optional keys application, artifacts (FR-607): its status, exitCode, error,
+#   stages and endedAtUtc stay those of develop. The target is opened for reading only; the
+#   only writes are under runs\<id>\ (application\, backup\<n>\, manifest.json). No target
+#   command, no model, no git. CONFLICT and WARNING lines print a path only when it passes
+#   FR-502 rule 1.
+# ---------------------------------------------------------------------------
+
+function New-HarnessCliCheckRefusal {
+    param([Parameter(Mandatory = $true)][string]$Category, [Parameter(Mandatory = $true)][string]$Message, [int]$ExitCode = 2)
+    return [pscustomobject]@{ ok = $false; category = $Category; message = $Message; exitCode = $ExitCode }
+}
+
+# The value of an optional member of a parsed manifest object, or $null.
+function Get-HarnessCliOptionalMember {
+    param([AllowNull()]$Object, [Parameter(Mandatory = $true)][string]$Name)
+
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+# The apply checks of a manifest's application.checks[] whose backup set is -Set and
+# complete (FR-602 -RestoredFrom); the latest one, or $null.
+function Find-HarnessCliCompleteBackup {
+    param([AllowNull()]$Manifest, [Parameter(Mandatory = $true)][int]$Set)
+
+    $application = Get-HarnessCliOptionalMember -Object $Manifest -Name 'application'
+    $found = $null
+    foreach ($check in @(Get-HarnessCliOptionalMember -Object $application -Name 'checks')) {
+        if ($null -eq $check -or ([string]$check.mode) -cne 'apply' -or $null -eq $check.backup) { continue }
+        if ((Test-HarnessCliJsonInteger $check.backup.set) -and [long]$check.backup.set -eq $Set -and $check.backup.complete -eq $true) { $found = $check }
+    }
+    return $found
+}
+
+# FR-602 preconditions and FR-608 "nothing" rows. Result { ok, category, message, exitCode }
+# or { ok = $true, ... the run }. Reads only runs\<id>\manifest.json, the target's
+# attributes and the -Verify file.
+function Test-HarnessCliProposalCheckRun {
+    param([Parameter(Mandatory = $true)]$Options, [Parameter(Mandatory = $true)][string]$HarnessRoot)
+
+    $runId = [string]$Options['RunId']
+    $shown = Format-HarnessIdForMessage -Id $runId
+    $runPath = Get-HarnessRunPath -HarnessRoot $HarnessRoot -RunId $runId
+    if (-not [System.IO.Directory]::Exists($runPath)) { return (New-HarnessCliCheckRefusal 'invalid_arguments' ("no run '" + $shown + "' exists.")) }
+    $manifestPath = Join-Path $runPath 'manifest.json'
+    $read = Read-HarnessCliRunManifest -ManifestPath $manifestPath
+    if (-not $read.ok) { return (New-HarnessCliCheckRefusal 'invalid_arguments' ("the manifest of run '" + $shown + "' is missing, unreadable or not valid.")) }
+    $manifest = $read.manifest
+    if (([string]$manifest.workflow) -cne 'develop') { return (New-HarnessCliCheckRefusal 'invalid_arguments' ("run '" + $shown + "' is not a develop run.")) }
+
+    $targetPath = [string]$Options['TargetPath']
+    $recorded = [string]$manifest.target.root
+    $same = $false
+    try {
+        if (-not [string]::IsNullOrEmpty($recorded)) {
+            $same = [string]::Equals([System.IO.Path]::GetFullPath($recorded).TrimEnd([char]'\'), [System.IO.Path]::GetFullPath($targetPath).TrimEnd([char]'\'), [System.StringComparison]::OrdinalIgnoreCase)
+        }
+    }
+    catch { $same = $false }
+    if (-not $same) { return (New-HarnessCliCheckRefusal 'invalid_arguments' ("-TargetPath is not the target of run '" + $shown + "'.")) }
+
+    $status = [string]$manifest.status
+    if ($status -ceq 'needs_input') { return (New-HarnessCliCheckRefusal 'needs_human_input' ("run '" + $shown + "' needs input (an approval or open questions); a new spec revision, approve and develop come first.") 3) }
+    if ($status -cne 'succeeded') { return (New-HarnessCliCheckRefusal 'invalid_arguments' ("run '" + $shown + "' did not succeed (status " + $status + "); only the proposal of a succeeded develop run can be checked.")) }
+    $proposal = Get-HarnessCliOptionalMember -Object $manifest -Name 'proposal'
+    if ($null -eq $proposal -or ([string]$proposal.status) -cne 'valid') { return (New-HarnessCliCheckRefusal 'invalid_arguments' ("the proposal of run '" + $shown + "' is not valid.")) }
+    $approval = Get-HarnessCliOptionalMember -Object $manifest.request -Name 'approval'
+    $name = [string]$manifest.request.name
+    if ($null -eq $approval -or -not (Test-HarnessCliName -Name $name)) { return (New-HarnessCliCheckRefusal 'invalid_arguments' ("run '" + $shown + "' records no approval or no valid name.")) }
+
+    $harnessDirectory = Join-Path $targetPath '.ai-harness'
+    if ([System.IO.Directory]::Exists($harnessDirectory) -and (Test-HarnessCliReparsePoint -Path $harnessDirectory)) {
+        return (New-HarnessCliCheckRefusal 'invalid_arguments' '<target>\.ai-harness is a reparse point (junction or symbolic link).')
+    }
+
+    $verifyLines = @()
+    if ($Options.Contains('Verify')) {
+        $verify = Test-HarnessApplicationVerifyFile -Path ([string]$Options['Verify']) -TargetRoot $targetPath -HarnessRoot $HarnessRoot
+        if (-not $verify.ok) { return (New-HarnessCliCheckRefusal 'invalid_arguments' ([string]$verify.message)) }
+        $verifyLines = @($verify.lines)
+    }
+    $restoredFrom = $null
+    if ($Options.Contains('RestoredFrom')) {
+        $restoredFrom = [int]$Options['RestoredFrom']
+        if ($null -eq (Find-HarnessCliCompleteBackup -Manifest $manifest -Set $restoredFrom)) {
+            return (New-HarnessCliCheckRefusal 'invalid_arguments' ("-RestoredFrom " + $restoredFrom + " names no complete backup set of run '" + $shown + "'."))
+        }
+    }
+    return [pscustomobject]@{
+        ok           = $true
+        runId        = $runId
+        runPath      = $runPath
+        manifestPath = $manifestPath
+        targetPath   = $targetPath
+        name         = $name
+        verify       = $verifyLines
+        restoredFrom = $restoredFrom
+    }
+}
+
+# A step's outcome that ends the check without conflicts (FR-608 rows with a result file).
+function Set-HarnessCliCheckOutcome {
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][string]$Result, [int]$ExitCode, [string]$Category, [string]$Message)
+
+    $State.result = $Result
+    $State.exitCode = $ExitCode
+    $State.error = [ordered]@{ category = $Category; message = (Format-HarnessCliText -Text $Message -MaxLength 500) }
+}
+
+function Add-HarnessCliCheckConflict {
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][string]$Code, [AllowNull()][string]$SubCode = $null, [AllowNull()][string]$Path = $null)
+    $State.conflicts.Add([pscustomobject][ordered]@{ code = $Code; subCode = $(if ([string]::IsNullOrEmpty($SubCode)) { $null } else { $SubCode }); path = $Path })
+}
+
+function Add-HarnessCliCheckWarning {
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][string]$Code, [AllowNull()][string]$Path = $null)
+    $State.warnings.Add([pscustomobject][ordered]@{ code = $Code; path = $Path })
+}
+
+# A path for a console line: only after it passed FR-502 rule 1 (NFR-503 pattern).
+function Format-HarnessCliCheckPath {
+    param([AllowNull()][string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return '-' }
+    if ($null -ne (Test-HarnessProposalPathForm -Path $Path)) { return '<path not shown>' }
+    return $Path
+}
+
+# The next free number of a run folder's series: 1 + the highest of -Used and of the
+# entries of -Directory named <prefix><n><suffix> (so nothing is ever overwritten).
+function Get-HarnessCliNextNumber {
+    param([int[]]$Used = @(), [Parameter(Mandatory = $true)][string]$Directory, [string]$Prefix = '', [string]$Suffix = '')
+
+    $highest = 0
+    foreach ($value in @($Used)) { if ($value -gt $highest) { $highest = $value } }
+    if ([System.IO.Directory]::Exists($Directory)) {
+        $pattern = '\A' + [regex]::Escape($Prefix) + '([0-9]{1,9})' + [regex]::Escape($Suffix) + '\z'
+        foreach ($entry in [System.IO.Directory]::GetFileSystemEntries($Directory)) {
+            $match = [regex]::Match([System.IO.Path]::GetFileName($entry), $pattern)
+            if ($match.Success -and [int]$match.Groups[1].Value -gt $highest) { $highest = [int]$match.Groups[1].Value }
+        }
+    }
+    return ($highest + 1)
+}
+
+# FR-602 apply check, steps 1 to 5 (step 6 is Complete-HarnessCliProposalCheck).
+function Invoke-HarnessCliApplyCheckSteps {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)]$Manifest)
+
+    # Step 1: proposal integrity.
+    $proposalDirectory = Join-Path $Run.RunPath 'proposal'
+    $proposalFile = Join-Path $proposalDirectory 'proposal.json'
+    $changed = $null
+    $document = $null
+    if (-not [System.IO.File]::Exists($proposalFile)) { $changed = 'proposal.json' }
+    elseif ((Get-HarnessFileSha256 -Path $proposalFile) -cne [string]$Manifest.proposal.sha256) { $changed = 'proposal.json' }
+    else {
+        try { $document = ConvertFrom-Json -InputObject (Read-HarnessTextFile -Path $proposalFile) -ErrorAction Stop }
+        catch { $changed = 'proposal.json' }
+    }
+    if ($null -eq $changed) {
+        foreach ($file in @($document.files)) {
+            if ($null -eq $file -or -not (Test-HarnessCliJsonInteger $file.index) -or [long]$file.index -lt 1 -or [long]$file.index -gt 999) { $changed = 'proposal.json'; break }
+            $contentName = Get-HarnessProposalContentFileName -Index ([int]$file.index)
+            $contentPath = Join-Path (Join-Path $proposalDirectory 'files') $contentName
+            if (-not [System.IO.File]::Exists($contentPath) -or (Get-HarnessFileSha256 -Path $contentPath) -cne [string]$file.sha256) { $changed = $contentName; break }
+        }
+    }
+    if ($null -ne $changed) {
+        Set-HarnessCliCheckOutcome -State $State -Result 'error' -ExitCode 2 -Category 'stage_failed' -Message ('proposal artifact changed since develop: ' + $changed)
+        return
+    }
+
+    # Step 2: the approval is still the one develop used.
+    $approval = Test-HarnessCliApproval -HarnessRoot $Run.Root -TargetPath $Run.TargetPath -Name $Run.Name
+    $approvalMessage = $null
+    if (-not $approval.ok) { $approvalMessage = [string]$approval.message }
+    else {
+        $used = $Manifest.request.approval
+        if (-not (Test-HarnessCliJsonInteger $used.specRevision) -or [long]$approval.record.revision -ne [long]$used.specRevision -or ([string]$approval.record.specSha256) -cne [string]$used.specSha256) {
+            $approvalMessage = "Approval changed: the approval record now names another revision or specification hash than the one this develop run used; run 'harness develop' again for the approved revision."
+        }
+    }
+    if ($null -ne $approvalMessage) {
+        Set-HarnessCliCheckOutcome -State $State -Result 'needs_input' -ExitCode 3 -Category 'needs_human_input' -Message $approvalMessage
+        return
+    }
+
+    $root = Get-HarnessProposalCanonicalRoot -TargetRoot $Run.TargetPath
+    $items = @(Get-HarnessApplicationItems -Document $document)
+    $State.items = $items
+    $contextFiles = @()
+    $context = Get-HarnessCliOptionalMember -Object $Manifest -Name 'context'
+    if ($null -ne $context) { $contextFiles = @($context.files) }
+
+    $current = $null
+    try {
+        # Step 3: the FR-502 path rules, now.
+        foreach ($item in $items) {
+            $current = $item
+            $rules = Test-HarnessProposalPathRules -Root $root -Path $item.path
+            if (([string]$item.kind) -ceq 'change' -and $null -ne $rules.issue -and ([string]$rules.issue.code) -ceq 'path_protected') {
+                $item.protected = $true
+                Add-HarnessCliCheckWarning -State $State -Code 'change_protected' -Path $item.path
+                $State.protectedChanges.Add([string]$item.path)
+                $rules = Test-HarnessProposalPathRules -Root $root -Path $item.path -SkipProtected
+            }
+            if ($null -ne $rules.issue) {
+                # An attribute that cannot be read is a read failure (F-06), not a conflict.
+                if (([string]$rules.issue.fixed) -ceq 'invalid path (unreadable)') { throw 'read_failure' }
+                Add-HarnessCliCheckConflict -State $State -Code 'path_rule' -SubCode ([string]$rules.issue.code) -Path $item.path
+            }
+            else { $item.state = $rules.state }
+        }
+        if ($State.conflicts.Count -gt 0) { return }
+
+        # Step 4: state, staleness and size.
+        foreach ($item in $items) {
+            $current = $item
+            $pathState = $item.state
+            $item.existed = [bool]$pathState.exists
+            $isFile = ([bool]$pathState.exists -and -not [bool]$pathState.isDirectory)
+            if ($isFile) {
+                $read = Read-HarnessApplicationFileState -FullPath $pathState.fullPath
+                $item.sha256 = $read.sha256
+                $item.sizeBytes = $read.sizeBytes
+                $item.lineEndings = $read.lineEndings
+            }
+            if (([string]$item.kind) -ceq 'file') {
+                $code = Get-HarnessApplicationFileConflict -Action ([string]$item.action) -Exists ([bool]$pathState.exists) -IsDirectory ([bool]$pathState.isDirectory) -Sha256 $item.sha256 -CurrentSha256 ([string]$item.currentSha256)
+                if ($null -ne $code) { Add-HarnessCliCheckConflict -State $State -Code $code -Path $item.path }
+                continue
+            }
+            if ($item.protected) { continue }
+            $code = Get-HarnessApplicationChangeConflict -Exists ([bool]$pathState.exists) -IsDirectory ([bool]$pathState.isDirectory)
+            if ($null -ne $code) { Add-HarnessCliCheckConflict -State $State -Code $code -Path $item.path; continue }
+            $record = Find-HarnessApplicationContextRecord -ContextFiles $contextFiles -Path $item.path
+            if (Test-HarnessApplicationContextChanged -Record $record -Exists $isFile -Sha256 $item.sha256) { Add-HarnessCliCheckWarning -State $State -Code 'change_context_changed' -Path $item.path }
+        }
+        $current = $null
+        $toBackUp = @($items | Where-Object { -not $_.protected })
+        foreach ($conflict in @(Get-HarnessApplicationSizeConflicts -Entries $toBackUp)) {
+            Add-HarnessCliCheckConflict -State $State -Code ([string]$conflict.code) -Path ([string]$conflict.path)
+        }
+    }
+    catch {
+        $where = ''
+        if ($null -ne $current) { $where = ': ' + (Format-HarnessCliCheckPath -Path ([string]$current.path)) }
+        Set-HarnessCliCheckOutcome -State $State -Result 'error' -ExitCode 2 -Category 'stage_failed' -Message ('a target path could not be read (locked, access denied or its attributes unreadable); nothing was backed up' + $where)
+        return
+    }
+    if ($State.conflicts.Count -gt 0) { return }
+
+    # Step 5: the backup set runs\<id>\backup\<n>\ (never overwritten).
+    $backupDirectory = Join-Path $Run.RunPath 'backup'
+    $usedSets = @()
+    $application = Get-HarnessCliOptionalMember -Object $Manifest -Name 'application'
+    foreach ($check in @(Get-HarnessCliOptionalMember -Object $application -Name 'checks')) {
+        if ($null -ne $check -and $null -ne $check.backup -and (Test-HarnessCliJsonInteger $check.backup.set)) { $usedSets += [int]$check.backup.set }
+    }
+    $set = 1
+    try { $set = Get-HarnessCliNextNumber -Used $usedSets -Directory $backupDirectory } catch { $set = 1 + @($usedSets | Measure-Object -Maximum).Maximum }
+    $State.backup = [ordered]@{ set = [int]$set; files = 0; bytes = [long]0; complete = $false; indexSha256 = $null }
+    $current = $null
+    try {
+        $setDirectory = Join-Path $backupDirectory ([string]$set)
+        if ([System.IO.Directory]::Exists($setDirectory) -or [System.IO.File]::Exists($setDirectory)) { throw 'the backup set folder exists already' }
+        [void][System.IO.Directory]::CreateDirectory($setDirectory)
+        $entries = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($item in $toBackUp) {
+            $current = $item
+            $backupFile = $null
+            if ([bool]$item.existed) {
+                $destination = Join-Path $setDirectory ([string]$item.backupName)
+                $copySha = Copy-HarnessApplicationBackupFile -Source $item.state.fullPath -Destination $destination -SetDirectory $setDirectory
+                if ($copySha -cne [string]$item.sha256) { throw 'the copy differs from the source' }
+                $backupFile = [string]$item.backupName
+                $State.backup.files = [int]$State.backup.files + 1
+                $State.backup.bytes = [long]$State.backup.bytes + [long]$item.sizeBytes
+            }
+            $entries.Add([ordered]@{
+                    path        = [string]$item.path
+                    kind        = [string]$item.kind
+                    action      = [string]$item.action
+                    existed     = [bool]$item.existed
+                    sha256      = $item.sha256
+                    sizeBytes   = $(if ([bool]$item.existed) { [long]$item.sizeBytes } else { $null })
+                    lineEndings = $item.lineEndings
+                    backupFile  = $backupFile
+                })
+        }
+        $current = $null
+        $index = [ordered]@{ schemaVersion = 1; runId = $Run.RunId; set = [int]$set; checkAttempt = [int]$State.attempt; createdAtUtc = (Get-HarnessUtcTimestamp); entries = @($entries.ToArray()) }
+        $indexPath = Join-Path $setDirectory 'index.json'
+        Write-HarnessManifest -Path $indexPath -Manifest $index
+        $State.backup.indexSha256 = Get-HarnessFileSha256 -Path $indexPath
+        $State.backup.complete = $true
+    }
+    catch {
+        $where = ''
+        if ($null -ne $current) { $where = ': ' + (Format-HarnessCliCheckPath -Path ([string]$current.path)) }
+        Set-HarnessCliCheckOutcome -State $State -Result 'error' -ExitCode 2 -Category 'stage_failed' -Message ('the backup failed (a read, a write or a hash differs); backup set ' + $set + ' is incomplete' + $where)
+    }
+}
+
+# FR-602 restore check, steps R1 and R2 (R3 is Complete-HarnessCliProposalCheck).
+function Invoke-HarnessCliRestoreCheckSteps {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)]$Manifest)
+
+    $set = [int]$Run.RestoredFrom
+    $entry = Find-HarnessCliCompleteBackup -Manifest $Manifest -Set $set
+    $indexPath = Join-Path (Join-Path (Join-Path $Run.RunPath 'backup') ([string]$set)) 'index.json'
+    $changedMessage = 'backup index changed since the check: backup\' + $set + '\index.json'
+    if ($null -eq $entry -or -not [System.IO.File]::Exists($indexPath) -or (Get-HarnessFileSha256 -Path $indexPath) -cne [string]$entry.backup.indexSha256) {
+        Set-HarnessCliCheckOutcome -State $State -Result 'error' -ExitCode 2 -Category 'stage_failed' -Message $changedMessage
+        return
+    }
+    $index = $null
+    try { $index = ConvertFrom-Json -InputObject (Read-HarnessTextFile -Path $indexPath) -ErrorAction Stop }
+    catch { $index = $null }
+    if ($null -eq $index -or $null -eq $index.PSObject.Properties['entries']) {
+        Set-HarnessCliCheckOutcome -State $State -Result 'error' -ExitCode 2 -Category 'stage_failed' -Message $changedMessage
+        return
+    }
+
+    $root = Get-HarnessProposalCanonicalRoot -TargetRoot $Run.TargetPath
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    $current = $null
+    try {
+        foreach ($record in @($index.entries)) {
+            if ($null -eq $record) { continue }
+            $item = [pscustomobject][ordered]@{
+                path = [string]$record.path; kind = [string]$record.kind; action = [string]$record.action; protected = $false
+                existed = $null; sha256 = $null; sizeBytes = $null; lineEndings = $null
+            }
+            $items.Add($item)
+            $current = $item
+            $rules = Test-HarnessProposalPathRules -Root $root -Path $item.path
+            if ($null -ne $rules.issue) {
+                if (([string]$rules.issue.fixed) -ceq 'invalid path (unreadable)') { throw 'read_failure' }
+                Add-HarnessCliCheckConflict -State $State -Code 'path_rule' -SubCode ([string]$rules.issue.code) -Path $item.path
+                continue
+            }
+            $pathState = $rules.state
+            $item.existed = [bool]$pathState.exists
+            $isFile = ([bool]$pathState.exists -and -not [bool]$pathState.isDirectory)
+            if ($isFile) {
+                $read = Read-HarnessApplicationFileState -FullPath $pathState.fullPath
+                $item.sha256 = $read.sha256
+                $item.sizeBytes = $read.sizeBytes
+                $item.lineEndings = $read.lineEndings
+            }
+            if ($record.existed -eq $true) {
+                if (-not $isFile -or -not [string]::Equals([string]$item.sha256, [string]$record.sha256, [System.StringComparison]::OrdinalIgnoreCase)) { Add-HarnessCliCheckConflict -State $State -Code 'not_restored' -Path $item.path }
+            }
+            elseif ([bool]$pathState.exists) { Add-HarnessCliCheckConflict -State $State -Code 'not_removed' -Path $item.path }
+        }
+    }
+    catch {
+        $where = ''
+        if ($null -ne $current) { $where = ': ' + (Format-HarnessCliCheckPath -Path ([string]$current.path)) }
+        Set-HarnessCliCheckOutcome -State $State -Result 'error' -ExitCode 2 -Category 'stage_failed' -Message ('a target path could not be read (locked, access denied or its attributes unreadable)' + $where)
+    }
+    $State.items = @($items.ToArray())
+}
+
+# FR-602 step 6 / R3 and FR-607: the result, the CONFLICT and WARNING lines, the result
+# file, then the manifest (application, artifacts; nothing else of it changes).
+function Complete-HarnessCliProposalCheck {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)]$State)
+
+    $State.endedAtUtc = Get-HarnessUtcTimestamp
+    if ($null -eq $State.result) {
+        if ($State.conflicts.Count -gt 0) {
+            Set-HarnessCliCheckOutcome -State $State -Result 'conflicts' -ExitCode 1 -Category 'validation_failed' -Message ('proposal check found ' + $State.conflicts.Count + ' conflicts; first: ' + [string]$State.conflicts[0].code)
+        }
+        else {
+            $State.result = 'passed'
+            $State.exitCode = 0
+            $State.error = $null
+        }
+    }
+    foreach ($conflict in $State.conflicts) {
+        $code = [string]$conflict.code
+        if (-not [string]::IsNullOrEmpty([string]$conflict.subCode)) { $code = $code + '/' + [string]$conflict.subCode }
+        Write-Output ('CONFLICT: ' + $code + ' ' + (Format-HarnessCliCheckPath -Path ([string]$conflict.path)))
+    }
+    foreach ($warning in $State.warnings) { Write-Output ('WARNING: ' + [string]$warning.code + ' ' + (Format-HarnessCliCheckPath -Path ([string]$warning.path))) }
+
+    $applicationDirectory = Join-Path $Run.RunPath 'application'
+    [void][System.IO.Directory]::CreateDirectory($applicationDirectory)
+    $leaf = 'check-' + [int]$State.attempt + '.json'
+    $resultPath = Join-Path $applicationDirectory $leaf
+    Write-HarnessManifest -Path $resultPath -Manifest (New-HarnessApplicationCheckDocument -RunId $Run.RunId -State $State)
+    $resultSha = Get-HarnessFileSha256 -Path $resultPath
+
+    $read = Read-HarnessCliRunManifest -ManifestPath $Run.ManifestPath
+    if (-not $read.ok) { throw 'internal_error: the develop manifest cannot be read again.' }
+    $plain = ConvertTo-HarnessPlainData -Value $read.manifest
+    $application = $null
+    if ($plain.Contains('application') -and $null -ne $plain['application']) { $application = $plain['application'] }
+    else { $application = [ordered]@{ checks = @(); records = @(); status = $null } }
+    $checks = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($check in @($application['checks'])) { if ($null -ne $check) { $checks.Add($check) } }
+    $restoredFrom = $null
+    if ($null -ne $State.restoredFrom) { $restoredFrom = [int]$State.restoredFrom }
+    $checks.Add([ordered]@{
+            attempt      = [int]$State.attempt
+            mode         = [string]$State.mode
+            startedAtUtc = [string]$State.startedAtUtc
+            endedAtUtc   = [string]$State.endedAtUtc
+            exitCode     = [int]$State.exitCode
+            result       = [string]$State.result
+            error        = $State.error
+            conflicts    = [int]$State.conflicts.Count
+            warnings     = [int]$State.warnings.Count
+            verifyLines  = [int]@($State.verify).Count
+            restoredFrom = $restoredFrom
+            file         = ('application\' + $leaf)
+            sha256       = $resultSha
+            backup       = $State.backup
+        })
+    $application['checks'] = @($checks.ToArray())
+    if (-not $application.Contains('records') -or $null -eq $application['records']) { $application['records'] = @() }
+    $application['status'] = Get-HarnessApplicationStatus -Mode ([string]$State.mode) -Result ([string]$State.result)
+    $plain['application'] = $application
+    $artifacts = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($artifact in @($plain['artifacts'])) { if ($null -ne $artifact) { $artifacts.Add($artifact) } }
+    $artifacts.Add([ordered]@{ role = 'application-check'; root = 'run'; path = ('application\' + $leaf); sha256 = $resultSha; trust = 'deterministic-check' })
+    if ($null -ne $State.backup -and $State.backup.complete -eq $true) {
+        $artifacts.Add([ordered]@{ role = 'backup-index'; root = 'run'; path = ('backup\' + [int]$State.backup.set + '\index.json'); sha256 = [string]$State.backup.indexSha256; trust = 'deterministic-check' })
+    }
+    $plain['artifacts'] = @($artifacts.ToArray())
+    Write-HarnessManifest -Path $Run.ManifestPath -Manifest $plain
+
+    $Run.ExitCode = [int]$State.exitCode
+    $Run.Error = $State.error
+}
+
+# After the preconditions: the artifact lock, RUN_ID, the steps of the mode, step 6.
+function Invoke-HarnessCliProposalCheckRun {
+    param([Parameter(Mandatory = $true)]$Run)
+
+    $name = [string]$Run.Name
+    $Run.ArtifactLock = Enter-HarnessArtifactLock -TargetPath $Run.TargetPath -Name $name
+    if (-not $Run.ArtifactLock.Acquired) {
+        $Run.Refused = $true
+        $Run.Error = [ordered]@{ category = 'artifact_in_use'; message = (Get-HarnessArtifactLockMessage -State $Run.ArtifactLock -Name $name) }
+        return
+    }
+    $Run.Started = $true
+    Write-Output ('RUN_ID: ' + $Run.RunId)
+
+    $read = Read-HarnessCliRunManifest -ManifestPath $Run.ManifestPath
+    if (-not $read.ok) { throw 'internal_error: the develop manifest cannot be read again under the lock.' }
+    $manifest = $read.manifest
+    $application = Get-HarnessCliOptionalMember -Object $manifest -Name 'application'
+    $used = @()
+    foreach ($check in @(Get-HarnessCliOptionalMember -Object $application -Name 'checks')) {
+        if ($null -ne $check -and (Test-HarnessCliJsonInteger $check.attempt)) { $used += [int]$check.attempt }
+    }
+    $mode = 'apply'
+    if ($null -ne $Run.RestoredFrom) { $mode = 'restore' }
+    $State = @{
+        attempt          = (Get-HarnessCliNextNumber -Used $used -Directory (Join-Path $Run.RunPath 'application') -Prefix 'check-' -Suffix '.json')
+        mode             = $mode
+        restoredFrom     = $Run.RestoredFrom
+        startedAtUtc     = (Get-HarnessUtcTimestamp)
+        endedAtUtc       = $null
+        result           = $null
+        exitCode         = 2
+        error            = $null
+        conflicts        = (New-Object 'System.Collections.Generic.List[object]')
+        warnings         = (New-Object 'System.Collections.Generic.List[object]')
+        protectedChanges = (New-Object 'System.Collections.Generic.List[string]')
+        verify           = @($Run.Verify)
+        items            = @()
+        backup           = $null
+    }
+    $Run.State = $State
+    if ($mode -ceq 'restore') { Invoke-HarnessCliRestoreCheckSteps -Run $Run -State $State -Manifest $manifest }
+    else { Invoke-HarnessCliApplyCheckSteps -Run $Run -State $State -Manifest $manifest }
+    Complete-HarnessCliProposalCheck -Run $Run -State $State
+}
+
+function Invoke-HarnessCommandProposalCheck {
+    param($Command, $Options, $Context)
+
+    $root = [string]$Context.HarnessRoot
+    $pre = Test-HarnessCliProposalCheckRun -Options $Options -HarnessRoot $root
+    if (-not $pre.ok) {
+        Write-HarnessCliError -Token ([string]$pre.category) -Text ([string]$pre.message)
+        $Context.ExitCode = [int]$pre.exitCode
+        return
+    }
+    $harnessCheckRun = @{
+        Root         = $root
+        RunId        = [string]$pre.runId
+        RunPath      = [string]$pre.runPath
+        ManifestPath = [string]$pre.manifestPath
+        TargetPath   = [string]$pre.targetPath
+        Name         = [string]$pre.name
+        Verify       = @($pre.verify)
+        RestoredFrom = $pre.restoredFrom
+        ArtifactLock = $null
+        Refused      = $false
+        Started      = $false
+        State        = $null
+        ExitCode     = 2
+        Error        = $null
+    }
+    try { Invoke-HarnessCliProposalCheckRun -Run $harnessCheckRun }
+    catch {
+        $harnessCheckRun.ExitCode = 2
+        $harnessCheckRun.Error = [ordered]@{ category = 'internal_error'; message = (Get-HarnessCliTokenText -Message ([string]$_.Exception.Message) -Token 'internal_error') }
+    }
+    finally { Exit-HarnessArtifactLock -State $harnessCheckRun.ArtifactLock }
+
+    if (-not $harnessCheckRun.Started) {
+        $category = 'internal_error'
+        $text = 'The check failed before it started.'
+        if ($null -ne $harnessCheckRun.Error) { $category = [string]$harnessCheckRun.Error.category; $text = [string]$harnessCheckRun.Error.message }
+        Write-HarnessCliError -Token $category -Text $text
+        $Context.ExitCode = 2
+        return
+    }
+    if ($harnessCheckRun.ExitCode -ne 0) {
+        $category = 'internal_error'
+        $text = 'The check failed.'
+        if ($null -ne $harnessCheckRun.Error) { $category = [string]$harnessCheckRun.Error.category; $text = [string]$harnessCheckRun.Error.message }
+        Write-HarnessCliError -Token $category -Text $text
+    }
+    Write-Output ('MANIFEST: ' + $harnessCheckRun.ManifestPath)
+    $Context.ExitCode = [int]$harnessCheckRun.ExitCode
+}
 
 # ---------------------------------------------------------------------------
 # The entry point

@@ -83,7 +83,7 @@ The audit also used source tags in its requirements: `USER`, an approved decisio
 **Decisions approved before the audit** (DECISION):
 
 - Claude Code is the primary orchestrator.
-- Ollama agents remain local, specialized, and without permission to write files or run commands.
+- Model providers stay text-only, local first: agents are specialized and have no permission to write files or run commands. (Amended by Phase 7 decision D-708; it read "Ollama agents remain local, specialized, and without permission to write files or run commands.")
 - Claude selects relevant project context and delegates appropriate tasks to local agents.
 - Local outputs are untrusted drafts, never proof of successful verification.
 - Claude reviews and applies changes using its permission-controlled editing capabilities.
@@ -615,7 +615,7 @@ The addendum (section 9) adds Phase 2 candidates measured after the audit.
 
 | Mandatory `[M]` | Optional later `[O]` | Out of scope `[X]` |
 |---|---|---|
-| Phase 0 fixes; registry v2 with v1 compatibility; shared library; budget enforcement; telemetry v2; CLI and manifests; background runs, `status` and `cancel`; artifact layout; `CLAUDE.md`, skill and read-only subagent; proposal parser; stale check, backup and record | streaming transport and heartbeat (O-10); `num_predict`; `name:latest` normalization; secret-content scanning; run cleanup; queue or model lock; `format: json` proposals; local architect, QA or code-review agents; automatic retry with backoff; telemetry dashboard | MCP server; local agents with tools, file or exec access; harness auto-apply; commit, push or deploy automation; cloud model integration in the harness; GUI; PowerShell 7 or cross-platform port; automatic context selection by embeddings |
+| Phase 0 fixes; registry v2 with v1 compatibility; shared library; budget enforcement; telemetry v2; CLI and manifests; background runs, `status` and `cancel`; artifact layout; `CLAUDE.md`, skill and read-only subagent; proposal parser; stale check, backup and record; model providers and escalation, text-only, with a per-target opt-in and spend limits (Phase 7, moved from `[X]` by D-708) | streaming transport and heartbeat (O-10); `num_predict`; `name:latest` normalization; secret-content scanning; run cleanup; queue or model lock; `format: json` proposals; local architect, QA or code-review agents; automatic retry with backoff; telemetry dashboard | MCP server; local agents with tools, file or exec access; harness auto-apply; commit, push or deploy automation; GUI; PowerShell 7 or cross-platform port; automatic context selection by embeddings |
 
 ---
 

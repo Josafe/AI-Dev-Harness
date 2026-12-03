@@ -335,7 +335,7 @@ $expectedAllowCommands = @(
 $expectedAskCommands = @(
     "$canon specify *", "$canon review *", "$canon revise *", "$canon scan *", "$canon context *",
     "$canon architecture *", "$canon plan *", "$canon qa *", "$canon code-review *", "$canon develop *",
-    "$canon approve *", "git push", "git push *"
+    "$canon approve *", "$canon proposal check *", "$canon record *", "git push", "git push *"
 )
 $expectedDenyPatterns = @(
     ".env*", "*.pem", "*.key", ".credentials.json", "*.p12", "*.pfx", "*.ppk", "id_rsa*", "id_ed25519*",
@@ -353,6 +353,13 @@ $expectedDeny += "Edit(/runs/**)"
 $expectedDeny += "Edit(/logs/**)"
 $expectedDeny += "Edit(**/.ai-harness/approvals/**)"
 $expectedDeny += "Edit(//**/.ai-harness/approvals/**)"
+$expectedDeny += "Edit(**/.ai-harness/changes/**)"       # FR-610: the application record is written only by record
+$expectedDeny += "Edit(//**/.ai-harness/changes/**)"
+
+# FR-610, D-601: the one PreToolUse hook. A literal table, not read from settings.json.
+$expectedHookMatcher = "Bash|PowerShell"
+$expectedHookCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1"'
+$expectedHookIfs = @("Bash(*harness.ps1*)", "PowerShell(*harness.ps1*)")
 
 # Sample commands: the text after "<canon> " (or a whole command when Whole is set) and the
 # expected decision. They are decided for both tools, with the same result.
@@ -382,6 +389,14 @@ $commandSamples = @(
     @{ Cmd = "code-review -TargetPath x"; Want = "ask" },
     @{ Cmd = "develop -TargetPath x"; Want = "ask" },
     @{ Cmd = "approve -TargetPath x -Name n -Revision 0 -ApprovedBy h"; Want = "ask" },
+    @{ Cmd = "proposal check -TargetPath x -RunId r"; Want = "ask" },
+    @{ Cmd = "proposal check -TargetPath x -RunId r -Verify v.txt"; Want = "ask" },
+    @{ Cmd = "proposal check -TargetPath x -RunId r -RestoredFrom 1"; Want = "ask" },
+    @{ Cmd = "record -TargetPath x -RunId r -Applied a.ts -ApprovedBy h -NotVerified"; Want = "ask" },
+    @{ Cmd = "record -TargetPath x -RunId r -Applied a.ts -ApprovedBy h -CommandFile c.txt -ExitCode 0"; Want = "ask" },
+    @{ Cmd = "proposal foo -TargetPath x"; Want = "none" },
+    @{ Cmd = "proposal"; Want = "none" },
+    @{ Cmd = "record"; Want = "ask" },
     @{ Cmd = "specify -TargetPath x -Name n -Task t > out.txt"; Want = "ask" },
     @{ Cmd = "status -RunId x > out.txt"; Want = "none" },
     @{ Cmd = "status -RunId x >> out.txt"; Want = "none" },
@@ -420,6 +435,8 @@ $editSamples = @(
     @{ Path = ".env"; Want = "deny" },
     @{ Path = ".ai-harness/approvals/x.approval.json"; Want = "deny" },
     @{ Path = "D:\other\target\.ai-harness\approvals\x.approval.json"; Want = "deny" },
+    @{ Path = ".ai-harness/changes/x.json"; Want = "deny" },
+    @{ Path = "D:\other\target\.ai-harness\changes\x.json"; Want = "deny" },
     @{ Path = ".ai-harness/specs/x.md"; Want = "none" },
     @{ Path = "specs/a.md"; Want = "none" },
     @{ Path = "docs/runs/x.md"; Want = "none" },
@@ -465,13 +482,39 @@ function Get-StringSetDifference {
     return @($found.ToArray())
 }
 
+# Findings of the hooks entry (FR-610, D-601): exactly one event, PreToolUse, one matcher entry
+# "Bash|PowerShell" (on Windows a matcher "Bash" alone never fires for the PowerShell tool), and
+# one handler per tool, each filtered by an "if" on harness.ps1, so no process starts for any other
+# command. Other hook events, a handler without "if" and any other command are findings.
+function Get-HooksFindings {
+    param($Settings)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    if ($null -eq $Settings.PSObject.Properties["hooks"]) { $found.Add("settings.json has no hooks entry (D-601)"); return @($found.ToArray()) }
+    $events = @($Settings.hooks.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($events.Count -ne 1 -or $events[0] -cne "PreToolUse") { $found.Add("hooks must hold exactly the event PreToolUse: [$($events -join ',')]"); return @($found.ToArray()) }
+    $entries = @($Settings.hooks.PreToolUse)
+    if ($entries.Count -ne 1) { $found.Add("PreToolUse must hold exactly one matcher entry: $($entries.Count)"); return @($found.ToArray()) }
+    if ([string]$entries[0].matcher -cne $expectedHookMatcher) { $found.Add("hook matcher is not [$expectedHookMatcher]: [$($entries[0].matcher)]") }
+    $handlers = @($entries[0].hooks)
+    if ($handlers.Count -ne $expectedHookIfs.Count) { $found.Add("the hook entry must hold $($expectedHookIfs.Count) handlers: $($handlers.Count)"); return @($found.ToArray()) }
+    $ifs = @($handlers | ForEach-Object { [string]$_.if })
+    foreach ($i in $expectedHookIfs) { if ($ifs -cnotcontains $i) { $found.Add("no hook handler with the if filter [$i]") } }
+    foreach ($h in $handlers) {
+        if ([string]$h.type -cne "command") { $found.Add("hook handler type is not command: [$($h.type)]") }
+        if ([string]$h.command -cne $expectedHookCommand) { $found.Add("hook command differs from the expected one: [$($h.command)]") }
+        if ([string]::IsNullOrWhiteSpace([string]$h.if)) { $found.Add("a hook handler has no if filter (it would start powershell.exe on every shell call)") }
+    }
+    return @($found.ToArray())
+}
+
 # Findings of the structure of settings.json (FR-404, NFR-405).
 function Get-SettingsFindings {
     param($Settings)
     $found = New-Object 'System.Collections.Generic.List[string]'
 
     $topKeys = @($Settings.PSObject.Properties | ForEach-Object { $_.Name })
-    foreach ($k in $topKeys) { if (@('$schema', "permissions") -cnotcontains $k) { $found.Add("unexpected top-level key: $k") } }
+    foreach ($k in $topKeys) { if (@('$schema', "permissions", "hooks") -cnotcontains $k) { $found.Add("unexpected top-level key: $k") } }
+    foreach ($f in (Get-HooksFindings $Settings)) { $found.Add($f) }
     if ($topKeys -cnotcontains "permissions") { $found.Add("no permissions key"); return @($found.ToArray()) }
 
     $permKeys = @($Settings.permissions.PSObject.Properties | ForEach-Object { $_.Name })
@@ -534,8 +577,12 @@ function Get-ClaudeMdFindings {
     & $need ((Remove-CodeFromMarkdown $Text) -match '(?m)^@AGENTS\.md[ \t]*$') "a line @AGENTS.md outside any code span or fence"
     & $need ($Text.Contains("powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1")) "the canonical invocation"
     foreach ($w in @("RUN_ID:", "ERROR:", "MANIFEST:", "status -RunId", ".ai-harness", "runs", "[UNTRUSTED DRAFT]", "/harness", "harness-reviewer",
-            "develop", "approve", "Phase 6", "Phases 4 and 5 apply nothing", ".ai-harness\approvals")) {
+            "develop", "approve", "Phase 6", ".ai-harness\approvals", ".ai-harness\changes", "pre-authorized", "subshell", "proposal check", "record")) {
         & $need ($Text.Contains($w)) "the text '$w'"
+    }
+    # FR-610: Phase 5 is no longer the last phase that applies nothing.
+    foreach ($old in @("Phases 4 and 5 apply nothing", "applying is Phase 6")) {
+        if ($Text.Contains($old)) { $found.Add("CLAUDE.md still says '$old' (FR-610)") }
     }
     # FR-508: develop and approve are workflow commands; the unsupported list keeps four.
     $unsupportedLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Unsupported \(exit 4\)' } | Select-Object -First 1)
@@ -546,7 +593,11 @@ function Get-ClaudeMdFindings {
     }
     $workflowLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Workflow commands' } | Select-Object -First 1)
     if ($workflowLine.Count -eq 0) { $found.Add("CLAUDE.md lacks: a line 'Workflow commands'") }
-    else { foreach ($c in @("develop", "approve")) { & $need (([string]$workflowLine[0]).Contains("``$c``")) "'$c' among the workflow commands (FR-508)" } }
+    else {
+        # only the list before "Always pass": the F-10 sentence names two of them again
+        $listPart = ([string]$workflowLine[0] -split 'Always pass')[0]
+        foreach ($c in @("develop", "approve", "proposal check", "record")) { & $need ($listPart.Contains("``$c``")) "'$c' among the workflow commands (FR-508, FR-610)" }
+    }
     $codeLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Exit codes' } | Select-Object -First 1)
     if ($codeLine.Count -eq 0) { $found.Add("CLAUDE.md lacks: a line 'Exit codes'") }
     else {
@@ -564,6 +615,18 @@ function Get-ClaudeMdFindings {
     & $need (@($sentences | Where-Object { $_ -match 'Bash tool' -and $_ -match 'PowerShell tool' -and $_ -match 'prompt' }).Count -gt 0) "one sentence with 'Bash tool', 'PowerShell tool' and 'prompt' (QA-07)"
     # QA-04 (D-417): the main session writes [HARNESS-REVIEWER]; the subagent writes no bracketed label.
     & $need (@($sentences | Where-Object { $_.Contains('[HARNESS-REVIEWER]') -and $_ -match 'main session' -and $_ -match '\bwrite\b' }).Count -gt 0) "one sentence saying the main session writes [HARNESS-REVIEWER] (QA-04, D-417)"
+    # FR-610 (F-10): the -RunId of proposal check and record is the develop run's id.
+    & $need (@($sentences | Where-Object { $_ -match 'proposal check' -and $_ -match '`record`' -and $_ -match '-RunId' -and $_ -match '`develop` run' }).Count -gt 0) "one sentence saying that for 'proposal check' and 'record' the -RunId is the id of the develop run (F-10)"
+    # FR-610 (D-416): both commands are in the Worktree rule.
+    $worktreeLine = @($Text -split "\r?\n" | Where-Object { $_ -match 'Worktree' -and $_ -match 'D-416' } | Select-Object -First 1)
+    if ($worktreeLine.Count -eq 0) { $found.Add("CLAUDE.md lacks: the Worktree rule line (D-416)") }
+    else { foreach ($c in @("proposal check", "record")) { & $need (([string]$worktreeLine[0]).Contains("``$c``")) "'$c' in the Worktree rule (D-416)" } }
+    # FR-610 (D-614): the owner approves each application; the shell stays in the harness root for target commands.
+    & $need (@($sentences | Where-Object { $_ -match 'Phase 6' -and $_ -match 'approval each time' -and $_ -match 'D-614' }).Count -gt 0) "one sentence with 'Phase 6', 'approval each time' and D-614"
+    & $need (@($sentences | Where-Object { $_ -match 'nothing is pre-authorized' }).Count -gt 0) "the sentence 'nothing is pre-authorized'"
+    & $need (@($sentences | Where-Object { $_ -match 'target command' -and $_ -match 'subshell' -and $_ -match 'harness root' }).Count -gt 0) "one sentence with 'target command', 'subshell' and 'harness root' (FR-609)"
+    & $need (@($sentences | Where-Object { $_ -match 'protected change item' -and $_ -match 'Never apply' }).Count -gt 0) "the rule never to apply a protected change item (D-603)"
+    & $need (@($sentences | Where-Object { $_ -match 'permission mode' -and $_ -match 'not `default`' -and $_ -match 'Never apply' }).Count -gt 0) "the rule never to apply in a mode other than default (F-13)"
     $tableRows = @($Text -split "\r?\n" | Where-Object { $_ -match '^\s*\|' }).Count
     if ($tableRows -ge 20) { $found.Add("CLAUDE.md has $tableRows table rows (a copy of the README command table; the limit is under 20)") }
     return @($found.ToArray())
@@ -676,7 +739,8 @@ function Get-AgentBodyFindings {
     $body = Get-FrontmatterBody $Text
     foreach ($w in @("REVIEW: PASS", "REVIEW: FAIL", "REVIEW: INCONCLUSIVE", "blocking", "major", "minor", "untrusted", "not verification",
             "I ran no command; this review is an opinion, not verification.",
-            "## Proposal checklist", "proposal.json", "placeholder", "secret", "No claim of execution", "Open questions")) {
+            "## Proposal checklist", "proposal.json", "placeholder", "secret", "No claim of execution", "Open questions",
+            "## Application check", "check-<k>.json", "protectedChanges[]", "verify[]", '`crlf` or `mixed`')) {
         if (-not $body.Contains($w)) { $found.Add("subagent body lacks '$w'") }
     }
     $sentences = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
@@ -701,7 +765,7 @@ function Get-AgentBodyFindings {
 
 $expectedStepTitles = @("Clarify", "Select context", "Run", "Read the manifest", "Review", "Report", "Verify", "Ask")
 $readOnlyCommands = @("status", "list", "stages", "config", "validate", "doctor")
-$askCommands = @("specify", "review", "revise", "scan", "context", "architecture", "plan", "qa", "code-review", "develop", "approve")
+$askCommands = @("specify", "review", "revise", "scan", "context", "architecture", "plan", "qa", "code-review", "develop", "approve", "proposal", "record")
 
 # AC-407 for the skill body (FR-402, FR-407). Every "powershell.exe ..." in the skill uses the
 # canonical form; each read-only command line gets allow from the AC-405 matcher and each
@@ -719,8 +783,45 @@ function Get-SkillBodyFindings {
     }
 
     foreach ($w in @("-RunId", "run_in_background", "harness-reviewer", "[UNTRUSTED DRAFT]", "[CHECKED:", "harness root", '$ARGUMENTS',
-            "develop", "approve", "proposal.json", "Phase 6", "approval.json")) {
+            "develop", "approve", "proposal.json", "Phase 6", "approval.json",
+            "proposal check", "record", "-CommandFile", "-Verify", "backup", "Rollback", "-RestoredFrom", "check-{k}.json", "protectedChanges")) {
         if (-not $body.Contains($w)) { $found.Add("skill lacks the text '$w'") }
+    }
+    # FR-610, FR-603, FR-605, FR-609: the Phase 6 sentences of the skill.
+    $sentencesP6 = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
+    if ($Text.Contains("In Phases 4 and 5 this skill applies nothing")) { $found.Add("skill still says that Phases 4 and 5 apply nothing (FR-610)") }
+    if (@($sentencesP6 | Where-Object { $_ -match 'proposal check' -and $_ -match '`record`' -and $_ -match '-RunId' -and $_ -match '`develop` run' }).Count -eq 0) {
+        $found.Add("skill lacks the sentence that the -RunId of proposal check and record is the id of the develop run (F-10)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match '-CommandFile' -and $_ -match 'record' -and $_ -match '\$' -and $_ -match 'backtick' }).Count -eq 0) {
+        $found.Add("skill lacks the rule that record passes a command with a quote, a dollar sign or a backtick through -CommandFile (F-03)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match 'secret' -and $_ -match 'absolute user path' }).Count -eq 0) {
+        $found.Add("skill lacks the rule: no secret and no absolute user path in a verification command (F-21)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match 'permission mode' -and $_ -match 'confirm' -and $_ -match '`default`' }).Count -eq 0) {
+        $found.Add("skill lacks the mode confirmation in the approval request (F-13)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match 'Directly before the first Write' -and $_ -match '-Verify' }).Count -eq 0 -or -not $body.Contains("Only exit 0 continues")) {
+        $found.Add("skill lacks the check that counts directly before the first Write (F-02)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match '`record` exit 0' -and $_ -match 'never `\[CHECKED\]` of the tests' }).Count -eq 0) {
+        $found.Add("skill lacks the rule that a record exit 0 is never CHECKED of the tests (D-613)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match 'Git first' -and $_ -match 'owner' }).Count -eq 0) {
+        $found.Add("skill lacks the rollback order: git first, run by the owner (FR-605)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match '-RestoredFrom' -and $_ -match 'confirms' }).Count -eq 0) {
+        $found.Add("skill lacks the -RestoredFrom confirmation of the rollback (FR-605)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match 'pwd' -and $_ -match 'subshell' }).Count -eq 0) {
+        $found.Add("skill lacks the subshell and pwd rule for verification commands (FR-609)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match 'nothing is pre-authorized|each time' -and $_ -match 'D-614' }).Count -eq 0) {
+        $found.Add("skill lacks the rule that every application needs the owner's approval, none is pre-authorized (D-614)")
+    }
+    if (@($sentencesP6 | Where-Object { $_ -match 'Never apply a protected change item' }).Count -eq 0) {
+        $found.Add("skill lacks the rule never to apply a protected change item (D-603)")
     }
     # FR-508: develop is no longer an unsupported command, and runs in the background.
     $sentences0 = @([regex]::Split(($body -replace "\s+", " "), '(?<=[.!?])\s+'))
@@ -956,8 +1057,8 @@ Test-Case "AC-405 the structure: only FR-404 keys, allow, ask and deny equal the
     Assert-True "settings.json was parsed" ($null -ne $settings)
     Assert-NoFindings "structure" (Get-SettingsFindings $settings)
     Assert-Equal "allow count" 20 @($settings.permissions.allow).Count
-    Assert-Equal "ask count" 26 @($settings.permissions.ask).Count
-    Assert-Equal "deny count" 36 @($settings.permissions.deny).Count
+    Assert-Equal "ask count" 30 @($settings.permissions.ask).Count
+    Assert-Equal "deny count" 38 @($settings.permissions.deny).Count
 }
 
 Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 'specify *' fails it too (both tools)" {
@@ -1004,8 +1105,112 @@ Test-Case "AC-405 mutations: a removed deny pattern, an extra editing allow, a m
     Assert-HasFindings "defaultMode" (Get-SettingsFindings $m)
 
     $m = New-SettingsClone
-    $m | Add-Member -NotePropertyName "hooks" -NotePropertyValue ([pscustomobject]@{})
-    Assert-HasFindings "hooks key" (Get-SettingsFindings $m)
+    $m.hooks = [pscustomobject]@{}
+    Assert-HasFindings "hooks key emptied" (Get-SettingsFindings $m)
+}
+
+Test-Case "AC-611 mutations: an allow for 'record *' or 'proposal check *', a missing ask twin, a removed changes deny each fail" {
+    foreach ($extra in @("$canon record *", "$canon proposal check *")) {
+        foreach ($tool in @("Bash", "PowerShell")) {
+            $m = New-SettingsClone
+            $m.permissions.allow = @($m.permissions.allow) + "$tool($extra)"
+            Assert-HasFindings "allow $tool($extra) in the structure check" (Get-SettingsFindings $m)
+            $m.permissions.ask = @($m.permissions.ask | Where-Object { $_ -cne "$tool($extra)" })
+            Assert-HasFindings "allow instead of ask $tool($extra) in the decision table" (Get-DecisionFindings $m)
+        }
+    }
+    $m = New-SettingsClone
+    $m.permissions.ask = @($m.permissions.ask | Where-Object { $_ -cne "PowerShell($canon record *)" })
+    Assert-HasFindings "missing PowerShell twin of the record ask" (Get-SettingsFindings $m)
+    $m = New-SettingsClone
+    $m.permissions.deny = @($m.permissions.deny | Where-Object { $_ -cne "Edit(**/.ai-harness/changes/**)" -and $_ -cne "Edit(//**/.ai-harness/changes/**)" })
+    Assert-HasFindings "changes deny removed, table" (Get-DecisionFindings $m)
+    Assert-HasFindings "changes deny removed, structure" (Get-SettingsFindings $m)
+}
+
+Test-Case "D-601 mutations of the hooks entry: no hooks, matcher Bash alone, a handler without if, another command, a second event each fail" {
+    $m = New-SettingsClone
+    $m.PSObject.Properties.Remove("hooks")
+    Assert-HasFindings "no hooks entry" (Get-SettingsFindings $m)
+    $m = New-SettingsClone
+    $m.hooks.PreToolUse[0].matcher = "Bash"
+    Assert-HasFindings "matcher Bash alone" (Get-SettingsFindings $m)
+    $m = New-SettingsClone
+    $m.hooks.PreToolUse[0].hooks[0].if = ""
+    Assert-HasFindings "empty if" (Get-SettingsFindings $m)
+    $m = New-SettingsClone
+    $m.hooks.PreToolUse[0].hooks[1].PSObject.Properties.Remove("if")
+    Assert-HasFindings "no if on the PowerShell handler" (Get-SettingsFindings $m)
+    $m = New-SettingsClone
+    $m.hooks.PreToolUse[0].hooks[0].command = "powershell.exe -NoProfile -File x.ps1"
+    Assert-HasFindings "another command" (Get-SettingsFindings $m)
+    $m = New-SettingsClone
+    $m.hooks | Add-Member -NotePropertyName "PostToolUse" -NotePropertyValue @()
+    Assert-HasFindings "a second event" (Get-SettingsFindings $m)
+}
+
+Write-Host ""
+Write-Host "=== D-601: the hook scripts/hooks/check-harness-cwd.ps1 (literal samples) ===" -ForegroundColor Cyan
+
+$hookScript = Join-Path $PSScriptRoot "hooks\check-harness-cwd.ps1"
+$hookRoot = "C:\work\harness"
+$hookSamples = @(
+    @{ Cwd = "C:\work\harness"; Cmd = "$canon status -RunId x"; Allow = $true },
+    @{ Cwd = "C:/work/harness/"; Cmd = "$canon status -RunId x"; Allow = $true },
+    @{ Cwd = "c:\WORK\Harness"; Cmd = "$canon status -RunId x"; Allow = $true },
+    @{ Cwd = "C:\work\target"; Cmd = "$canon status -RunId x"; Allow = $false },
+    @{ Cwd = "C:\work\harness\sub"; Cmd = "$canon status -RunId x"; Allow = $false },
+    @{ Cwd = "C:\work\harnessx"; Cmd = "$canon status -RunId x"; Allow = $false },
+    @{ Cwd = "C:\work\harness"; Cmd = "cd C:/work/target && $canon status -RunId x"; Allow = $false },
+    @{ Cwd = "C:\work\harness"; Cmd = "Set-Location C:\work\target; $canon status -RunId x"; Allow = $false },
+    @{ Cwd = "C:\work\harness"; Cmd = "pushd x | $canon list"; Allow = $false },
+    @{ Cwd = "C:\work\target"; Cmd = "npm test"; Allow = $true },
+    @{ Cwd = "C:\work\harness"; Cmd = "( cd C:/work/target && npm test )"; Allow = $true },
+    @{ Cwd = "C:\work\target"; Cmd = "git status"; Allow = $true },
+    @{ Cwd = ""; Cmd = "$canon status -RunId x"; Allow = $true },
+    @{ Cwd = "C:\work\target"; Cmd = ""; Allow = $true },
+    @{ Cwd = "C:\work\harness"; Cmd = "$canon status -TargetPath C:/work/cd/x"; Allow = $true }
+)
+
+Test-Case "D-601 the hook decision: refuses harness.ps1 outside the harness root or after a cd, lets other commands and every doubt through" {
+    Assert-True "the hook script exists" (Test-Path -LiteralPath $hookScript -PathType Leaf)
+    . $hookScript
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($s in $hookSamples) {
+        $d = Get-HarnessCwdDecision -Cwd $s.Cwd -Command $s.Cmd -ProjectDir $hookRoot
+        if ($d.Allow -ne $s.Allow) { $found.Add("cwd [$($s.Cwd)] command [$($s.Cmd)] expected Allow=$($s.Allow) but got $($d.Allow) ($($d.Reason))") }
+    }
+    $d = Get-HarnessCwdDecision -Cwd "C:\work\target" -Command "$canon status" -ProjectDir ""
+    if (-not $d.Allow) { $found.Add("no project directory must let the call through") }
+    Assert-NoFindings "hook decision table" @($found.ToArray())
+}
+
+Test-Case "D-601 the hook as a child process: exit 2 with a message outside the root, exit 0 inside it, bad JSON and empty input, no message on exit 0" {
+    $psExe = Join-Path $PSHOME "powershell.exe"
+    $old = $env:CLAUDE_PROJECT_DIR
+    try {
+        $env:CLAUDE_PROJECT_DIR = $hookRoot
+        $cases = @(
+            @{ Json = ('{"cwd":"C:/work/target","tool_input":{"command":"' + $canon + ' list"}}'); Exit = 2; Message = $true },
+            @{ Json = ('{"cwd":"C:/work/harness","tool_input":{"command":"' + $canon + ' list"}}'); Exit = 0; Message = $false },
+            @{ Json = "not json"; Exit = 0; Message = $false },
+            @{ Json = ""; Exit = 0; Message = $false }
+        )
+        foreach ($c in $cases) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $psExe
+            $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $hookScript + '"'
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardOutput = $true
+            $psi.UseShellExecute = $false
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Write($c.Json); $p.StandardInput.Close()
+            $err = $p.StandardError.ReadToEnd(); $null = $p.StandardOutput.ReadToEnd()
+            if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch { }; throw "the hook did not end" }
+            Assert-Equal "exit code for [$($c.Json)]" $c.Exit $p.ExitCode
+            Assert-Equal "a message on stderr for [$($c.Json)]" $c.Message ($err.Trim().Length -gt 0)
+        }
+    }
+    finally { $env:CLAUDE_PROJECT_DIR = $old }
 }
 
 Write-Host ""
@@ -1032,6 +1237,16 @@ Test-Case "AC-406 mutation: no @AGENTS.md line, or one only inside a fence or a 
     Assert-HasFindings "QA-04 label sentence removed" (Get-ClaudeMdFindings ($text -replace 'the main session', 'the subagent'))
     $table = ((1..21) | ForEach-Object { "| a | b |" }) -join "`n"
     Assert-HasFindings "command table copied" (Get-ClaudeMdFindings ($text + "`n" + $table + "`n"))
+    # AC-611 (FR-610): the Phase 6 rules
+    Assert-HasFindings "the old 'Phases 4 and 5 apply nothing' back" (Get-ClaudeMdFindings ($text + "`n- Phases 4 and 5 apply nothing.`n"))
+    Assert-HasFindings "proposal check not a workflow command" (Get-ClaudeMdFindings ($text -replace '`proposal check`, `record`\. Always', '. Always'))
+    Assert-HasFindings "no develop-run -RunId sentence" (Get-ClaudeMdFindings ($text -replace 'id of the `develop` run', 'id of the run'))
+    Assert-HasFindings "record not in the D-416 list" (Get-ClaudeMdFindings ($text -replace '`proposal check` or `record`, because', ', because'))
+    Assert-HasFindings "pre-authorization allowed" (Get-ClaudeMdFindings ($text -replace 'nothing is pre-authorized', 'it may be authorized beforehand'))
+    Assert-HasFindings "no subshell rule" (Get-ClaudeMdFindings ($text -replace 'in a subshell', 'in the shell'))
+    Assert-HasFindings "no protected-change rule" (Get-ClaudeMdFindings ($text -replace 'Never apply a protected change item', 'Apply a protected change item'))
+    Assert-HasFindings "no mode rule" (Get-ClaudeMdFindings ($text -replace 'not `default`', 'not plan'))
+    Assert-HasFindings "no changes folder rule" (Get-ClaudeMdFindings ($text -replace '\.ai-harness\\changes', '.ai-harness\x'))
 }
 
 Write-Host ""
@@ -1096,7 +1311,17 @@ Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a
             @{ What = "QA-07: the Bash-tool sentence removed"; Text = $t.Replace("Bash tool", "shell") },
             @{ What = "D-417: the plain first line not named"; Text = $t.Replace("Reviewer report (harness-reviewer)", "a plain line") },
             @{ What = "D-417: report no longer untrusted content"; Text = $t.Replace("untrusted content", "a trusted source") },
-            @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
+            @{ What = "AC-611: a ninth step"; Text = ($t + "`n9. **Extra.** Another step.`n") },
+            @{ What = "AC-611: the old 'Phases 4 and 5' sentence back"; Text = ($t + "`nIn Phases 4 and 5 this skill applies nothing.`n") },
+            @{ What = "AC-611: no -CommandFile"; Text = $t.Replace("-CommandFile", "-File") },
+            @{ What = "AC-611: no -Verify"; Text = $t.Replace("-Verify", "-Check") },
+            @{ What = "AC-611: no -RestoredFrom"; Text = $t.Replace("-RestoredFrom", "-Restored") },
+            @{ What = "AC-611: the check that counts is no longer directly before the first Write"; Text = $t.Replace("Directly before the first Write", "Some time before the first Write") },
+            @{ What = "AC-611: a record exit 0 counts as CHECKED of the tests"; Text = (Set-Mutation $t 'it is never `[CHECKED]` of the tests themselves' 'it is a check of the tests') },
+            @{ What = "AC-611: no mode confirmation"; Text = (Set-Mutation $t 'asking the owner to confirm that it is `default`' 'without asking') },
+            @{ What = "AC-611: no git-first rollback"; Text = (Set-Mutation $t "Git first, run by the owner" "Run git") },
+            @{ What = "AC-611: no secret rule"; Text = $t.Replace("No secret and no absolute user path", "Any path") },
+            @{ What = "AC-611: no develop-run -RunId rule"; Text = (Set-Mutation $t 'the `-RunId` is the id of the `develop` run, not a new id' 'the `-RunId` is a new id') },            @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
         if ($m.What -ceq "doctor -LoadCheck line") {
             # a -LoadCheck line is not read-only: it must not get allow, and it does not (no finding)
             Assert-NoFindings $m.What (Get-SkillBodyFindings $m.Text $settings)
@@ -1108,6 +1333,12 @@ Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a
     $s = New-SettingsClone
     $s.permissions.allow = @($s.permissions.allow | Where-Object { $_ -notmatch ' status \*\)$' })
     Assert-HasFindings "status allow removed from settings" (Get-SkillBodyFindings $t $s)
+    # drift: settings.json without the ask of proposal check or record makes the skill's lines fail
+    foreach ($c in @("proposal check", "record")) {
+        $s = New-SettingsClone
+        $s.permissions.ask = @($s.permissions.ask | Where-Object { $_ -notmatch " $c \*\)$" })
+        Assert-HasFindings "$c ask removed from settings" (Get-SkillBodyFindings $t $s)
+    }
 }
 
 Write-Host ""
@@ -1138,7 +1369,10 @@ Test-Case "D-417 mutations of the subagent: 'start with [HARNESS-REVIEWER]' back
             @{ What = "no-brackets rule removed"; Text = (Set-Mutation $t "Write no bracketed trust label anywhere in your output." "Write labels as you like.") },
             @{ What = "QA-06: optional-input note rule removed"; Text = $t.Replace("optional input", "input") },
             @{ What = "QA-06: INCONCLUSIVE for any missing input"; Text = $t.Replace("only when a required input", "when an input") },
-            @{ What = "'ran no command' sentence removed"; Text = (Set-Mutation $t "I ran no command; this review is an opinion, not verification." "Done.") })) {
+            @{ What = "'ran no command' sentence removed"; Text = (Set-Mutation $t "I ran no command; this review is an opinion, not verification." "Done.") },
+            @{ What = "AC-611: the Application check section removed"; Text = $t.Replace("## Application check", "## Other") },
+            @{ What = "AC-611: protectedChanges[] not checked"; Text = $t.Replace("protectedChanges[]", "protected paths") },
+            @{ What = "AC-611: verify[] not checked"; Text = $t.Replace("verify[]", "verify lines") })) {
         Assert-HasFindings $m.What (Get-AgentBodyFindings $m.Text)
     }
 }

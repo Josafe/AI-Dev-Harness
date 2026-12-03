@@ -13,6 +13,12 @@
     directory) exits 0: the text rule in CLAUDE.md stays the first control, and a broken
     hook must never block every tool call (RK-611).
 
+    A desktop-app worktree session has CLAUDE_PROJECT_DIR set to the main checkout. The hook
+    therefore also allows a cwd that is the top level of a git worktree of the same repository
+    (equal git common dir, read-only git calls with a timeout). A target is another
+    repository, so its own scripts/harness.ps1 is still refused. If git is missing or fails,
+    the refusal stands, as before.
+
     The hook is a second line, not a boundary: it looks at the command text only, so it
     does not see a directory change made inside a script or a variable.
 
@@ -31,9 +37,66 @@ function ConvertTo-HarnessHookPath {
     return $p
 }
 
+# Runs one read-only git query in a folder, bounded by a timeout. Returns the first output
+# line, or $null on any doubt (git missing, exit code not 0, timeout, no output, exception).
+function Invoke-HarnessHookGit {
+    param([string]$GitExe, [string]$Dir, [string[]]$GitArgs, [int]$TimeoutMs = 5000)
+    try {
+        if ([string]::IsNullOrWhiteSpace($GitExe) -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $null }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $GitExe
+        $psi.Arguments = '-c core.fsmonitor=false -C "' + $Dir + '" ' + ($GitArgs -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $p.StandardInput.Close()
+            if (-not $p.WaitForExit($TimeoutMs)) { try { $p.Kill() } catch { }; return $null }
+            $out = $p.StandardOutput.ReadToEnd()
+            $null = $p.StandardError.ReadToEnd()
+            if ($p.ExitCode -ne 0) { return $null }
+        }
+        finally { $p.Dispose() }
+        $line = ($out -split "\r?\n" | Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($line)) { return $null }
+        return $line.Trim()
+    }
+    catch { return $null }
+}
+
+# Normalizes a git-printed absolute path for an ordinal, case-insensitive comparison.
+function ConvertTo-HarnessHookFullPath {
+    param([string]$Path)
+    try { return (ConvertTo-HarnessHookPath ([System.IO.Path]::GetFullPath($Path.Trim().Replace("/", "\")))) }
+    catch { return $null }
+}
+
+# True only when Cwd is the top level of a git worktree whose repository (git common dir) is
+# the one of ProjectDir. Any doubt gives $false, so the caller keeps its refusal.
+function Test-HarnessHookSameRepoWorktree {
+    param([string]$Cwd, [string]$ProjectDir, [string]$GitExe = "git")
+    $common = Invoke-HarnessHookGit $GitExe $Cwd @("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if ($null -eq $common) { return $false }
+    $top = Invoke-HarnessHookGit $GitExe $Cwd @("rev-parse", "--show-toplevel")
+    if ($null -eq $top) { return $false }
+    $rootCommon = Invoke-HarnessHookGit $GitExe $ProjectDir @("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if ($null -eq $rootCommon) { return $false }
+    $a = ConvertTo-HarnessHookFullPath $common
+    $b = ConvertTo-HarnessHookFullPath $rootCommon
+    $t = ConvertTo-HarnessHookFullPath $top
+    $h = ConvertTo-HarnessHookFullPath $Cwd
+    if ($null -eq $a -or $null -eq $b -or $null -eq $t -or $null -eq $h) { return $false }
+    if (-not [string]::Equals($a, $b, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return [string]::Equals($t, $h, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 # Returns @{ Allow = $true/$false; Reason = text } for one hook input.
+# GitExe is a test seam: the git program used for the worktree check.
 function Get-HarnessCwdDecision {
-    param([string]$Cwd, [string]$Command, [string]$ProjectDir)
+    param([string]$Cwd, [string]$Command, [string]$ProjectDir, [string]$GitExe = "git")
 
     if ([string]::IsNullOrWhiteSpace($Command)) { return @{ Allow = $true; Reason = "no command" } }
     if ($Command -notmatch '(?i)harness\.ps1') { return @{ Allow = $true; Reason = "not a harness.ps1 command" } }
@@ -50,6 +113,11 @@ function Get-HarnessCwdDecision {
     $here = ConvertTo-HarnessHookPath $Cwd
     $root = ConvertTo-HarnessHookPath $ProjectDir
     if (-not [string]::Equals($here, $root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        # A desktop-app worktree session: CLAUDE_PROJECT_DIR is the main checkout, the shell is in
+        # the root of a worktree of the same repository (its own copy of the harness).
+        if (Test-HarnessHookSameRepoWorktree -Cwd $Cwd -ProjectDir $ProjectDir -GitExe $GitExe) {
+            return @{ Allow = $true; Reason = "the shell is in the root of a git worktree of the harness repository" }
+        }
         return @{ Allow = $false; Reason = "the shell is not in the harness root" }
     }
     return @{ Allow = $true; Reason = "the shell is in the harness root" }

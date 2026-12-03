@@ -35,7 +35,9 @@
     canonicalize PowerShell aliases. It does not prove what Claude Code does (AC-409 does).
 
     Expected values are literal tables of this file, never computed with the code under test.
-    The file is ASCII only. Nothing is written anywhere; git is only read (--no-optional-locks).
+    The file is ASCII only. Nothing is written anywhere, except the two D-601 worktree tests,
+    which build throw-away git repositories in a scratch folder under the temp directory and
+    delete it. Everything else only reads git (--no-optional-locks).
 #>
 param()
 
@@ -1183,6 +1185,83 @@ Test-Case "D-601 the hook decision: refuses harness.ps1 outside the harness root
     $d = Get-HarnessCwdDecision -Cwd "C:\work\target" -Command "$canon status" -ProjectDir ""
     if (-not $d.Allow) { $found.Add("no project directory must let the call through") }
     Assert-NoFindings "hook decision table" @($found.ToArray())
+}
+
+# Worktree rule of the hook: builds two small repositories (one with a worktree), a plain folder
+# and returns the findings of a literal table. Uses the Get-HarnessCwdDecision in scope.
+function Get-HookWorktreeFindings {
+    param([string]$Scratch, [string]$GitProgram)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        foreach ($n in @("main", "other", "plain")) { New-Item -ItemType Directory -Path (Join-Path $Scratch $n) -Force | Out-Null }
+        foreach ($n in @("main", "other")) {
+            $d = Join-Path $Scratch $n
+            & $GitProgram -C $d init -q *> $null
+            if ($LASTEXITCODE -ne 0) { throw "git init failed in $n" }
+            & $GitProgram -C $d -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init *> $null
+            if ($LASTEXITCODE -ne 0) { throw "git commit failed in $n" }
+        }
+        $wt = Join-Path $Scratch "wt"
+        & $GitProgram -C (Join-Path $Scratch "main") worktree add -q $wt -b hookwt *> $null
+        if ($LASTEXITCODE -ne 0) { throw "git worktree add failed" }
+        New-Item -ItemType Directory -Path (Join-Path $wt "sub") -Force | Out-Null
+    }
+    finally { $ErrorActionPreference = $prev }
+    $main = Join-Path $Scratch "main"
+    $sub = Join-Path $wt "sub"
+    $wtSlash = $wt.Replace("\", "/") + "/"
+    $wtUpper = $wt.ToUpperInvariant()
+    $cmd = "$canon status -RunId x"
+    $cmdExe = Join-Path $env:SystemRoot "System32\cmd.exe"
+    $samples = @(
+        @{ Name = "root checkout"; Cwd = $main; Cmd = $cmd; Allow = $true; Git = $GitProgram },
+        @{ Name = "worktree of the same repo"; Cwd = $wt; Cmd = $cmd; Allow = $true; Git = $GitProgram },
+        @{ Name = "worktree, slashes and trailing separator"; Cwd = $wtSlash; Cmd = $cmd; Allow = $true; Git = $GitProgram },
+        @{ Name = "worktree, other letter case"; Cwd = $wtUpper; Cmd = $cmd; Allow = $true; Git = $GitProgram },
+        @{ Name = "subfolder of the worktree"; Cwd = $sub; Cmd = $cmd; Allow = $false; Git = $GitProgram },
+        @{ Name = "a different repository"; Cwd = (Join-Path $Scratch "other"); Cmd = $cmd; Allow = $false; Git = $GitProgram },
+        @{ Name = "a folder that is not a repository"; Cwd = (Join-Path $Scratch "plain"); Cmd = $cmd; Allow = $false; Git = $GitProgram },
+        @{ Name = "git missing"; Cwd = $wt; Cmd = $cmd; Allow = $false; Git = (Join-Path $Scratch "no-such-git.exe") },
+        @{ Name = "git failing"; Cwd = $wt; Cmd = $cmd; Allow = $false; Git = $cmdExe },
+        @{ Name = "a cd before the command, in the worktree"; Cwd = $wt; Cmd = "cd $main && $cmd"; Allow = $false; Git = $GitProgram },
+        @{ Name = "not a harness command, in a different repo"; Cwd = (Join-Path $Scratch "other"); Cmd = "npm test"; Allow = $true; Git = $GitProgram }
+    )
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($s in $samples) {
+        $d = Get-HarnessCwdDecision -Cwd $s.Cwd -Command $s.Cmd -ProjectDir $main -GitExe $s.Git
+        if ($d.Allow -ne $s.Allow) { $found.Add("$($s.Name): expected Allow=$($s.Allow) but got $($d.Allow) ($($d.Reason))") }
+    }
+    $d = Get-HarnessCwdDecision -Cwd $wt -Command $cmd -ProjectDir (Join-Path $Scratch "plain") -GitExe $GitProgram
+    if ($d.Allow) { $found.Add("project directory that is not a repository: the worktree must be refused") }
+    return @($found.ToArray())
+}
+
+Test-Case "D-601 the hook in a git worktree: a worktree root of the same repository is allowed; a subfolder, a different repository, a plain folder, missing or failing git are not" {
+    if ($null -eq $gitExe) { $script:skippedIds.Add("D-601-worktree"); Write-Host "       SKIPPED: git is not available" -ForegroundColor Yellow; return }
+    $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("hook-wt-" + [guid]::NewGuid().ToString("N"))
+    try {
+        . $hookScript
+        Assert-NoFindings "hook worktree table" (Get-HookWorktreeFindings $scratch $gitExe)
+    }
+    finally { if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+Test-Case "D-601 mutation: without the same-repository check the different-repository case is found" {
+    if ($null -eq $gitExe) { $script:skippedIds.Add("D-601-worktree-mutation"); Write-Host "       SKIPPED: git is not available" -ForegroundColor Yellow; return }
+    $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("hook-wt-" + [guid]::NewGuid().ToString("N"))
+    try {
+        New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+        $text = [System.IO.File]::ReadAllText($hookScript)
+        $mutated = $text -replace '(?m)^\s*if \(-not \[string\]::Equals\(\$a, \$b, \[System\.StringComparison\]::OrdinalIgnoreCase\)\) \{ return \$false \}\r?\n', ''
+        Assert-True "the same-repository line was found and removed" ($mutated.Length -lt $text.Length)
+        $mutatedPath = Join-Path $scratch "mutated-hook.ps1"
+        [System.IO.File]::WriteAllText($mutatedPath, $mutated)
+        . $mutatedPath
+        $findings = Get-HookWorktreeFindings (Join-Path $scratch "repos") $gitExe
+        Assert-HasFindings "mutated hook, different repository" @($findings | Where-Object { $_ -like "a different repository*" })
+    }
+    finally { if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
 Test-Case "D-601 the hook as a child process: exit 2 with a message outside the root, exit 0 inside it, bad JSON and empty input, no message on exit 0" {

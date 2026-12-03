@@ -208,18 +208,20 @@ try {
         "code-review"  = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
         "develop"      = @{ Required = @("TargetPath", "Name"); OneOf = @("Task", "TaskFile"); Optional = @("Include", "Model", "Profile", "RunId") }
         "approve"      = @{ Required = @("TargetPath", "Name", "Revision", "ApprovedBy"); OneOf = @(); Optional = @("Mode", "RunId", "Overwrite") }
+        # Phase 6 (FR-611, D-608): two tokens; New-ArgumentList splits the command at the space.
+        "proposal check" = @{ Required = @("TargetPath", "RunId"); OneOf = @(); Optional = @("Verify", "RestoredFrom") }
     }
     $switchNames = @("Json", "Overwrite", "LoadCheck")
     $samples = @{
         TargetPath = $targetDir; Name = "feature"; Task = "Do the thing."; TaskFile = $taskFilePath; Mode = "baseline"; Include = "a.md,b.md"
         Model = "some-model:1"; Profile = "fast"; RunId = "run-1"; Revision = "1"; SpecFile = (Join-Path $specFixtures "minimal-valid-spec.md"); Last = "5"; Agent = "spec"
-        ApprovedBy = "Owner Name"
+        ApprovedBy = "Owner Name"; Verify = $taskFilePath; RestoredFrom = "1"
     }
 
     # The argument list of a command with the named options (a switch has no value).
     function New-ArgumentList {
         param([string]$Command, [string[]]$Names)
-        $list = @($Command)
+        $list = @($Command.Split(' '))
         foreach ($name in $Names) {
             $list += "-$name"
             if ($switchNames -cnotcontains $name) { $list += [string]$samples[$name] }
@@ -287,7 +289,7 @@ try {
                     if ($switchNames -ccontains $optional) { Assert-Equal "switch value" "True" $options[$optional] }
                     elseif ($optional -ceq "Revision") { Assert-Equal "revision" 1 $options[$optional] }
                     elseif ($optional -ceq "Last") { Assert-Equal "last" 5 $options[$optional] }
-                    elseif ($optional -cin @("TargetPath", "TaskFile", "SpecFile")) { Assert-Equal "$optional is absolute" $samples[$optional] $options[$optional] }
+                    elseif ($optional -cin @("TargetPath", "TaskFile", "SpecFile", "Verify")) { Assert-Equal "$optional is absolute" $samples[$optional] $options[$optional] }
                     else { Assert-Equal "$optional value" $samples[$optional] $options[$optional] }
                 }
                 finally { Use-RealHandlers }
@@ -508,7 +510,7 @@ try {
         Assert-Equal "exit" 0 $run.ExitCode
         Assert-Equal "one line" 1 $run.Lines.Count
         $document = $run.Lines[0] | ConvertFrom-Json
-        $expected = [ordered]@{ specify = $true; review = $true; revise = $true; scan = $true; context = $true; validate = $true; architecture = $false; plan = $false; qa = $false; "code-review" = $false; approve = $true; develop = $true }
+        $expected = [ordered]@{ specify = $true; review = $true; revise = $true; scan = $true; context = $true; validate = $true; architecture = $false; plan = $false; qa = $false; "code-review" = $false; approve = $true; develop = $true; "proposal check" = $true }
         Assert-Equal "entries" $expected.Count @($document.stages).Count
         foreach ($entry in @($document.stages)) {
             Assert-True "$($entry.name) is expected" ($expected.Contains($entry.name))
@@ -527,8 +529,8 @@ try {
     Test-Case "AC-314 stages in text mode prints one line per command, exit 0" {
         $run = Invoke-InProcess -Arguments @("stages")
         Assert-Equal "exit" 0 $run.ExitCode
-        # Phase 5 (AC-509): approve is added to the stage table.
-        Assert-Equal "lines" 12 $run.Lines.Count
+        # Phase 5 (AC-509): approve is added to the stage table; Phase 6 (FR-611): proposal check.
+        Assert-Equal "lines" 13 $run.Lines.Count
     }
 
     $validatorLog = Join-Path $tempRoot "validator-calls.txt"

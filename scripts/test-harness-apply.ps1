@@ -409,6 +409,31 @@ SUGGESTED VERIFICATION (NOT EXECUTED):
         Assert-True "10 lines accepted" (ConvertFrom-HarnessApplicationVerifyText -Text (@(1..10 | ForEach-Object { ".|x$_" }) -join "`n")).ok
     }
 
+    Test-Case "NFR-603 the new code (application.ps1 and the proposal check functions of cli.ps1) calls no Invoke-Expression, Add-Type, Start-Process, git or & on a variable, and uses no -f operator (AST)" {
+        $forbidden = @("Invoke-Expression", "iex", "Add-Type", "Start-Process", "git", "git.exe", "Invoke-Command", "Invoke-Item")
+        $names = @("New-HarnessCliCheckRefusal", "Get-HarnessCliOptionalMember", "Find-HarnessCliCompleteBackup", "Test-HarnessCliProposalCheckRun", "Set-HarnessCliCheckOutcome", "Add-HarnessCliCheckConflict", "Add-HarnessCliCheckWarning",
+            "Format-HarnessCliCheckPath", "Get-HarnessCliNextNumber", "Invoke-HarnessCliApplyCheckSteps", "Invoke-HarnessCliRestoreCheckSteps", "Complete-HarnessCliProposalCheck", "Invoke-HarnessCliProposalCheckRun", "Invoke-HarnessCommandProposalCheck")
+        $roots = New-Object 'System.Collections.Generic.List[object]'
+        $tokens = $null; $errors = $null
+        $roots.Add([System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scriptsDirectory "lib\application.ps1"), [ref]$tokens, [ref]$errors))
+        Assert-Equal "application.ps1 parse errors" 0 @($errors).Count
+        $cli = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scriptsDirectory "lib\cli.ps1"), [ref]$tokens, [ref]$errors)
+        foreach ($name in $names) {
+            $found = @($cli.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true))
+            Assert-Equal "$name defined once" 1 $found.Count
+            $roots.Add($found[0])
+        }
+        foreach ($root in $roots) {
+            foreach ($command in @($root.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+                $commandName = $command.GetCommandName()
+                Assert-True "forbidden command $commandName" (-not ($forbidden -contains $commandName))
+                Assert-True "& or . on a non-literal ($($command.Extent.Text))" ($null -ne $commandName -or $command.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown)
+            }
+            $format = @($root.FindAll({ param($n) $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and $n.Operator -eq [System.Management.Automation.Language.TokenKind]::Format }, $true))
+            Assert-Equal "-f operators" 0 $format.Count
+        }
+    }
+
     # -----------------------------------------------------------------------
     # AC-610 (check part): parser, stages
     # -----------------------------------------------------------------------

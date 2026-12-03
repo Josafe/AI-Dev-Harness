@@ -3,7 +3,9 @@
     Offline suite for Phase 6 (controlled application). Package A part: 'harness proposal
     check' in both forms, the backup, the size limits, the -Verify file and the D-608 parser:
     AC-601, AC-603 (check part), AC-604, AC-605, AC-610 (check part), AC-614. Package B
-    adds the record cases (AC-602, AC-606 to AC-608).
+    part: 'harness record', the application record, the verification entries and the
+    status application key: AC-602, AC-603 (record part), AC-606, AC-607, AC-608, AC-610
+    (record part).
 
 .DESCRIPTION
     One temporary harness under TEMP: scripts\lib\*.ps1, the manifest schema and
@@ -168,15 +170,18 @@ SUGGESTED VERIFICATION (NOT EXECUTED):
     $script:fixtureIndex = 0
     # The base fixture: target, approve run, develop run. -Revision1 adds demo.revised-v1.md.
     # -Answer replaces the proposal text (status must still be valid unless -Status is given).
+    # -AppContent replaces the bytes of src/app.js (package B: an LF replace file, F-18).
     function New-Fixture {
-        param([switch]$Revision1, [string]$Answer = $answer, [string]$RunStatus = "succeeded")
+        param([switch]$Revision1, [string]$Answer = $answer, [string]$RunStatus = "succeeded", [byte[]]$AppContent = $null)
+        $app = $appBytes
+        if ($null -ne $AppContent) { $app = $AppContent }
         $script:fixtureIndex++
         $target = Join-Path $tempRoot ("targets\t" + $script:fixtureIndex)
         foreach ($directory in @(".ai-harness\specs", "src", ".git", ".github\workflows")) { [void][System.IO.Directory]::CreateDirectory((Join-Path $target $directory)) }
         Write-Text (Join-Path $target ".ai-harness\specs\demo.md") $specText
         Write-Text (Join-Path $target ".ai-harness\specs\demo.review.md") "# Specification Review`n`n## Status`n`nPASS`n"
         if ($Revision1) { Write-Text (Join-Path $target ".ai-harness\specs\demo.revised-v1.md") ($specText + "Revision 1.`n") }
-        Write-Bytes (Join-Path $target "src\app.js") $appBytes
+        Write-Bytes (Join-Path $target "src\app.js") $app
         Write-Bytes (Join-Path $target "src\util.js") $utilBytes
         Write-Bytes (Join-Path $target "src\data.json") $dataBytes
         Write-Bytes (Join-Path $target ".github\workflows\ci.yml") $ciBytes
@@ -195,7 +200,7 @@ SUGGESTED VERIFICATION (NOT EXECUTED):
         $proposalDirectory = Join-Path $runDir "proposal"
         [void][System.IO.Directory]::CreateDirectory($proposalDirectory)
         $context = @(
-            [ordered]@{ path = "src/app.js"; sha256 = (Get-Sha (Join-Path $target "src\app.js")); sizeBytes = $appBytes.Length },
+            [ordered]@{ path = "src/app.js"; sha256 = (Get-Sha (Join-Path $target "src\app.js")); sizeBytes = $app.Length },
             [ordered]@{ path = "src/util.js"; sha256 = (Get-Sha (Join-Path $target "src\util.js")); sizeBytes = $utilBytes.Length })
         $proposal = ConvertFrom-HarnessProposalText -Text $Answer
         [void](Test-HarnessProposal -Proposal $proposal -TargetRoot $target -ContextFiles @($context | ForEach-Object { [pscustomobject]$_ }))
@@ -877,6 +882,562 @@ SUGGESTED VERIFICATION (NOT EXECUTED):
         Assert-Equal "'proposal' alone exit" 2 $exitAlone
         Assert-Equal "'proposal' alone lines" 1 $alone.Count
         Assert-True "'proposal' alone ERROR ($($alone[0]))" $alone[0].StartsWith("ERROR: invalid_arguments: ", [System.StringComparison]::Ordinal)
+    }
+    # =======================================================================
+    # Package B: record (FR-604, FR-606, FR-607; AC-602, AC-603, AC-606 to AC-608, AC-610)
+    # =======================================================================
+
+    # Every file (relative path = SHA-256 @ last-write ticks) and folder below a folder;
+    # -Skip: relative paths (lower case) left out. The timestamp catches a record that
+    # touches an applied file (AC-603 mutation).
+    function Get-TimedListing {
+        param([string]$Directory, [string[]]$Skip = @())
+        $entries = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($item in @(Get-ChildItem -LiteralPath $Directory -Recurse -Force | Sort-Object FullName)) {
+            $relative = $item.FullName.Substring($Directory.Length).TrimStart('\').ToLowerInvariant()
+            if ($Skip -contains $relative) { continue }
+            if ($item.PSIsContainer) { $entries.Add("$relative/") } else { $entries.Add("$relative=$(Get-Sha $item.FullName)@$($item.LastWriteTimeUtc.Ticks)") }
+        }
+        return ($entries -join ";")
+    }
+
+    # record in process. -Written: the record may change only .ai-harness\changes\<runId>.json
+    # (and create changes\); otherwise the target must be byte- and time-identical (AC-603).
+    # Returns { ExitCode, Lines, Manifest, ManifestText, Errors, Record, RecordText, RecordPath }.
+    function Invoke-Record {
+        param($Fixture, [System.Collections.IDictionary]$Options, [switch]$Written)
+        $all = [ordered]@{ TargetPath = $Fixture.Target; RunId = $Fixture.RunId }
+        foreach ($key in $Options.Keys) { $all[$key] = $Options[$key] }
+        $recordPath = Join-Path $Fixture.Target (".ai-harness\changes\" + $Fixture.RunId + ".json")
+        $skip = @()
+        if ($Written) { $skip = @(".ai-harness\changes", (".ai-harness\changes\" + $Fixture.RunId + ".json").ToLowerInvariant()) }
+        $targetBefore = Get-TimedListing $Fixture.Target -Skip $skip
+        $harnessBefore = Get-Listing $harnessRoot -Exclude @("runs", "logs")
+        $result = @{}
+        $lines = @(Invoke-HarnessCli -Command "record" -Options $all -Result $result 6>$null | ForEach-Object { [string]$_ })
+        Assert-Equal "AC-603 tripwire: the target outside the application record (hashes and timestamps)" $targetBefore (Get-TimedListing $Fixture.Target -Skip $skip)
+        Assert-Equal "AC-603: nothing of the harness changed outside runs\ and logs\" $harnessBefore (Get-Listing $harnessRoot -Exclude @("runs", "logs"))
+        $text = $null; $manifest = $null; $recordText = $null; $record = $null
+        if ([System.IO.File]::Exists($Fixture.ManifestPath)) { $text = [System.IO.File]::ReadAllText($Fixture.ManifestPath); $manifest = $text | ConvertFrom-Json }
+        if ([System.IO.File]::Exists($recordPath)) { $recordText = [System.IO.File]::ReadAllText($recordPath); $record = $recordText | ConvertFrom-Json }
+        return [pscustomobject]@{ ExitCode = $result.exitCode; Lines = $lines; Manifest = $manifest; ManifestText = $text; Errors = @($lines | Where-Object { $_.StartsWith("ERROR: ", [System.StringComparison]::Ordinal) }); Record = $record; RecordText = $recordText; RecordPath = $recordPath }
+    }
+
+    # A record refusal (FR-608 "nothing" rows): one ERROR line, the exit and category, the
+    # target (with hashes and timestamps) and the whole runs\ folder unchanged.
+    function Assert-RecordRefusal {
+        param($Fixture, [System.Collections.IDictionary]$Options, [int]$ExitCode = 2, [string]$Category = "invalid_arguments", [string]$Contains = "")
+        $runBefore = Get-Listing $runsDirectory
+        $record = Invoke-Record -Fixture $Fixture -Options $Options
+        Assert-Equal "exit code ($($record.Lines -join ' | '))" $ExitCode $record.ExitCode
+        Assert-Equal "output lines ($($record.Lines -join ' | '))" 1 @($record.Lines).Count
+        Assert-True "only ERROR: $($Category): ($($record.Lines[0]))" ($record.Lines[0].StartsWith("ERROR: $($Category): ", [System.StringComparison]::Ordinal))
+        if ($Contains -ne "") { Assert-True "message holds '$Contains' ($($record.Lines[0]))" $record.Lines[0].Contains($Contains) }
+        Assert-Equal "nothing written under runs\" $runBefore (Get-Listing $runsDirectory)
+        return $record
+    }
+
+    # The simulated application, as Claude would write: files\NN.txt to the files[] paths
+    # (-CrlfApp: src/app.js with CRLF line endings), -Util: an edit of the change item
+    # src/util.js.
+    function Set-Application {
+        param($Fixture, [switch]$CrlfApp, [switch]$Util)
+        $files = Join-Path $Fixture.RunDir "proposal\files"
+        $app = [System.IO.File]::ReadAllBytes((Join-Path $files "01.txt"))
+        if ($CrlfApp) { $app = $utf8NoBom.GetBytes($utf8NoBom.GetString($app).Replace("`n", "`r`n")) }
+        Write-Bytes (Join-Path $Fixture.Target "src\app.js") $app
+        Write-Bytes (Join-Path $Fixture.Target "src\new.js") ([System.IO.File]::ReadAllBytes((Join-Path $files "02.txt")))
+        if ($Util) { Write-Text (Join-Path $Fixture.Target "src\util.js") "export const u = 1;`nexport const v = 2;`n" }
+    }
+
+    # A fixture with a passing check (-Verify text, or none) and, unless -NoApply, the
+    # simulated application of the two files[] paths.
+    function New-CheckedFixture {
+        param([string]$Verify = "", [switch]$NoApply, [byte[]]$AppContent = $null)
+        $fixture = New-Fixture -AppContent $AppContent
+        $extra = @{}
+        if ($Verify -ne "") { $extra.Verify = (New-VerifyFile $Verify) }
+        $check = Invoke-Check -Fixture $fixture -Extra $extra
+        Assert-Equal "setup: passing check ($($check.Lines -join ' | '))" 0 $check.ExitCode
+        if (-not $NoApply) { Set-Application $fixture }
+        return $fixture
+    }
+
+    $lfAppBytes = $utf8NoBom.GetBytes("const a = 1;`nconst b = 2;`n")
+    $filesOnly = "src/app.js,src/new.js"
+
+    # -----------------------------------------------------------------------
+    # Pure functions (application.ps1, package B)
+    # -----------------------------------------------------------------------
+
+    Test-Case "FR-604 pure: -ExitCode rule, the -CommandFile line, the -Applied list" {
+        foreach ($good in @(@("0", 0), @("-1", -1), @("2147483647", 2147483647), @("-2147483648", -2147483648), @("0000000001", 1))) {
+            Assert-Equal "exit code $($good[0])" $good[1] (ConvertTo-HarnessApplicationExitCode -Text $good[0])
+        }
+        foreach ($bad in @("", "1.5", "abc", "99999999999", "2147483648", "-2147483649", "+1", " 1", "1 ", "--1", "0x1")) {
+            Assert-True "exit code '$bad' refused" ($null -eq (ConvertTo-HarnessApplicationExitCode -Text $bad))
+        }
+        $line = ConvertFrom-HarnessApplicationCommandFileBytes -Bytes ([byte[]](@(0xEF, 0xBB, 0xBF) + @($utf8NoBom.GetBytes("x lint`r`n"))))
+        Assert-True "BOM and CRLF accepted ($($line.message))" $line.ok
+        Assert-Equal "the line" "x lint" $line.command
+        Assert-Equal "one LF" "x lint" (ConvertFrom-HarnessApplicationCommandFileBytes -Bytes $utf8NoBom.GetBytes("x lint`n")).command
+        foreach ($label in @("empty", "two lines", "two trailing LF", "a lone CR", "invalid UTF-8", "a bidi control", "over 4 KB")) {
+            $bytes = switch ($label) {
+                "empty" { , ([byte[]]@()) }
+                "two lines" { $utf8NoBom.GetBytes("x test`nx lint`n") }
+                "two trailing LF" { $utf8NoBom.GetBytes("x test`n`n") }
+                "a lone CR" { $utf8NoBom.GetBytes("x`rtest") }
+                "invalid UTF-8" { [byte[]](120, 0xC3, 0x28) }
+                "a bidi control" { $utf8NoBom.GetBytes("x" + [char]0x202E) }
+                "over 4 KB" { $utf8NoBom.GetBytes("y" * 4097) }
+            }
+            Assert-True "-CommandFile $label refused" (-not (ConvertFrom-HarnessApplicationCommandFileBytes -Bytes $bytes).ok)
+        }
+        Assert-Equal "applied" "src/a.js|src/b.js" ((ConvertFrom-HarnessApplicationAppliedText -Text "src/a.js,src/b.js").paths -join "|")
+        foreach ($bad in @("", "src/a.js, src/b.js", "src/a.js,,src/b.js", "src\a.js", "../x", "src/a.js,SRC/A.JS", "/x", "src/a.js,")) {
+            Assert-True "applied '$bad' refused" (-not (ConvertFrom-HarnessApplicationAppliedText -Text $bad).ok)
+        }
+    }
+
+    Test-Case "D-613 pure verification status: failed, not_verified, verified only when every verify[] line has an entry (latest entry counts), else incomplete" {
+        $lines = @([pscustomobject]@{ workingDirectory = "."; command = "x test" }, [pscustomobject]@{ workingDirectory = "."; command = "x lint" })
+        function E { param($c, $x, $d = ".") return [pscustomobject]@{ command = $c; workingDirectory = $d; exitCode = $x } }
+        $cases = @(
+            @{ Lines = $lines; Entries = @(); Expected = "not_verified 0 2" },
+            @{ Lines = @(); Entries = @(); Expected = "not_verified 0 0" },
+            @{ Lines = $lines; Entries = @((E "x test" 0)); Expected = "incomplete 1 2" },
+            @{ Lines = $lines; Entries = @((E "x test" 0), (E "x lint" 1)); Expected = "failed 2 2" },
+            @{ Lines = $lines; Entries = @((E "x test" 0), (E "x lint" 1), (E "x lint" 0)); Expected = "verified 2 2" },
+            @{ Lines = $lines; Entries = @((E "x test" 0), (E "x lint" 0), (E "x test" 2)); Expected = "failed 2 2" },
+            @{ Lines = $lines; Entries = @((E "x test" 0), (E "X LINT" 0)); Expected = "incomplete 1 2" },
+            @{ Lines = $lines; Entries = @((E "x test" 0), (E "x lint" 0 "src")); Expected = "incomplete 1 2" },
+            @{ Lines = $lines; Entries = @((E "x test" 3)); Expected = "failed 1 2" }
+        )
+        foreach ($case in $cases) {
+            $status = Get-HarnessApplicationVerificationStatus -Lines $case.Lines -Entries $case.Entries
+            Assert-Equal "status of $(@($case.Entries | ForEach-Object { "$($_.command)=$($_.exitCode)" }) -join ',')" $case.Expected "$($status.status) $($status.recorded) $($status.total)"
+        }
+        Assert-Equal "failedExitCode" 1 (Get-HarnessApplicationVerificationStatus -Lines $lines -Entries @((E "x test" 0), (E "x lint" 1))).failedExitCode
+    }
+
+    Test-Case "D-610 pure origin: BOM removed and CRLF -> LF on both sides gives proposal; any other byte gives proposal-modified; a change item is claude" {
+        $proposal = $utf8NoBom.GetBytes("a`nb`n")
+        Assert-Equal "exact" "proposal" (Get-HarnessApplicationOrigin -Kind "file" -AppliedBytes $proposal -ProposalBytes $proposal)
+        Assert-Equal "CRLF" "proposal" (Get-HarnessApplicationOrigin -Kind "file" -AppliedBytes $utf8NoBom.GetBytes("a`r`nb`r`n") -ProposalBytes $proposal)
+        Assert-Equal "BOM and CRLF" "proposal" (Get-HarnessApplicationOrigin -Kind "file" -AppliedBytes ([byte[]](@(0xEF, 0xBB, 0xBF) + @($utf8NoBom.GetBytes("a`r`nb`n")))) -ProposalBytes $proposal)
+        Assert-Equal "a lone CR" "proposal-modified" (Get-HarnessApplicationOrigin -Kind "file" -AppliedBytes $utf8NoBom.GetBytes("a`rb`n") -ProposalBytes $proposal)
+        Assert-Equal "no final LF" "proposal-modified" (Get-HarnessApplicationOrigin -Kind "file" -AppliedBytes $utf8NoBom.GetBytes("a`nb") -ProposalBytes $proposal)
+        Assert-Equal "edited" "proposal-modified" (Get-HarnessApplicationOrigin -Kind "file" -AppliedBytes $utf8NoBom.GetBytes("a`nc`n") -ProposalBytes $proposal)
+        Assert-Equal "change item" "claude" (Get-HarnessApplicationOrigin -Kind "change" -AppliedBytes $proposal -ProposalBytes $null)
+        Assert-Equal "comparable bytes" "61-0A-62-0D-63-0A" ([System.BitConverter]::ToString((Get-HarnessApplicationComparableBytes -Bytes ([byte[]](0xEF, 0xBB, 0xBF, 0x61, 0x0D, 0x0A, 0x62, 0x0D, 0x63, 0x0D, 0x0A)))))
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-610 (record part): parser, stages
+    # -----------------------------------------------------------------------
+
+    Test-Case "AC-610 parser: record with every FR-604 option; -NotVerified is a switch; -ExitCode -1 is a value; stages -Json lists record supported with agent null" {
+        $parsed = ConvertFrom-HarnessCliArguments -Arguments @("RECORD", "-TargetPath", "t", "-RunId", "r", "-Applied", "a,b", "-ApprovedBy", "Owner", "-Command", "x test", "-ExitCode", "-1", "-WorkingDirectory", "src", "-Executor", "human")
+        Assert-True "ok ($($parsed.message))" $parsed.ok
+        Assert-Equal "command" "record" $parsed.command
+        Assert-Equal "options" "TargetPath=t;RunId=r;Applied=a,b;ApprovedBy=Owner;Command=x test;ExitCode=-1;WorkingDirectory=src;Executor=human" (@($parsed.options.Keys | ForEach-Object { "$_=$($parsed.options[$_])" }) -join ";")
+        $switch = ConvertFrom-HarnessCliArguments -Arguments @("record", "-TargetPath", "t", "-RunId", "r", "-Applied", "a", "-ApprovedBy", "O", "-NotVerified", "-CommandFile", "f.txt")
+        Assert-True "switch ok" $switch.ok
+        Assert-Equal "-NotVerified is a switch" "True" $switch.options["NotVerified"]
+        Assert-True "-NotVerified takes no value" (-not (ConvertFrom-HarnessCliArguments -Arguments @("record", "-NotVerified", "yes")).ok)
+        Assert-True "-Command is not an option of proposal check" (-not (ConvertFrom-HarnessCliArguments -Arguments @("proposal", "check", "-Command", "x")).ok)
+        $result = @{}
+        $lines = @(Invoke-HarnessCli -Command "stages" -Options ([ordered]@{ Json = $true }) -Result $result)
+        $entry = @(($lines[0] | ConvertFrom-Json).stages | Where-Object { $_.name -ceq "record" })
+        Assert-Equal "one record entry" 1 $entry.Count
+        Assert-True "supported, agent null, reason null" ($entry[0].supported -eq $true -and $null -eq $entry[0].agent -and $null -eq $entry[0].reason)
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-602: record refuses an entry without a command or an exit code
+    # -----------------------------------------------------------------------
+
+    Test-Case "AC-602 each refusal is exit 2 invalid_arguments with only an ERROR line; the target, the manifest and the run folder stay byte-identical" {
+        $fixture = New-CheckedFixture -Verify ".|x test`n.|x lint"
+        $good = New-VerifyFile "x lint"
+        $empty = New-VerifyFile ""
+        $twoLines = New-VerifyFile "x test`nx lint`n"
+        $base = [ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test" }
+        $cases = [ordered]@{
+            "-Command alone"                 = @{ Command = "x test" }
+            "-CommandFile alone"             = @{ CommandFile = $good }
+            "-ExitCode alone"                = @{ ExitCode = "0" }
+            "neither and no -NotVerified"    = @{}
+            "-NotVerified with -Command"     = @{ NotVerified = $true; Command = "x test" }
+            "-NotVerified with -CommandFile" = @{ NotVerified = $true; CommandFile = $good }
+            "-NotVerified with -ExitCode"    = @{ NotVerified = $true; ExitCode = "0" }
+            "-Command with -CommandFile"     = @{ Command = "x test"; CommandFile = $good; ExitCode = "0" }
+            "-ExitCode 1.5"                  = @{ Command = "x test"; ExitCode = "1.5" }
+            "-ExitCode abc"                  = @{ Command = "x test"; ExitCode = "abc" }
+            "-ExitCode 99999999999"          = @{ Command = "x test"; ExitCode = "99999999999" }
+            "an empty -Command"              = @{ Command = ""; ExitCode = "0" }
+            "a -Command holding LF"          = @{ Command = ("x" + [char]10 + "test"); ExitCode = "0" }
+            "a -Command holding CR"          = @{ Command = ("x" + [char]13 + "test"); ExitCode = "0" }
+            "a -Command holding U+0007"      = @{ Command = ("x" + [char]7 + "test"); ExitCode = "0" }
+            "a -Command holding U+202E"      = @{ Command = ("x" + [char]0x202E + "test"); ExitCode = "0" }
+            "a 1,001-character -Command"     = @{ Command = ("y" * 1001); ExitCode = "0" }
+            "a missing -CommandFile"         = @{ CommandFile = (Join-Path $tempRoot "no-such-command.txt"); ExitCode = "0" }
+            "an empty -CommandFile"          = @{ CommandFile = $empty; ExitCode = "0" }
+            "a -CommandFile of two lines"    = @{ CommandFile = $twoLines; ExitCode = "0" }
+        }
+        $manifestBefore = Get-Sha $fixture.ManifestPath
+        foreach ($label in $cases.Keys) {
+            $options = [ordered]@{}
+            foreach ($key in $base.Keys) { $options[$key] = $base[$key] }
+            foreach ($key in $cases[$label].Keys) { $options[$key] = $cases[$label][$key] }
+            try { [void](Assert-RecordRefusal -Fixture $fixture -Options $options) }
+            catch { throw "$label : $($_.Exception.Message)" }
+        }
+        Assert-Equal "manifest byte-identical" $manifestBefore (Get-Sha $fixture.ManifestPath)
+        Assert-True "no application record" (-not (Test-Path -LiteralPath (Join-Path $fixture.Target ".ai-harness\changes")))
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-606: record writes the entries and the application record
+    # -----------------------------------------------------------------------
+
+    $script:flow = $null
+    Test-Case "AC-606 record 1: -Command 'x test' -ExitCode 0 exits 3 incomplete; origin proposal for the exact create file and for the LF replace file written with CRLF (line_endings_changed), claude for the applied change item; notApplied holds the left-out and the protected change item" {
+        $fixture = New-CheckedFixture -Verify ".|x test`n.|x lint" -NoApply -AppContent $lfAppBytes
+        Set-Application $fixture -CrlfApp -Util
+        $record = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = "src/app.js,src/new.js,src/util.js"; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Written
+        Assert-Protocol $record $fixture 3 "needs_human_input"
+        Assert-Equal "ERROR line" "ERROR: needs_human_input: verification incomplete: 1 of 2 commands recorded" $record.Errors[0]
+        Assert-Equal "WARNING lines" "WARNING: line_endings_changed src/app.js" (@($record.Lines | Where-Object { $_.StartsWith("WARNING: ", [System.StringComparison]::Ordinal) }) -join ";")
+        $application = @($record.Record.applications)[0]
+        Assert-Equal "applied" "src/app.js file replace proposal lf crlf;src/new.js file create proposal - lf;src/util.js change change claude lf lf" (@($application.applied | ForEach-Object { "$($_.path) $($_.kind) $($_.action) $($_.origin) $(if ($null -eq $_.beforeLineEndings) { '-' } else { $_.beforeLineEndings }) $($_.afterLineEndings)" }) -join ";")
+        Assert-Equal "notApplied" "src/data.json change False;.github/workflows/ci.yml change True" (@($application.notApplied | ForEach-Object { "$($_.path) $($_.kind) $($_.protected)" }) -join ";")
+        Assert-Equal "status" "incomplete" $application.verification.status
+        Assert-Equal "manifest application.status" "recorded_incomplete" $record.Manifest.application.status
+        $script:flow = $fixture
+    }
+
+    Test-Case "AC-606 record 2: -CommandFile <x lint> -ExitCode 1 exits 1 failed (validation_failed 'verification command exit 1')" {
+        $fixture = $script:flow
+        Assert-True "record 1 ran" ($null -ne $fixture)
+        $record = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = "src/app.js,src/new.js,src/util.js"; ApprovedBy = "Owner Test"; CommandFile = (New-VerifyFile "x lint`n"); ExitCode = "1" }) -Written
+        Assert-Protocol $record $fixture 1 "validation_failed"
+        Assert-Equal "ERROR line" "ERROR: validation_failed: verification command exit 1" $record.Errors[0]
+        Assert-Equal "status" "failed" @($record.Record.applications)[0].verification.status
+        Assert-Equal "manifest application.status" "recorded_failed" $record.Manifest.application.status
+    }
+
+    Test-Case "AC-606 record 3 (after a left-out change item, a backup file and an applied file were edited): -CommandFile <x lint> -ExitCode 0 exits 0 verified; three verification[] entries; every FR-606 field with literal values; not_applied_changed, backup_changed, applied_differs_from_proposal; a different -Applied set or -ApprovedBy is refused" {
+        $fixture = $script:flow
+        Assert-True "record 1 ran" ($null -ne $fixture)
+        $target = $fixture.Target
+        Write-Bytes (Join-Path $target "src\data.json") ([byte[]](0x7B, 0x7D))
+        Write-Text (Join-Path $fixture.RunDir "backup\1\F01.bin") "changed after the check`n"
+        Write-Text (Join-Path $target "src\new.js") "export const n = 2;`n"
+        $record = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = "src/util.js,src/new.js,src/app.js"; ApprovedBy = "Owner Test"; CommandFile = (New-VerifyFile "x lint"); ExitCode = "0" }) -Written
+        Assert-Protocol $record $fixture 0
+        Assert-Equal "WARNING lines" "WARNING: backup_changed src/app.js;WARNING: line_endings_changed src/app.js;WARNING: applied_differs_from_proposal src/new.js;WARNING: not_applied_changed src/data.json" (@($record.Lines | Where-Object { $_.StartsWith("WARNING: ", [System.StringComparison]::Ordinal) }) -join ";")
+
+        # The manifest: verification[], records[], status, the artifact; develop's own keys unchanged (Assert-Protocol).
+        $manifest = $record.Manifest
+        Assert-Equal "verification[]" "x test|.|0|claude-code|verified-by-command|1|1;x lint|.|1|claude-code|verified-by-command|1|2;x lint|.|0|claude-code|verified-by-command|1|3" (@($manifest.verification | ForEach-Object { "$($_.command)|$($_.workingDirectory)|$($_.exitCode)|$($_.executor)|$($_.trust)|$($_.backupSet)|$($_.recordAttempt)" }) -join ";")
+        Assert-Equal "records[]" "1 1 3 incomplete 3 2;2 1 1 failed 3 2;3 1 0 verified 3 2" (@($manifest.application.records | ForEach-Object { "$($_.attempt) $($_.backupSet) $($_.exitCode) $($_.verificationStatus) $($_.applied) $($_.notApplied)" }) -join ";")
+        $recordRelative = ".ai-harness/changes/" + $fixture.RunId + ".json"
+        Assert-Equal "records[].file" "$recordRelative;$recordRelative;$recordRelative" (@($manifest.application.records | ForEach-Object { $_.file }) -join ";")
+        $recordSha = Get-Sha $record.RecordPath
+        Assert-Equal "records[2].sha256" $recordSha $manifest.application.records[2].sha256
+        Assert-Equal "application.status" "recorded_verified" $manifest.application.status
+        $artifact = @($manifest.artifacts | Where-Object { $_.role -ceq "application-record" })
+        Assert-Equal "one application-record artifact" 1 $artifact.Count
+        Assert-Equal "application-record artifact" "target $recordRelative $recordSha deterministic-check" "$($artifact[0].root) $($artifact[0].path) $($artifact[0].sha256) $($artifact[0].trust)"
+
+        # The application record (FR-606).
+        $bytes = [System.IO.File]::ReadAllBytes($record.RecordPath)
+        Assert-True "UTF-8 without BOM" (-not (Test-HarnessApplicationBom -Bytes $bytes))
+        $doc = $record.Record
+        Assert-Equal "top-level fields" "schemaVersion,runId,trust,spec,specApproval,proposal,harness,recordAttempt,recordedAtUtc,applications" (@($doc.PSObject.Properties.Name) -join ",")
+        Assert-Equal "schemaVersion, runId, trust, recordAttempt" "1 $($fixture.RunId) deterministic-check 3" "$($doc.schemaVersion) $($doc.runId) $($doc.trust) $($doc.recordAttempt)"
+        Assert-Equal "spec" ("demo 0 specs/demo.md " + (Get-Sha (Join-Path $target ".ai-harness\specs\demo.md"))) "$($doc.spec.name) $($doc.spec.revision) $($doc.spec.file) $($doc.spec.sha256)"
+        $approvalFile = Join-Path $target ".ai-harness\approvals\demo.approval.json"
+        $approval = [System.IO.File]::ReadAllText($approvalFile) | ConvertFrom-Json
+        Assert-Equal "specApproval" ((Get-Sha $approvalFile) + " Owner Test " + $approval.approvedAtUtc) "$($doc.specApproval.sha256) $($doc.specApproval.approvedBy) $($doc.specApproval.approvedAtUtc)"
+        Assert-Equal "proposal" ((Get-Sha (Join-Path $fixture.RunDir "proposal\proposal.json")) + " valid") "$($doc.proposal.sha256) $($doc.proposal.status)"
+        Assert-Equal "harness copied from the develop manifest (F-15)" "$($manifest.harness.gitCommit)|$($manifest.harness.gitDirty)" "$($doc.harness.gitCommit)|$($doc.harness.gitDirty)"
+        Assert-Equal "harness fields" "gitCommit,gitDirty" (@($doc.harness.PSObject.Properties.Name) -join ",")
+        Assert-Equal "applications" 1 @($doc.applications).Count
+        $application = @($doc.applications)[0]
+        Assert-Equal "application fields" "backupSet,check,applicationApprovedBy,executor,applied,notApplied,verification,warnings,firstRecordedAtUtc,lastRecordedAtUtc" (@($application.PSObject.Properties.Name) -join ",")
+        Assert-Equal "backupSet, check, approvedBy, executor" "1 1 $($manifest.application.checks[0].endedAtUtc) Owner Test claude-code" "$($application.backupSet) $($application.check.attempt) $($application.check.endedAtUtc) $($application.applicationApprovedBy) $($application.executor)"
+        $files = Join-Path $fixture.RunDir "proposal\files"
+        $crlfApp = $utf8NoBom.GetBytes($utf8NoBom.GetString([System.IO.File]::ReadAllBytes((Join-Path $files "01.txt"))).Replace("`n", "`r`n"))
+        $lfSha = (Get-FileHash -InputStream (New-Object System.IO.MemoryStream(, $lfAppBytes)) -Algorithm SHA256).Hash.ToLowerInvariant()
+        $crlfSha = (Get-FileHash -InputStream (New-Object System.IO.MemoryStream(, $crlfApp)) -Algorithm SHA256).Hash.ToLowerInvariant()
+        $utilSha = (Get-FileHash -InputStream (New-Object System.IO.MemoryStream(, $utilBytes)) -Algorithm SHA256).Hash.ToLowerInvariant()
+        Assert-Equal "applied[]" ("src/app.js file replace proposal $lfSha $crlfSha lf crlf;src/new.js file create proposal-modified - " + (Get-Sha (Join-Path $target "src\new.js")) + " - lf;src/util.js change change claude $utilSha " + (Get-Sha (Join-Path $target "src\util.js")) + " lf lf") (@($application.applied | ForEach-Object { "$($_.path) $($_.kind) $($_.action) $($_.origin) $(if ($null -eq $_.beforeSha256) { '-' } else { $_.beforeSha256 }) $($_.afterSha256) $(if ($null -eq $_.beforeLineEndings) { '-' } else { $_.beforeLineEndings }) $($_.afterLineEndings)" }) -join ";")
+        Assert-Equal "notApplied[]" "src/data.json change False;.github/workflows/ci.yml change True" (@($application.notApplied | ForEach-Object { "$($_.path) $($_.kind) $($_.protected)" }) -join ";")
+        Assert-Equal "verification status, basis" "verified reported-by-executor" "$($application.verification.status) $($application.verification.basis)"
+        Assert-Equal "verification.commands = the check's verify[]" ".|x test;.|x lint" (@($application.verification.commands | ForEach-Object { "$($_.workingDirectory)|$($_.command)" }) -join ";")
+        Assert-Equal "verification.entries" "x test 0 1;x lint 1 2;x lint 0 3" (@($application.verification.entries | ForEach-Object { "$($_.command) $($_.exitCode) $($_.recordAttempt)" }) -join ";")
+        Assert-Equal "warnings[]" "backup_changed src/app.js;line_endings_changed src/app.js;applied_differs_from_proposal src/new.js;not_applied_changed src/data.json" (@($application.warnings | ForEach-Object { "$($_.code) $($_.path)" }) -join ";")
+        Assert-True "firstRecordedAtUtc before lastRecordedAtUtc" ([string]::CompareOrdinal([string]$application.firstRecordedAtUtc, [string]$application.lastRecordedAtUtc) -lt 0)
+        Assert-True "no absolute path in the record" ($record.RecordText -notmatch '[A-Za-z]:\\\\' -and -not $record.RecordText.Contains($harnessRoot.Replace('\', '\\')) -and -not $record.RecordText.Contains($target.Replace('\', '\\')))
+        Assert-True "no harness path in the record (backup, runs)" ($record.RecordText -notmatch 'backup\\\\|runs\\\\|\.bin"')
+
+        # The same application refuses another -Applied set or -ApprovedBy (F-12), nothing written.
+        [void](Assert-RecordRefusal -Fixture $fixture -Options ([ordered]@{ Applied = "src/app.js,src/new.js,src/util.js,src/data.json"; ApprovedBy = "Owner Test"; CommandFile = (New-VerifyFile "x lint"); ExitCode = "0" }) -Contains "applied set differs from the first record of this application")
+        [void](Assert-RecordRefusal -Fixture $fixture -Options ([ordered]@{ Applied = "src/app.js,src/new.js,src/util.js"; ApprovedBy = "Someone Else"; CommandFile = (New-VerifyFile "x lint"); ExitCode = "0" }) -Contains "'-ApprovedBy' differs")
+    }
+
+    Test-Case "AC-606 status -Json shows application {status, checks, records} and the text form 'application: recorded_verified'; status, list and stages leave the target unchanged (AC-603)" {
+        $fixture = $script:flow
+        Assert-True "record 3 ran" ($null -ne $fixture)
+        $before = Get-TimedListing $fixture.Target
+        $result = @{}
+        $json = @(Invoke-HarnessCli -Command "status" -Options ([ordered]@{ RunId = $fixture.RunId; Json = $true }) -Result $result)
+        $doc = $json[0] | ConvertFrom-Json
+        Assert-Equal "application" "recorded_verified 1 3" "$($doc.application.status) $($doc.application.checks) $($doc.application.records)"
+        $text = @(Invoke-HarnessCli -Command "status" -Options ([ordered]@{ RunId = $fixture.RunId }) -Result $result)
+        Assert-Equal "application line" 1 @($text | Where-Object { $_ -ceq "application: recorded_verified" }).Count
+        foreach ($call in @(@{ Command = "list"; Options = [ordered]@{ Json = $true } }, @{ Command = "stages"; Options = [ordered]@{} })) {
+            [void]@(Invoke-HarnessCli -Command $call.Command -Options $call.Options -Result $result)
+            Assert-Equal "$($call.Command) exit" 0 $result.exitCode
+        }
+        Assert-Equal "target unchanged (hashes and timestamps)" $before (Get-TimedListing $fixture.Target)
+        $plain = New-Fixture
+        $plainDoc = (@(Invoke-HarnessCli -Command "status" -Options ([ordered]@{ RunId = $plain.RunId; Json = $true }) -Result $result))[0] | ConvertFrom-Json
+        Assert-True "no application key without the manifest key (NFR-604)" ($null -eq $plainDoc.PSObject.Properties["application"])
+        Assert-Equal "no application line" 0 @(@(Invoke-HarnessCli -Command "status" -Options ([ordered]@{ RunId = $plain.RunId }) -Result $result) | Where-Object { $_.StartsWith("application:", [System.StringComparison]::Ordinal) }).Count
+    }
+
+    Test-Case "AC-606 D-611 a rollback, -RestoredFrom 1, a new passing check without -Verify (set 2) and record -NotVerified -Executor human: exit 3 not_verified, no new entry, applications[] keyed 1 and 2, executor human stored" {
+        $fixture = $script:flow
+        Assert-True "record 3 ran" ($null -ne $fixture)
+        $target = $fixture.Target
+        Write-Bytes (Join-Path $target "src\app.js") $lfAppBytes
+        Write-Bytes (Join-Path $target "src\util.js") $utilBytes
+        Write-Bytes (Join-Path $target "src\data.json") $dataBytes
+        Remove-Item -LiteralPath (Join-Path $target "src\new.js") -Force
+        $restore = Invoke-Check -Fixture $fixture -Extra @{ RestoredFrom = "1" }
+        Assert-Equal "restore check ($($restore.Lines -join ' | '))" 0 $restore.ExitCode
+        $check = Invoke-Check -Fixture $fixture
+        Assert-Equal "second passing check" 0 $check.ExitCode
+        Set-Application $fixture
+        $record = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; NotVerified = $true; Executor = "human" }) -Written
+        Assert-Protocol $record $fixture 3 "needs_human_input"
+        Assert-Equal "ERROR line" "ERROR: needs_human_input: application not verified" $record.Errors[0]
+        Assert-Equal "verification[] unchanged (no entry)" 3 @($record.Manifest.verification).Count
+        Assert-Equal "records[]" "1 1;2 1;3 1;4 2" (@($record.Manifest.application.records | ForEach-Object { "$($_.attempt) $($_.backupSet)" }) -join ";")
+        Assert-Equal "application.status" "recorded_not_verified" $record.Manifest.application.status
+        Assert-Equal "applications[] keyed by backupSet" "1 verified claude-code;2 not_verified human" (@($record.Record.applications | ForEach-Object { "$($_.backupSet) $($_.verification.status) $($_.executor)" }) -join ";")
+        $second = @($record.Record.applications)[1]
+        Assert-Equal "set 2 commands and entries" "0 0" "$(@($second.verification.commands).Count) $(@($second.verification.entries).Count)"
+        Assert-Equal "set 2 check (attempt 2 was the restore check)" 3 $second.check.attempt
+        Assert-Equal "set 2 applied" "src/app.js proposal;src/new.js proposal" (@($second.applied | ForEach-Object { "$($_.path) $($_.origin)" }) -join ";")
+        Assert-Equal "record attempt" 4 $record.Record.recordAttempt
+        [void](Assert-RecordRefusal -Fixture $fixture -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Contains "accepts only -NotVerified")
+    }
+
+    Test-Case "FR-604 D-610 on the base fixture (CRLF replace file): written LF with a BOM is origin proposal with line_endings_changed and bom_changed; an applied change item left unchanged is applied_unchanged; a later check that did not pass gives later_check_not_passed" {
+        $fixture = New-CheckedFixture -Verify ".|x test" -NoApply
+        $files = Join-Path $fixture.RunDir "proposal\files"
+        Write-Bytes (Join-Path $fixture.Target "src\app.js") ([byte[]](@(0xEF, 0xBB, 0xBF) + @([System.IO.File]::ReadAllBytes((Join-Path $files "01.txt")))))
+        Write-Bytes (Join-Path $fixture.Target "src\new.js") ([System.IO.File]::ReadAllBytes((Join-Path $files "02.txt")))
+        $later = Invoke-Check -Fixture $fixture
+        Assert-Equal "a check after applying finds conflicts" 1 $later.ExitCode
+        $record = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = "src/app.js,src/new.js,src/util.js"; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Written
+        Assert-Protocol $record $fixture 0
+        Assert-Equal "warnings" "later_check_not_passed -;line_endings_changed src/app.js;bom_changed src/app.js;applied_unchanged src/util.js" (@(@($record.Record.applications)[0].warnings | ForEach-Object { "$($_.code) $(if ($null -eq $_.path) { '-' } else { $_.path })" }) -join ";")
+        Assert-Equal "origins" "proposal proposal claude" (@(@($record.Record.applications)[0].applied | ForEach-Object { $_.origin }) -join " ")
+        Assert-Equal "the record binds to check 1, set 1" "1 1" "$(@($record.Record.applications)[0].check.attempt) $(@($record.Record.applications)[0].backupSet)"
+    }
+
+    Test-Case "FR-608 the application record cannot be written (a folder at its path): exit 2 stage_failed, records[] entry with file null and error stage_failed, no verification entry, status unchanged" {
+        $fixture = New-CheckedFixture -Verify ".|x test"
+        $recordPath = Join-Path $fixture.Target (".ai-harness\changes\" + $fixture.RunId + ".json")
+        [void][System.IO.Directory]::CreateDirectory($recordPath)
+        $record = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Written
+        Assert-Protocol $record $fixture 2 "stage_failed"
+        Assert-True "the folder is still a folder" ([System.IO.Directory]::Exists($recordPath))
+        $entry = @($record.Manifest.application.records)[0]
+        Assert-Equal "records[0]" "2 stage_failed - -" "$($entry.exitCode) $($entry.error.category) $(if ($null -eq $entry.file) { '-' } else { $entry.file }) $(if ($null -eq $entry.sha256) { '-' } else { $entry.sha256 })"
+        Assert-Equal "verification[]" 0 @($record.Manifest.verification).Count
+        Assert-Equal "status unchanged" "checked" $record.Manifest.application.status
+        Assert-Equal "no application-record artifact" 0 @($record.Manifest.artifacts | Where-Object { $_.role -ceq "application-record" }).Count
+        Assert-Equal "no temporary file left" "" (@(Get-ChildItem -LiteralPath (Join-Path $fixture.Target ".ai-harness\changes") -Filter "*.tmp" -Force | ForEach-Object { $_.Name }) -join ",")
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-607: record refuses what it cannot vouch for
+    # -----------------------------------------------------------------------
+
+    Test-Case "AC-607 no passing check: no check attempt, only a check with conflicts, an incomplete backup set are exit 2 invalid_arguments, nothing written" {
+        $options = [ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; NotVerified = $true }
+        $none = New-Fixture
+        [void](Assert-RecordRefusal -Fixture $none -Options $options -Contains "no passing apply check")
+        $conflicts = New-Fixture
+        Write-Text (Join-Path $conflicts.Target "src\app.js") "changed`n"
+        Assert-Equal "conflict check" 1 (Invoke-Check -Fixture $conflicts).ExitCode
+        [void](Assert-RecordRefusal -Fixture $conflicts -Options $options -Contains "no passing apply check")
+        $incomplete = New-Fixture
+        Write-Text (Join-Path $incomplete.RunDir "backup") "not a folder"
+        Assert-Equal "failed backup" 2 (Invoke-Check -Fixture $incomplete).ExitCode
+        [void](Assert-RecordRefusal -Fixture $incomplete -Options $options -Contains "no passing apply check")
+    }
+
+    Test-Case "AC-607 -Applied refusals: a missing files[] path (D-604), the protected change item (D-603), a path not in the proposal, ../x, a create path that does not exist, a duplicate (case only), an empty -Applied" {
+        $fixture = New-CheckedFixture -Verify ".|x test"
+        $cases = [ordered]@{
+            "src/app.js"                                   = "misses the proposal file src/new.js"
+            "src/app.js,src/new.js,.github/workflows/ci.yml" = "protected change item"
+            "src/app.js,src/new.js,README.md"              = "not in the proposal"
+            "src/app.js,src/new.js,../x"                   = "FR-502 rule 1"
+            "src/app.js,src/new.js,SRC/APP.JS"             = "twice"
+            ""                                             = "empty"
+        }
+        foreach ($applied in $cases.Keys) {
+            try { [void](Assert-RecordRefusal -Fixture $fixture -Options ([ordered]@{ Applied = $applied; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Contains $cases[$applied]) }
+            catch { throw "-Applied '$applied' : $($_.Exception.Message)" }
+        }
+        $notApplied = New-CheckedFixture -Verify ".|x test" -NoApply
+        Write-Bytes (Join-Path $notApplied.Target "src\app.js") ([System.IO.File]::ReadAllBytes((Join-Path $notApplied.RunDir "proposal\files\01.txt")))
+        [void](Assert-RecordRefusal -Fixture $notApplied -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Contains "src/new.js does not exist now as a file")
+    }
+
+    Test-Case "AC-607 binding (D-613) and value refusals: one extra space, other case, another -WorkingDirectory, a command after a check without -Verify, a -WorkingDirectory outside the target or missing, a bad -ApprovedBy, -Executor robot" {
+        $fixture = New-CheckedFixture -Verify ".|x test"
+        $base = @{ Applied = $filesOnly; ApprovedBy = "Owner Test"; ExitCode = "0" }
+        $cases = @(
+            @{ Label = "one extra space"; Options = @{ Command = "x  test" }; Contains = "not an approved -Verify line" },
+            @{ Label = "other case"; Options = @{ Command = "X test" }; Contains = "not an approved -Verify line" },
+            @{ Label = "other case in a -CommandFile"; Options = @{ CommandFile = (New-VerifyFile "x TEST") }; Contains = "not an approved -Verify line" },
+            @{ Label = "another -WorkingDirectory"; Options = @{ Command = "x test"; WorkingDirectory = "src" }; Contains = "working directory of that approved" },
+            @{ Label = "-WorkingDirectory outside"; Options = @{ Command = "x test"; WorkingDirectory = "../other" }; Contains = "-WorkingDirectory" },
+            @{ Label = "-WorkingDirectory missing"; Options = @{ Command = "x test"; WorkingDirectory = "no/such" }; Contains = "not an existing directory" },
+            @{ Label = "-WorkingDirectory with -NotVerified"; Options = @{ NotVerified = $true; WorkingDirectory = "." }; Contains = "-WorkingDirectory" },
+            @{ Label = "a bad -ApprovedBy"; Options = @{ Command = "x test"; ApprovedBy = "bad|name" }; Contains = "-ApprovedBy" },
+            @{ Label = "-Executor robot"; Options = @{ Command = "x test"; Executor = "robot" }; Contains = "-Executor" },
+            @{ Label = "-Executor Human (case)"; Options = @{ Command = "x test"; Executor = "Human" }; Contains = "-Executor" }
+        )
+        foreach ($case in $cases) {
+            $options = [ordered]@{}
+            foreach ($key in $base.Keys) { $options[$key] = $base[$key] }
+            foreach ($key in $case.Options.Keys) { $options[$key] = $case.Options[$key] }
+            if ($options.Contains("NotVerified")) { $options.Remove("ExitCode") }
+            try { [void](Assert-RecordRefusal -Fixture $fixture -Options $options -Contains $case.Contains) }
+            catch { throw "$($case.Label) : $($_.Exception.Message)" }
+        }
+        $noVerify = New-CheckedFixture
+        [void](Assert-RecordRefusal -Fixture $noVerify -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Contains "accepts only -NotVerified")
+        $ok = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Written
+        Assert-Equal "the exact line is accepted ($($ok.Lines -join ' | '))" 0 $ok.ExitCode
+    }
+
+    Test-Case "AC-607 <target>\.ai-harness\changes as a junction is exit 2 invalid_arguments, nothing written (SKIP when junctions cannot be made)" {
+        $fixture = New-CheckedFixture -Verify ".|x test"
+        $changes = Join-Path $fixture.Target ".ai-harness\changes"
+        $real = Join-Path $tempRoot ("changes-real-" + $script:fixtureIndex)
+        [void][System.IO.Directory]::CreateDirectory($real)
+        try { [void](New-Item -ItemType Junction -Path $changes -Target $real -ErrorAction Stop) }
+        catch { $script:skipReason = "a junction cannot be made here"; return }
+        try {
+            [void](Assert-RecordRefusal -Fixture $fixture -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; Command = "x test"; ExitCode = "0" }) -Contains "reparse point")
+            Assert-Equal "nothing in the junction target" 0 @(Get-ChildItem -LiteralPath $real -Force).Count
+        }
+        finally { [System.IO.Directory]::Delete($changes) }
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-608: nothing recorded is executed; no git
+    # -----------------------------------------------------------------------
+
+    Test-Case "AC-608 static scan of application.ps1 and the record functions: no Invoke-Expression, Add-Type, Start-Process, Start-Job, scriptblock Create, ExpandString, & or . on a non-literal, -f, and no git token outside comments" {
+        $forbidden = @("Invoke-Expression", "iex", "Add-Type", "Start-Process", "Start-Job", "git", "git.exe", "Invoke-Command", "Invoke-Item")
+        $names = @("Test-HarnessCliRecordArguments", "Get-HarnessCliChangesDirectory", "Test-HarnessCliRecordInputs", "Set-HarnessCliRecordRefusal", "New-HarnessCliRecordProposalChanged", "Read-HarnessCliRecordProposal",
+            "Get-HarnessCliRecordState", "Get-HarnessCliRecordSpecApproval", "Invoke-HarnessCliRecordSteps", "Invoke-HarnessCliRecordRun", "Invoke-HarnessCommandRecord")
+        $tokens = $null; $errors = $null
+        $roots = New-Object 'System.Collections.Generic.List[object]'
+        $roots.Add([System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scriptsDirectory "lib\application.ps1"), [ref]$tokens, [ref]$errors))
+        Assert-Equal "application.ps1 parse errors" 0 @($errors).Count
+        $cli = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scriptsDirectory "lib\cli.ps1"), [ref]$tokens, [ref]$errors)
+        foreach ($name in $names) {
+            $found = @($cli.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true))
+            Assert-Equal "$name defined once" 1 $found.Count
+            $roots.Add($found[0])
+        }
+        foreach ($root in $roots) {
+            foreach ($command in @($root.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+                $commandName = $command.GetCommandName()
+                Assert-True "forbidden command $commandName" (-not ($forbidden -contains $commandName))
+                Assert-True "& or . on a non-literal ($($command.Extent.Text))" ($null -ne $commandName -or $command.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown)
+            }
+            Assert-Equal "-f operators" 0 @($root.FindAll({ param($n) $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and $n.Operator -eq [System.Management.Automation.Language.TokenKind]::Format }, $true)).Count
+            $members = @($root.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and ([string]$n.Member) -in @("ExpandString", "Create", "InvokeScript", "NewScriptBlock") -and ($n.Expression.Extent.Text -match "scriptblock|ExecutionContext|InvokeCommand") }, $true))
+            Assert-Equal "scriptblock Create, ExpandString, InvokeScript ($(@($members | ForEach-Object { $_.Extent.Text }) -join ' | '))" 0 $members.Count
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseInput($root.Extent.Text, [ref]$tokens, [ref]$errors)
+            $git = @($tokens | Where-Object { $_.Kind -ne [System.Management.Automation.Language.TokenKind]::Comment -and $_.Text -match '(?i)(?<![A-Za-z0-9])git(\.exe)?(?![A-Za-z0-9])' })
+            Assert-Equal "git tokens outside comments ($(@($git | ForEach-Object { $_.Text }) -join ' | '))" 0 $git.Count
+        }
+    }
+
+    Test-Case "AC-608 canary: a -Verify line and a -CommandFile holding `$(New-Item <canary>); ``whoami``; {0} are stored unchanged (hash of the JSON value) and no canary file appears; with Git bash on PATH, the skill's record line with -CommandFile through bash -c also creates nothing (SKIP otherwise)" {
+        $canary = Join-Path $tempRoot ("canary-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".txt")
+        $text = '$(New-Item ' + $canary + '); `whoami`; {0}'
+        $fixture = New-CheckedFixture -Verify (".|" + $text)
+        $commandFile = New-VerifyFile $text
+        $record = Invoke-Record -Fixture $fixture -Options ([ordered]@{ Applied = $filesOnly; ApprovedBy = "Owner Test"; CommandFile = $commandFile; ExitCode = "0" }) -Written
+        Assert-Equal "exit ($($record.Lines -join ' | '))" 0 $record.ExitCode
+        $expected = Get-HarnessTextSha256 -Text $text
+        Assert-Equal "manifest verification[0].command" $expected (Get-HarnessTextSha256 -Text ([string]@($record.Manifest.verification)[0].command))
+        Assert-Equal "record entries[0].command" $expected (Get-HarnessTextSha256 -Text ([string]@(@($record.Record.applications)[0].verification.entries)[0].command))
+        Assert-Equal "record commands[0].command" $expected (Get-HarnessTextSha256 -Text ([string]@(@($record.Record.applications)[0].verification.commands)[0].command))
+        Assert-True "no canary file" (-not (Test-Path -LiteralPath $canary))
+
+        $bash = $null
+        foreach ($directory in @($originalPath -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($directory)) { continue }
+            $candidate = Join-Path $directory "bash.exe"
+            if ($directory -match '(?i)\\(System32|WindowsApps)(\\|$)') { continue }
+            if ([System.IO.File]::Exists($candidate)) { $bash = $candidate; break }
+        }
+        if ($null -eq $bash) { $script:skipReason = "no Git bash on PATH (the in-process part passed)"; return }
+        $toPosix = { param($p) "/" + $p.Substring(0, 1).ToLowerInvariant() + $p.Substring(2).Replace('\', '/') }
+        $line = "cd '" + (& $toPosix $harnessRoot) + "' && '" + (& $toPosix $powerShellExe) + "' -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 record -TargetPath '" + $fixture.Target + "' -RunId " + $fixture.RunId + " -Applied " + $filesOnly + " -ApprovedBy 'Owner Test' -CommandFile '" + $commandFile + "' -ExitCode 0"
+        $ErrorActionPreference = "Continue"
+        try {
+            $raw = @(& $bash -c $line 2>&1)
+            $exitCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = "Stop" }
+        $lines = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+        Assert-Equal "bash record exit ($($lines -join ' | '))" 0 $exitCode
+        Assert-Equal "bash record first line" ("RUN_ID: " + $fixture.RunId) $lines[0]
+        Assert-True "no canary file after bash" (-not (Test-Path -LiteralPath $canary))
+        $manifest = [System.IO.File]::ReadAllText($fixture.ManifestPath) | ConvertFrom-Json
+        Assert-Equal "two entries, both the canary text" "$expected;$expected" (@($manifest.verification | ForEach-Object { Get-HarnessTextSha256 -Text ([string]$_.command) }) -join ";")
+    }
+
+    Test-Case "AC-610 harness.ps1 as a child process: record with -Command and -ExitCode -1 (a value that starts with '-') exits 1 failed, RUN_ID first, MANIFEST last; record alone exits 2 with one ERROR line" {
+        $fixture = New-CheckedFixture -Verify ".|x test"
+        $script = Join-Path $harnessRoot "scripts\harness.ps1"
+        $ErrorActionPreference = "Continue"
+        try {
+            $raw = @(& $powerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script record -TargetPath $fixture.Target -RunId $fixture.RunId -Applied $filesOnly -ApprovedBy Owner -Command "x test" -ExitCode -1 2>&1)
+            $exitCode = $LASTEXITCODE
+            $rawAlone = @(& $powerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script record 2>&1)
+            $exitAlone = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = "Stop" }
+        $lines = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+        Assert-Equal "exit ($($lines -join ' | '))" 1 $exitCode
+        Assert-Equal "first line" ("RUN_ID: " + $fixture.RunId) $lines[0]
+        Assert-Equal "ERROR line" "ERROR: validation_failed: verification command exit -1" $lines[$lines.Count - 2]
+        Assert-Equal "last line" ("MANIFEST: " + $fixture.ManifestPath) $lines[$lines.Count - 1]
+        Assert-Equal "entry exitCode" -1 @(([System.IO.File]::ReadAllText($fixture.ManifestPath) | ConvertFrom-Json).verification)[0].exitCode
+        $alone = @($rawAlone | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+        Assert-Equal "'record' alone exit" 2 $exitAlone
+        Assert-Equal "'record' alone lines" 1 $alone.Count
+        Assert-True "'record' alone ERROR ($($alone[0]))" $alone[0].StartsWith("ERROR: invalid_arguments: ", [System.StringComparison]::Ordinal)
     }
 }
 catch {

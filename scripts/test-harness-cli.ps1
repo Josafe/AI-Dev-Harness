@@ -210,12 +210,15 @@ try {
         "approve"      = @{ Required = @("TargetPath", "Name", "Revision", "ApprovedBy"); OneOf = @(); Optional = @("Mode", "RunId", "Overwrite") }
         # Phase 6 (FR-611, D-608): two tokens; New-ArgumentList splits the command at the space.
         "proposal check" = @{ Required = @("TargetPath", "RunId"); OneOf = @(); Optional = @("Verify", "RestoredFrom") }
+        # Phase 6 (FR-611, FR-604): the command or -NotVerified rule is the handler's.
+        "record"       = @{ Required = @("TargetPath", "RunId", "Applied", "ApprovedBy"); OneOf = @(); Optional = @("Command", "CommandFile", "ExitCode", "WorkingDirectory", "NotVerified", "Executor") }
     }
-    $switchNames = @("Json", "Overwrite", "LoadCheck")
+    $switchNames = @("Json", "Overwrite", "LoadCheck", "NotVerified")
     $samples = @{
         TargetPath = $targetDir; Name = "feature"; Task = "Do the thing."; TaskFile = $taskFilePath; Mode = "baseline"; Include = "a.md,b.md"
         Model = "some-model:1"; Profile = "fast"; RunId = "run-1"; Revision = "1"; SpecFile = (Join-Path $specFixtures "minimal-valid-spec.md"); Last = "5"; Agent = "spec"
         ApprovedBy = "Owner Name"; Verify = $taskFilePath; RestoredFrom = "1"
+        Applied = "src/a.js"; Command = "x test"; CommandFile = $taskFilePath; ExitCode = "0"; WorkingDirectory = "."; Executor = "human"
     }
 
     # The argument list of a command with the named options (a switch has no value).
@@ -510,7 +513,7 @@ try {
         Assert-Equal "exit" 0 $run.ExitCode
         Assert-Equal "one line" 1 $run.Lines.Count
         $document = $run.Lines[0] | ConvertFrom-Json
-        $expected = [ordered]@{ specify = $true; review = $true; revise = $true; scan = $true; context = $true; validate = $true; architecture = $false; plan = $false; qa = $false; "code-review" = $false; approve = $true; develop = $true; "proposal check" = $true }
+        $expected = [ordered]@{ specify = $true; review = $true; revise = $true; scan = $true; context = $true; validate = $true; architecture = $false; plan = $false; qa = $false; "code-review" = $false; approve = $true; develop = $true; "proposal check" = $true; record = $true }
         Assert-Equal "entries" $expected.Count @($document.stages).Count
         foreach ($entry in @($document.stages)) {
             Assert-True "$($entry.name) is expected" ($expected.Contains($entry.name))
@@ -529,8 +532,8 @@ try {
     Test-Case "AC-314 stages in text mode prints one line per command, exit 0" {
         $run = Invoke-InProcess -Arguments @("stages")
         Assert-Equal "exit" 0 $run.ExitCode
-        # Phase 5 (AC-509): approve is added to the stage table; Phase 6 (FR-611): proposal check.
-        Assert-Equal "lines" 13 $run.Lines.Count
+        # Phase 5 (AC-509): approve is added to the stage table; Phase 6 (FR-611): proposal check, record.
+        Assert-Equal "lines" 14 $run.Lines.Count
     }
 
     $validatorLog = Join-Path $tempRoot "validator-calls.txt"

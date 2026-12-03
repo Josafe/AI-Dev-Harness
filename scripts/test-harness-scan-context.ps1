@@ -542,7 +542,7 @@ try {
             Assert-True "$name does not reference the artifact lock" ($function[0].Extent.Text.IndexOf("ArtifactLock", [System.StringComparison]::Ordinal) -lt 0)
         }
         $enters = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq "Enter-HarnessArtifactLock" }, $true))
-        Assert-Equal "Enter calls (Phase 6 FR-611: proposal check adds one)" 5 $enters.Count
+        Assert-Equal "Enter calls (Phase 6 FR-611: proposal check and record add one each)" 6 $enters.Count
     }
 
     Write-Host ""

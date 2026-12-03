@@ -546,3 +546,11 @@ None for the owner. Two checks are left to the packages, not to new decisions: t
 - Nothing in this revision was run except `harness validate` on this file: no test, no model call, no Claude Code probe. The design is from reading the code at `20e9c3b`, the documents named in Context and the independent review.
 - The behavior of Claude Code's Write (A-601), of Edit prompts in added directories (A-602), of the new `ask` and `deny` rules, and of hooks (A-607) is not checked live; AC-612 and package C check them.
 - Whether the parser change of D-608 fits without touching other parser rows is not tried. Whether the Bash tool passes a single-quoted `-Command` unchanged to `powershell.exe -File` is not tried; the skill's `-CommandFile` rule does not depend on it.
+
+## Errata (Phase 6 package A, 2026-12-03)
+
+The requirements above are not rewritten. The owner confirmed the following after the package A report (`docs/audits/2026-12-03-phase6-a.md`, spec gaps 1 and 2, interpretation 4; owner reply "Yes, approve", relayed by the orchestrator on 2026-12-03). Where an erratum and an earlier line differ, the erratum is the accepted reading.
+
+- **FR-611, an edit outside its list (spec gap 2).** `scripts/test-harness-develop.ps1` (AC-509, line 345) pins the number of `stages -Json` entries. It is 13 with `proposal check`; package B makes it 14 with `record` under this same erratum. No other assertion of that suite changes.
+- **FR-611, helper lines in `scripts/test-harness-cli.ps1` (spec gap 1).** The authorized parser and `stages` rows need: `New-ArgumentList` splits a two-token command at the space; `Verify` joins the absolute-path options in the optional-option loop; the AC-314 text-mode line count follows the stage table (13 now, 14 with `record`).
+- **Known limit (interpretation 4).** `proposal check -RunId` (and `record`) validates the id with `Test-HarnessRunId`, at most 64 characters. A run id with an environment suffix longer than that (up to 69 characters, which `status` accepts) cannot be checked or recorded.

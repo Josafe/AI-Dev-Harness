@@ -793,8 +793,8 @@ function Get-SkillBodyFindings {
     if (@($sentencesP6 | Where-Object { $_ -match 'proposal check' -and $_ -match '`record`' -and $_ -match '-RunId' -and $_ -match '`develop` run' }).Count -eq 0) {
         $found.Add("skill lacks the sentence that the -RunId of proposal check and record is the id of the develop run (F-10)")
     }
-    if (@($sentencesP6 | Where-Object { $_ -match '-CommandFile' -and $_ -match 'record' -and $_ -match '\$' -and $_ -match 'backtick' }).Count -eq 0) {
-        $found.Add("skill lacks the rule that record passes a command with a quote, a dollar sign or a backtick through -CommandFile (F-03)")
+    if (@($sentencesP6 | Where-Object { $_ -match '-CommandFile' -and $_ -match 'record' -and $_ -match 'always' -and $_ -match 'never `-Command`' }).Count -eq 0) {
+        $found.Add("skill lacks the rule that record always passes the command through -CommandFile, never -Command (F-03)")
     }
     if (@($sentencesP6 | Where-Object { $_ -match 'secret' -and $_ -match 'absolute user path' }).Count -eq 0) {
         $found.Add("skill lacks the rule: no secret and no absolute user path in a verification command (F-21)")

@@ -28,6 +28,7 @@
 
 $script:ProviderFake = $null
 $script:ProviderFakeTripwire = 0
+$script:ProviderFakeViolationsTotal = 0
 
 function Reset-ProviderFake {
     param([object[]]$Answers = @(), [string]$Canary = "")
@@ -77,6 +78,7 @@ function Invoke-ProviderFakeTransport {
 
     if ($state.Answers.Count -eq 0) {
         $state.Violations++
+        $script:ProviderFakeViolationsTotal++
         return [pscustomobject][ordered]@{ ok = $false; response = $null; httpStatus = $null; failure = [pscustomobject][ordered]@{ exceptionType = "fake_answers_used_up"; webStatus = $null; body = $null }; responseHeaders = [ordered]@{} }
     }
     $answer = $state.Answers.Dequeue()

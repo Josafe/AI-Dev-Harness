@@ -404,7 +404,8 @@ function Get-ProviderMember {
     if ($null -eq $Object -or $Object -isnot [System.Management.Automation.PSCustomObject]) { return $null }
     $member = $Object.PSObject.Properties[$Name]
     if ($null -eq $member -or $member.Name -cne $Name) { return $null }
-    return $member.Value
+    # The comma keeps an array (even of one element) whole when it is returned.
+    return , $member.Value
 }
 
 function ConvertTo-ProviderCount {

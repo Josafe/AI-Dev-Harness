@@ -227,7 +227,7 @@ Each command rule exists for the Bash tool and for the PowerShell tool.
 
 The ask rules give a prompt only in permission mode `default`; in `auto` a classifier decides and no prompt appears. Workflow runs that need the prompts must use `default` (CLI: `--permission-mode default`; desktop app: the mode picker).
 
-A `PreToolUse` hook (`scripts/hooks/check-harness-cwd.ps1`, entry `hooks` in `.claude/settings.json`) refuses a Bash or PowerShell command that names `harness.ps1` when the shell is not in the harness root, or when the command changes the directory first (D-601, RK-408). The `if` filter of the entry starts the hook only for such commands. It is a second line: it reads the command text only, and it lets the call through when it cannot judge (no input, no directory).
+A `PreToolUse` hook (`scripts/hooks/check-harness-cwd.ps1`, entry `hooks` in `.claude/settings.json`) refuses a Bash or PowerShell command that names `harness.ps1` when the shell is not in the harness root, or when the command changes the directory first (D-601, RK-408). The root of a git worktree of the same repository (same `git rev-parse --git-common-dir`) counts as the harness root, because a desktop-app worktree session has `CLAUDE_PROJECT_DIR` set to the main checkout; a target is another repository and stays refused, and if git is missing or fails the refusal stands. The `if` filter of the entry starts the hook only for such commands. It is a second line: it reads the command text only, and it lets the call through when it cannot judge (no input, no directory).
 
 `doctor -LoadCheck` prompts, because it loads models. Deny rules are a second line of defense, not a boundary: the text of `CLAUDE.md` and of the skill is the first.
 

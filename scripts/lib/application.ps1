@@ -27,6 +27,19 @@
 #     Copy-HarnessApplicationBackupFile       one byte-for-byte copy, returns the copy's hash
 #     Get-HarnessApplicationStatus            the manifest's application.status of a check
 #     New-HarnessApplicationCheckDocument     runs\<id>\application\check-<k>.json
+#   Record (package B: FR-604, FR-606, FR-607; D-603, D-604, D-606, D-610, D-611, D-613)
+#     ConvertTo-HarnessApplicationExitCode    the -ExitCode rule (32-bit signed integer)
+#     ConvertFrom-HarnessApplicationCommandFileBytes  one line of a -CommandFile
+#     Test-HarnessApplicationCommandFile      location, size, UTF-8, one line
+#     Test-HarnessApplicationWorkingDirectory '.' or an existing directory of the target
+#     ConvertFrom-HarnessApplicationAppliedText  the -Applied list (form, duplicates)
+#     Find-HarnessApplicationRecordCheck      the latest passing apply check (FR-604)
+#     Read-HarnessApplicationFileBytes        the bytes of one file (FileAccess.Read)
+#     Test-HarnessApplicationBom              a leading UTF-8 BOM
+#     Get-HarnessApplicationComparableBytes   BOM removed, CRLF -> LF (D-610)
+#     Get-HarnessApplicationOrigin            proposal, proposal-modified, claude
+#     Get-HarnessApplicationVerificationStatus  failed, not_verified, verified, incomplete
+#     New-HarnessApplicationRecordDocument    <target>\.ai-harness\changes\<runId>.json
 
 # D-605 (F-14): the size limits of a backup set.
 $script:HarnessApplicationMaxPathBytes = [long]10485760
@@ -36,6 +49,8 @@ $script:HarnessApplicationMaxTotalBytes = [long]52428800
 $script:HarnessApplicationVerifyMaxBytes = 16384
 $script:HarnessApplicationVerifyMaxLines = 10
 $script:HarnessApplicationCommandMaxChars = 1000
+# FR-604 (F-03): the -CommandFile limit.
+$script:HarnessApplicationCommandFileMaxBytes = 4096
 
 # ---------------------------------------------------------------------------
 # Command text and the -Verify file (FR-602, FR-604, D-613)
@@ -470,5 +485,240 @@ function New-HarnessApplicationCheckDocument {
         verify           = $verify
         paths            = $paths
         backup           = $State.backup
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Record (package B: FR-604, FR-606, FR-607; D-603, D-604, D-606, D-610, D-611, D-613)
+# ---------------------------------------------------------------------------
+
+# The FR-604 -ExitCode rule: ^-?[0-9]{1,10}$ and a 32-bit signed integer. Returns the
+# integer, or $null when the text breaks the rule. Pure.
+function ConvertTo-HarnessApplicationExitCode {
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+
+    if ([string]::IsNullOrEmpty($Text) -or $Text -cnotmatch '\A-?[0-9]{1,10}\z') { return $null }
+    $value = [long]0
+    if (-not [long]::TryParse($Text, [System.Globalization.NumberStyles]::AllowLeadingSign, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) { return $null }
+    if ($value -lt [int]::MinValue -or $value -gt [int]::MaxValue) { return $null }
+    return [int]$value
+}
+
+function New-HarnessApplicationCommandFileFailure {
+    param([Parameter(Mandatory = $true)][string]$Message)
+    return [pscustomobject]@{ ok = $false; message = $Message; command = $null }
+}
+
+# The one line of a -CommandFile (F-03): UTF-8 (strict), a leading BOM removed, exactly one
+# line with at most one trailing LF or CRLF, and the line follows the -Command rules.
+# Result { ok, message, command }; the message never holds the text. Pure.
+function ConvertFrom-HarnessApplicationCommandFileBytes {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes)
+
+    if ($Bytes.Length -gt $script:HarnessApplicationCommandFileMaxBytes) { return (New-HarnessApplicationCommandFileFailure '-CommandFile is larger than 4 KB.') }
+    $text = $null
+    try { $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($Bytes) }
+    catch { return (New-HarnessApplicationCommandFileFailure '-CommandFile is not valid UTF-8.') }
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    if ($text.EndsWith("`r`n", [System.StringComparison]::Ordinal)) { $text = $text.Substring(0, $text.Length - 2) }
+    elseif ($text.EndsWith("`n", [System.StringComparison]::Ordinal)) { $text = $text.Substring(0, $text.Length - 1) }
+    if ($text.Length -eq 0) { return (New-HarnessApplicationCommandFileFailure '-CommandFile holds no command line.') }
+    if ($text.IndexOf([char]10) -ge 0 -or $text.IndexOf([char]13) -ge 0) { return (New-HarnessApplicationCommandFileFailure '-CommandFile must hold exactly one line.') }
+    $issue = Test-HarnessApplicationCommandText -Text $text
+    if ($null -ne $issue) { return (New-HarnessApplicationCommandFileFailure ('-CommandFile holds a command that breaks the -Command rules (' + $issue + ').')) }
+    return [pscustomobject]@{ ok = $true; message = $null; command = $text }
+}
+
+# The -CommandFile (FR-604, F-03): outside the target, an existing file, at most 4 KB, read
+# with FileAccess.Read, then ConvertFrom-HarnessApplicationCommandFileBytes. The text is
+# only returned, never run (NFR-603).
+function Test-HarnessApplicationCommandFile {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$TargetRoot)
+
+    if (Test-HarnessApplicationPathBelow -Path $Path -Root $TargetRoot) { return (New-HarnessApplicationCommandFileFailure '-CommandFile names a file inside the target; write it under TEMP.') }
+    if (-not [System.IO.File]::Exists($Path)) { return (New-HarnessApplicationCommandFileFailure '-CommandFile does not name an existing file.') }
+    $bytes = $null
+    try {
+        if ((New-Object System.IO.FileInfo($Path)).Length -gt $script:HarnessApplicationCommandFileMaxBytes) { return (New-HarnessApplicationCommandFileFailure '-CommandFile is larger than 4 KB.') }
+        $bytes = Read-HarnessApplicationFileBytes -FullPath $Path
+    }
+    catch { return (New-HarnessApplicationCommandFileFailure '-CommandFile cannot be read.') }
+    return (ConvertFrom-HarnessApplicationCommandFileBytes -Bytes $bytes)
+}
+
+# -WorkingDirectory (FR-604): '.' or a relative path of FR-502 rule 1 form with '/'
+# separators, inside the target, an existing directory with no reparse point or file on the
+# way. Returns $null when it passes, else fixed wording (never the value).
+function Test-HarnessApplicationWorkingDirectory {
+    param([Parameter(Mandatory = $true)][string]$TargetRoot, [Parameter(Mandatory = $true)][string]$Directory)
+
+    if ($Directory -ceq '.') { return $null }
+    if ($Directory.IndexOf([char]'\') -ge 0) { return "'-WorkingDirectory' has a '\'; use '/' as the separator." }
+    if ($null -ne (Test-HarnessProposalPathForm -Path $Directory)) { return "'-WorkingDirectory' is not '.' or a relative path inside the target." }
+    $root = Get-HarnessProposalCanonicalRoot -TargetRoot $TargetRoot
+    if ($null -ne (Test-HarnessProposalPathInside -Root $root -Path $Directory)) { return "'-WorkingDirectory' is outside the target." }
+    $state = Get-HarnessProposalPathState -Root $root -Path $Directory
+    if ($null -ne $state.issue) { return "'-WorkingDirectory' has a reparse point or a file on the way." }
+    if (-not $state.exists -or -not $state.isDirectory) { return "'-WorkingDirectory' is not an existing directory of the target." }
+    return $null
+}
+
+function New-HarnessApplicationAppliedFailure {
+    param([Parameter(Mandatory = $true)][string]$Message)
+    return [pscustomobject]@{ ok = $false; message = $Message; paths = @() }
+}
+
+# -Applied (D-604): relative paths separated by commas, no white space around a path, '/'
+# as separator, FR-502 rule 1 form, no duplicate (ignoring case). Result { ok, message,
+# paths[] }; a path is named in the message only after it passed rule 1. Pure.
+function ConvertFrom-HarnessApplicationAppliedText {
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+
+    if ([string]::IsNullOrEmpty($Text)) { return (New-HarnessApplicationAppliedFailure "'-Applied' is empty.") }
+    $paths = New-Object 'System.Collections.Generic.List[string]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $number = 0
+    foreach ($part in $Text.Split([char]',')) {
+        $number++
+        $where = "'-Applied' entry " + $number
+        if ($part.Length -eq 0) { return (New-HarnessApplicationAppliedFailure ($where + ' is empty.')) }
+        if ([char]::IsWhiteSpace($part[0]) -or [char]::IsWhiteSpace($part[$part.Length - 1])) { return (New-HarnessApplicationAppliedFailure ($where + ' has leading or trailing white space.')) }
+        if ($part.IndexOf([char]'\') -ge 0) { return (New-HarnessApplicationAppliedFailure ($where + " has a '\'; use '/' as the separator.")) }
+        if ($null -ne (Test-HarnessProposalPathForm -Path $part)) { return (New-HarnessApplicationAppliedFailure ($where + ' is not a relative path inside the target (FR-502 rule 1).')) }
+        if (-not $seen.Add($part)) { return (New-HarnessApplicationAppliedFailure ("'-Applied' names " + $part + ' twice (ignoring case).')) }
+        $paths.Add($part)
+    }
+    return [pscustomobject]@{ ok = $true; message = $null; paths = @($paths.ToArray()) }
+}
+
+# "The check" of a record (FR-604): the latest apply check with result passed and a
+# complete backup set; restore checks are ignored. Result { check, laterNotPassed }:
+# check is $null when there is none; laterNotPassed is true when a later apply check did
+# not pass. -Checks are the manifest's application.checks[]. Pure.
+function Find-HarnessApplicationRecordCheck {
+    param([AllowNull()][object[]]$Checks)
+
+    $found = $null
+    $later = $false
+    foreach ($check in @($Checks)) {
+        if ($null -eq $check -or ([string]$check.mode) -cne 'apply') { continue }
+        $complete = ($null -ne $check.backup -and $check.backup.complete -eq $true)
+        if (([string]$check.result) -ceq 'passed' -and $complete) {
+            $found = $check
+            $later = $false
+        }
+        elseif ($null -ne $found) { $later = $true }
+    }
+    return [pscustomobject]@{ check = $found; laterNotPassed = $later }
+}
+
+# The bytes of one file, opened with FileAccess.Read and FileShare.ReadWrite. Throws on any
+# read failure.
+function Read-HarnessApplicationFileBytes {
+    param([Parameter(Mandatory = $true)][string]$FullPath)
+
+    $stream = New-Object System.IO.FileStream($FullPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $memory = New-Object System.IO.MemoryStream
+        $stream.CopyTo($memory)
+        return , ($memory.ToArray())
+    }
+    finally { $stream.Dispose() }
+}
+
+# True when the bytes start with the UTF-8 BOM EF BB BF. Pure.
+function Test-HarnessApplicationBom {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes)
+    return ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
+}
+
+# D-610: the bytes compared for the origin: a leading BOM (U+FEFF in UTF-8) removed and
+# every CRLF turned into LF. Byte level, so a file that is not valid UTF-8 is compared too.
+function Get-HarnessApplicationComparableBytes {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes)
+
+    $start = 0
+    if (Test-HarnessApplicationBom -Bytes $Bytes) { $start = 3 }
+    $output = New-Object System.IO.MemoryStream
+    $at = $start
+    $length = $Bytes.Length
+    while ($at -lt $length) {
+        $cr = [System.Array]::IndexOf($Bytes, [byte]13, $at)
+        if ($cr -lt 0) { $output.Write($Bytes, $at, $length - $at); break }
+        $output.Write($Bytes, $at, $cr - $at)
+        if ($cr + 1 -lt $length -and $Bytes[$cr + 1] -eq 10) { $output.WriteByte(10); $at = $cr + 2 }
+        else { $output.WriteByte(13); $at = $cr + 1 }
+    }
+    return , ($output.ToArray())
+}
+
+# FR-604 step 1: the origin of an applied path. A change item is 'claude'; a files[] path is
+# 'proposal' when its bytes equal the proposal content after D-610 (BOM removed, CRLF ->
+# LF, on both), else 'proposal-modified'. Pure.
+function Get-HarnessApplicationOrigin {
+    param(
+        [Parameter(Mandatory = $true)][string]$Kind,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$AppliedBytes,
+        [AllowNull()][byte[]]$ProposalBytes
+    )
+
+    if ($Kind -ceq 'change') { return 'claude' }
+    if ($null -eq $ProposalBytes) { return 'proposal-modified' }
+    $applied = Get-HarnessApplicationComparableBytes -Bytes $AppliedBytes
+    $proposal = Get-HarnessApplicationComparableBytes -Bytes $ProposalBytes
+    if ($applied.Length -ne $proposal.Length) { return 'proposal-modified' }
+    for ($k = 0; $k -lt $applied.Length; $k++) {
+        if ($applied[$k] -ne $proposal[$k]) { return 'proposal-modified' }
+    }
+    return 'proposal'
+}
+
+# FR-604 step 5 (D-613): the verification status of an application. -Lines are the check's
+# verify[] { workingDirectory, command }; -Entries are the application's verification
+# entries in the order they were recorded. The latest entry per line counts. failed when
+# any latest exit code is not 0; not_verified when there is no entry; verified only when
+# every line has an entry; else incomplete. Never 'passed'. Result { status, recorded,
+# total, failedExitCode }. Pure.
+function Get-HarnessApplicationVerificationStatus {
+    param([AllowNull()][object[]]$Lines, [AllowNull()][object[]]$Entries)
+
+    $lineList = @($Lines | Where-Object { $null -ne $_ })
+    $entryList = @($Entries | Where-Object { $null -ne $_ })
+    $recorded = 0
+    $failedExitCode = $null
+    foreach ($line in $lineList) {
+        $latest = $null
+        foreach ($entry in $entryList) {
+            if (([string]$entry.command) -ceq [string]$line.command -and ([string]$entry.workingDirectory) -ceq [string]$line.workingDirectory) { $latest = $entry }
+        }
+        if ($null -eq $latest) { continue }
+        $recorded++
+        if ([int]$latest.exitCode -ne 0 -and $null -eq $failedExitCode) { $failedExitCode = [int]$latest.exitCode }
+    }
+    $status = 'incomplete'
+    if ($null -ne $failedExitCode) { $status = 'failed' }
+    elseif ($entryList.Count -eq 0) { $status = 'not_verified' }
+    elseif ($recorded -eq $lineList.Count) { $status = 'verified' }
+    return [pscustomobject]@{ status = $status; recorded = $recorded; total = $lineList.Count; failedExitCode = $failedExitCode }
+}
+
+# <target>\.ai-harness\changes\<runId>.json (FR-606). -Header holds runId, spec,
+# specApproval, proposal, harness, recordAttempt, recordedAtUtc; -Applications are the
+# applications[] entries (one per backup set, D-611). No absolute path, no harness path,
+# no chat text. Pure.
+function New-HarnessApplicationRecordDocument {
+    param([Parameter(Mandatory = $true)]$Header, [AllowNull()][object[]]$Applications)
+
+    return [ordered]@{
+        schemaVersion = 1
+        runId         = [string]$Header.runId
+        trust         = 'deterministic-check'
+        spec          = $Header.spec
+        specApproval  = $Header.specApproval
+        proposal      = $Header.proposal
+        harness       = $Header.harness
+        recordAttempt = [int]$Header.recordAttempt
+        recordedAtUtc = [string]$Header.recordedAtUtc
+        applications  = @($Applications | Where-Object { $null -ne $_ })
     }
 }

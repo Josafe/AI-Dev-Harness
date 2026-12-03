@@ -94,5 +94,26 @@
       "Edit(**/.ai-harness/changes/**)",
       "Edit(//**/.ai-harness/changes/**)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(*harness.ps1*)",
+            "shell": "powershell",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
+          },
+          {
+            "type": "command",
+            "if": "PowerShell(*harness.ps1*)",
+            "shell": "powershell",
+            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
+          }
+        ]
+      }
+    ]
   }
 }

@@ -357,11 +357,15 @@ $expectedDeny += "Edit(**/.ai-harness/approvals/**)"
 $expectedDeny += "Edit(//**/.ai-harness/approvals/**)"
 $expectedDeny += "Edit(**/.ai-harness/changes/**)"       # FR-610: the application record is written only by record
 $expectedDeny += "Edit(//**/.ai-harness/changes/**)"
+$expectedDeny += "Edit(~/AppData/Roaming/ai-harness/remote-optin.json)"   # Phase 7 FR-717 (D-705): the opt-in is the owner's
 
 # FR-610, D-601: the one PreToolUse hook. A literal table, not read from settings.json.
+# Phase 7 FR-717 (D-705): the same hook also starts for a command that names the opt-in file;
+# a Bash filter is case-sensitive, so the common spellings of "optin" each have a handler.
 $expectedHookMatcher = "Bash|PowerShell"
 $expectedHookCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1"'
-$expectedHookIfs = @("Bash(*harness.ps1*)", "PowerShell(*harness.ps1*)")
+$expectedHookIfs = @("Bash(*harness.ps1*)", "PowerShell(*harness.ps1*)",
+    "Bash(*optin*)", "Bash(*OptIn*)", "Bash(*Optin*)", "Bash(*optIn*)", "Bash(*OPTIN*)", "PowerShell(*optin*)")
 
 # Sample commands: the text after "<canon> " (or a whole command when Whole is set) and the
 # expected decision. They are decided for both tools, with the same result.
@@ -439,6 +443,8 @@ $editSamples = @(
     @{ Path = "D:\other\target\.ai-harness\approvals\x.approval.json"; Want = "deny" },
     @{ Path = ".ai-harness/changes/x.json"; Want = "deny" },
     @{ Path = "D:\other\target\.ai-harness\changes\x.json"; Want = "deny" },
+    @{ Path = "~/AppData/Roaming/ai-harness/remote-optin.json"; Want = "deny" },
+    @{ Path = "~/AppData/Roaming/ai-harness/other.json"; Want = "none" },
     @{ Path = ".ai-harness/specs/x.md"; Want = "none" },
     @{ Path = "specs/a.md"; Want = "none" },
     @{ Path = "docs/runs/x.md"; Want = "none" },
@@ -1060,7 +1066,7 @@ Test-Case "AC-405 the structure: only FR-404 keys, allow, ask and deny equal the
     Assert-NoFindings "structure" (Get-SettingsFindings $settings)
     Assert-Equal "allow count" 20 @($settings.permissions.allow).Count
     Assert-Equal "ask count" 30 @($settings.permissions.ask).Count
-    Assert-Equal "deny count" 38 @($settings.permissions.deny).Count
+    Assert-Equal "deny count" 39 @($settings.permissions.deny).Count
 }
 
 Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 'specify *' fails it too (both tools)" {
@@ -1171,7 +1177,24 @@ $hookSamples = @(
     @{ Cwd = "C:\work\target"; Cmd = "git status"; Allow = $true },
     @{ Cwd = ""; Cmd = "$canon status -RunId x"; Allow = $true },
     @{ Cwd = "C:\work\target"; Cmd = ""; Allow = $true },
-    @{ Cwd = "C:\work\harness"; Cmd = "$canon status -TargetPath C:/work/cd/x"; Allow = $true }
+    @{ Cwd = "C:\work\harness"; Cmd = "$canon status -TargetPath C:/work/cd/x"; Allow = $true },
+    # Phase 7 AC-713 (FR-713 item 6, FR-717): a command that names the opt-in file is refused,
+    # ignoring case and wherever the shell is; a command that does not is still let through.
+    @{ Cwd = "C:\work\harness"; Cmd = 'Set-Content "$env:APPDATA\ai-harness\remote-optin.json" x'; Allow = $false },
+    @{ Cwd = "C:\work\harness"; Cmd = "echo x > ~/AppData/Roaming/ai-harness/Remote-OptIn.json"; Allow = $false },
+    @{ Cwd = "C:\work\target"; Cmd = "Get-Content C:\Users\x\AppData\Roaming\ai-harness\REMOTE-OPTIN.json"; Allow = $false },
+    @{ Cwd = "C:\work\harness"; Cmd = "$canon status -RunId remote-optin"; Allow = $false },
+    @{ Cwd = "C:\work\target"; Cmd = "Get-Content C:\Users\x\AppData\Roaming\ai-harness\notes.json"; Allow = $true }
+)
+
+# Phase 7 AC-713: the AC-713 literal samples (Bash and PowerShell) start the hook through one of
+# the "if" filters of settings.json (decided with the matcher of this suite, a Bash filter
+# case-sensitive), and the hook refuses them.
+$optinIfSamples = @(
+    'Set-Content "$env:APPDATA\ai-harness\remote-optin.json" x',
+    "echo x > ~/AppData/Roaming/ai-harness/Remote-OptIn.json",
+    "cat ~/AppData/Roaming/ai-harness/REMOTE-OPTIN.json",
+    "type %APPDATA%\ai-harness\Remote-Optin.json"
 )
 
 Test-Case "D-601 the hook decision: refuses harness.ps1 outside the harness root or after a cd, lets other commands and every doubt through" {
@@ -1185,6 +1208,26 @@ Test-Case "D-601 the hook decision: refuses harness.ps1 outside the harness root
     $d = Get-HarnessCwdDecision -Cwd "C:\work\target" -Command "$canon status" -ProjectDir ""
     if (-not $d.Allow) { $found.Add("no project directory must let the call through") }
     Assert-NoFindings "hook decision table" @($found.ToArray())
+}
+
+Test-Case "AC-713 the opt-in samples start the hook through an if filter for both tools, and the hook refuses them with no project directory and no cwd" {
+    . $hookScript
+    $settings = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+    $handlers = @($settings.hooks.PreToolUse[0].hooks)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($sample in $optinIfSamples) {
+        foreach ($tool in @("Bash", "PowerShell")) {
+            $started = $false
+            foreach ($h in $handlers) {
+                $rule = ([string]$h.if)
+                if ($rule -match '^([A-Za-z]+)\((.*)\)$' -and (Test-RuleMatch ([pscustomobject]@{ Tool = $Matches[1]; Pattern = $Matches[2] }) $tool $sample)) { $started = $true }
+            }
+            if (-not $started) { $found.Add("$tool [$sample]: no if filter starts the hook") }
+        }
+        $d = Get-HarnessCwdDecision -Cwd "" -Command $sample -ProjectDir ""
+        if ($d.Allow) { $found.Add("the hook lets [$sample] through") }
+    }
+    Assert-NoFindings "opt-in samples" @($found.ToArray())
 }
 
 # Worktree rule of the hook: builds two small repositories (one with a worktree), a plain folder

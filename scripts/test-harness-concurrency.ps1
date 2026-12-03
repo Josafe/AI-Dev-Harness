@@ -693,10 +693,10 @@ exit 3
             return $parent.Name
         }
         $calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq "Enter-HarnessArtifactLock" }, $true))
-        Assert-Equal "Enter calls" "Invoke-HarnessCliSpecifyRun,Invoke-HarnessCliSingleRun,Invoke-HarnessCliApproveRun,Invoke-HarnessCliDevelopRun" (@($calls | ForEach-Object { & $functionOf $_ }) -join ",")
+        Assert-Equal "Enter calls" "Invoke-HarnessCliSpecifyRun,Invoke-HarnessCliSingleRun,Invoke-HarnessCliApproveRun,Invoke-HarnessCliDevelopRun,Invoke-HarnessCliProposalCheckRun" (@($calls | ForEach-Object { & $functionOf $_ }) -join ",")
         foreach ($call in $calls) { Assert-True "Enter takes -Name `$name ($($call.Extent.Text))" ($call.Extent.Text.Contains('-TargetPath $Run.TargetPath -Name $name')) }
         $exits = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq "Exit-HarnessArtifactLock" }, $true))
-        Assert-Equal "Exit calls" "Invoke-HarnessCommandSpecify,Invoke-HarnessCliSingleCommand,Invoke-HarnessCliPhase5Command" (@($exits | ForEach-Object { & $functionOf $_ }) -join ",")
+        Assert-Equal "Exit calls" "Invoke-HarnessCommandSpecify,Invoke-HarnessCliSingleCommand,Invoke-HarnessCliPhase5Command,Invoke-HarnessCommandProposalCheck" (@($exits | ForEach-Object { & $functionOf $_ }) -join ",")
         foreach ($exit in $exits) {
             $inFinally = $false
             $parent = $exit.Parent

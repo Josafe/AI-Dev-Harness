@@ -939,6 +939,66 @@ Test-Case "FR-309: an unreadable start time keeps the run running with livenessU
 }
 
 # ---------------------------------------------------------------------------
+# AC-609 (Phase 6, FR-607): the optional application block and typed verification[]
+# ---------------------------------------------------------------------------
+
+function New-ApplicationManifest {
+    $m = New-SucceededManifest
+    $m.workflow = "develop"
+    $check = [ordered]@{ attempt = 1; mode = "apply"; startedAtUtc = "2026-11-26T10:06:00.000Z"; endedAtUtc = "2026-11-26T10:06:01.000Z"; exitCode = 0; result = "passed"; error = $null
+        conflicts = 0; warnings = 1; verifyLines = 2; restoredFrom = $null; file = "application\check-1.json"; sha256 = $hashA
+        backup = [ordered]@{ set = 1; files = 3; bytes = 60; complete = $true; indexSha256 = $hashB } }
+    $restore = [ordered]@{ attempt = 2; mode = "restore"; startedAtUtc = "2026-11-26T10:07:00.000Z"; endedAtUtc = "2026-11-26T10:07:01.000Z"; exitCode = 1; result = "conflicts"
+        error = [ordered]@{ category = "validation_failed"; message = "proposal check found 1 conflicts; first: not_restored" }
+        conflicts = 1; warnings = 0; verifyLines = 0; restoredFrom = 1; file = "application\check-2.json"; sha256 = $hashB; backup = $null }
+    $m["application"] = [ordered]@{ checks = @($check, $restore); records = @(); status = "restore_failed" }
+    $m.artifacts += , ([ordered]@{ role = "application-check"; root = "run"; path = "application\check-1.json"; sha256 = $hashA; trust = "deterministic-check" })
+    $m.artifacts += , ([ordered]@{ role = "backup-index"; root = "run"; path = "backup\1\index.json"; sha256 = $hashB; trust = "deterministic-check" })
+    return $m
+}
+
+function New-VerificationEntry {
+    return [ordered]@{ command = "npm test"; workingDirectory = "."; exitCode = 0; executor = "claude-code"; trust = "verified-by-command"; backupSet = 1; recordedAtUtc = "2026-11-26T10:08:00.000Z"; recordAttempt = 1 }
+}
+
+Test-Case "AC-609: a manifest without application is valid; application with an apply and a restore check (null error, backup, restoredFrom; an error object) is valid; application null is valid" {
+    Assert-Valid "no application key" (New-SucceededManifest)
+    Assert-Valid "apply and restore checks" (New-ApplicationManifest)
+    $m = New-ApplicationManifest; $m.application = $null
+    Assert-Valid "application null" $m
+}
+
+Test-Case "AC-609: a wrong application value is refused at its path (mode, result, status, a missing key, backup.complete, a bad sha256)" {
+    $m = New-ApplicationManifest; $m.application.checks[0].mode = "record"
+    Assert-Fails "mode" $m '$.application.checks[0].mode: not_in_enum'
+    $m = New-ApplicationManifest; $m.application.checks[0].result = "PASSED"
+    Assert-Fails "result" $m '$.application.checks[0].result: not_in_enum'
+    $m = New-ApplicationManifest; $m.application.status = "applied"
+    Assert-Fails "status" $m '$.application.status: not_in_enum'
+    $m = New-ApplicationManifest; $m.application.Remove("records")
+    Assert-Fails "records missing" $m '$.application.records: missing_required'
+    $m = New-ApplicationManifest; $m.application.checks[0].backup.complete = "true"
+    Assert-Fails "complete string" $m '$.application.checks[0].backup.complete: wrong_type'
+    $m = New-ApplicationManifest; $m.application.checks[0].sha256 = ("A" * 64)
+    Assert-Fails "sha256 upper case" $m '$.application.checks[0].sha256: pattern_mismatch'
+    $m = New-ApplicationManifest; $m.application.checks[1].restoredFrom = 0
+    Assert-Fails "restoredFrom 0" $m '$.application.checks[1].restoredFrom: below_minimum'
+}
+
+Test-Case "AC-609: a typed verification[] entry is valid; trust untrusted-draft, an exitCode string, a missing backupSet and an unknown executor are refused at their paths" {
+    $m = New-ApplicationManifest; $m.verification = @((New-VerificationEntry))
+    Assert-Valid "one entry" $m
+    $m = New-ApplicationManifest; $entry = New-VerificationEntry; $entry.trust = "untrusted-draft"; $m.verification = @($entry)
+    Assert-Fails "trust" $m '$.verification[0].trust: not_in_enum'
+    $m = New-ApplicationManifest; $entry = New-VerificationEntry; $entry.exitCode = "0"; $m.verification = @($entry)
+    Assert-Fails "exitCode string" $m '$.verification[0].exitCode: wrong_type'
+    $m = New-ApplicationManifest; $entry = New-VerificationEntry; $entry.Remove("backupSet"); $m.verification = @($entry)
+    Assert-Fails "backupSet missing" $m '$.verification[0].backupSet: missing_required'
+    $m = New-ApplicationManifest; $entry = New-VerificationEntry; $entry.executor = "ollama"; $m.verification = @($entry)
+    Assert-Fails "executor" $m '$.verification[0].executor: not_in_enum'
+}
+
+# ---------------------------------------------------------------------------
 # Cleanup and summary
 # ---------------------------------------------------------------------------
 

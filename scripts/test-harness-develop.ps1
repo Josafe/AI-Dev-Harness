@@ -342,7 +342,7 @@ switch ($env:AI_HARNESS_TEST_DEV_ACTION) {
         foreach ($name in @("architecture", "plan", "qa", "code-review")) {
             Assert-Equal "$name supported" "False" (@($document.stages | Where-Object { $_.name -ceq $name })[0].supported)
         }
-        Assert-Equal "entries" 12 @($document.stages).Count
+        Assert-Equal "entries" 13 @($document.stages).Count
     }
 
     Test-Dev "AC-509 architecture, plan, qa, code-review still exit 4 (in process, no stage called)" {

@@ -50,17 +50,19 @@ $harnessRoot = Join-Path $tempRoot "harness"
 function Test-Case {
     param([string]$Name, [scriptblock]$Body)
     if ($Only -ne "" -and -not $Name.Contains($Only)) { return }
+    # A case that cannot run here sets $script:skipReason and returns (never a PASS).
+    $script:skipReason = $null
     try {
         & $Body
+        if ($null -ne $script:skipReason) {
+            $script:skipped.Add($Name)
+            Write-Host "[SKIP] $Name ($script:skipReason)" -ForegroundColor Yellow
+            return
+        }
         $script:passed++
         Write-Host "[PASS] $Name" -ForegroundColor Green
     }
     catch {
-        if ($_.Exception.Message.StartsWith("SKIP:", [System.StringComparison]::Ordinal)) {
-            $script:skipped.Add($Name)
-            Write-Host "[SKIP] $Name ($($_.Exception.Message))" -ForegroundColor Yellow
-            return
-        }
         $script:failed++
         Write-Host "[FAIL] $Name" -ForegroundColor Red
         Write-Host "       $($_.Exception.Message)" -ForegroundColor Red
@@ -611,7 +613,7 @@ SUGGESTED VERIFICATION (NOT EXECUTED):
         $real = Join-Path $tempRoot ("junction-real-" + $script:fixtureIndex)
         [System.IO.Directory]::Move($source, $real)
         try { [void](New-Item -ItemType Junction -Path $source -Target $real -ErrorAction Stop) }
-        catch { [System.IO.Directory]::Move($real, $source); throw "SKIP: a junction cannot be made here: $($_.Exception.Message)" }
+        catch { [System.IO.Directory]::Move($real, $source); $script:skipReason = "a junction cannot be made here"; return }
         try {
             [void](Assert-ConflictCase $fixture @("path_rule/path_reparse_point src/app.js", "path_rule/path_reparse_point src/new.js", "path_rule/path_reparse_point src/util.js", "path_rule/path_reparse_point src/data.json") "path_rule")
         }
@@ -666,7 +668,7 @@ SUGGESTED VERIFICATION (NOT EXECUTED):
         $real = Join-Path $tempRoot ("aiharness-real-" + $script:fixtureIndex)
         [System.IO.Directory]::Move($source, $real)
         try { [void](New-Item -ItemType Junction -Path $source -Target $real -ErrorAction Stop) }
-        catch { [System.IO.Directory]::Move($real, $source); throw "SKIP: a junction cannot be made here: $($_.Exception.Message)" }
+        catch { [System.IO.Directory]::Move($real, $source); $script:skipReason = "a junction cannot be made here"; return }
         try {
             $check = Assert-Refusal -Fixture $fixture -ExitCode 2 -Category "invalid_arguments"
             Assert-True "message ($($check.Lines[0]))" $check.Lines[0].Contains("is a reparse point")

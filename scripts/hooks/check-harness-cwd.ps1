@@ -44,7 +44,7 @@ function Get-HarnessCwdDecision {
     # A directory change in the same command line, before the harness command.
     $cdWord = '(?i)(^|[;&|(]|\r|\n)\s*(cd|chdir|pushd|sl|set-location|push-location)(\s|$)'
     if ($Command -match $cdWord) {
-        return @{ Allow = $false; Reason = "the command changes the directory before a harness.ps1 command" }
+        return @{ Allow = $false; Reason = "the command line changes the directory in a command that runs harness.ps1" }
     }
 
     $here = ConvertTo-HarnessHookPath $Cwd

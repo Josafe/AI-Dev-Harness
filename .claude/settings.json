@@ -34,6 +34,8 @@
       "Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 code-review *)",
       "Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 develop *)",
       "Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 approve *)",
+      "Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 proposal check *)",
+      "Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 record *)",
       "Bash(git push)",
       "Bash(git push *)",
       "PowerShell(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 specify *)",
@@ -47,6 +49,8 @@
       "PowerShell(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 code-review *)",
       "PowerShell(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 develop *)",
       "PowerShell(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 approve *)",
+      "PowerShell(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 proposal check *)",
+      "PowerShell(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/harness.ps1 record *)",
       "PowerShell(git push)",
       "PowerShell(git push *)"
     ],
@@ -86,7 +90,9 @@
       "Edit(/runs/**)",
       "Edit(/logs/**)",
       "Edit(**/.ai-harness/approvals/**)",
-      "Edit(//**/.ai-harness/approvals/**)"
+      "Edit(//**/.ai-harness/approvals/**)",
+      "Edit(**/.ai-harness/changes/**)",
+      "Edit(//**/.ai-harness/changes/**)"
     ]
   }
 }

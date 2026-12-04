@@ -131,6 +131,13 @@ function Get-ShippedConfigForFakeHost {
     return $replaced
 }
 
+# The model of the shipped developer profile, read from .ai\config.json (AC-107: no model
+# name is written in a file under scripts\).
+function Get-ShippedDeveloperModel {
+    $shipped = [System.IO.File]::ReadAllText($shippedConfigPath) | ConvertFrom-Json
+    return [string]$shipped.profiles.([string]$shipped.agents.developer.profile).model
+}
+
 # approve in process (mock validator: exit 0), then develop end to end in the fake host
 # with the real propose-change.ps1. Returns { Run, Manifest, Normalized }.
 function Invoke-GoldenDevelop {
@@ -174,7 +181,7 @@ function Get-BaseFixtureText {
     "claude-plan": { "type": "claude-cli" }
   },
   "profiles": {
-    "fast": { "model": "qwen3.5:9b", "contextWindow": 16384, "timeoutSec": 900, "reservedOutputTokens": 4096, "think": "default" },
+    "fast": { "model": "test-model-fast", "contextWindow": 16384, "timeoutSec": 900, "reservedOutputTokens": 4096, "think": "default" },
     "local-oa": { "provider": "lmstudio", "model": "local-model", "contextWindow": 16384, "timeoutSec": 900, "reservedOutputTokens": 4096, "options": { "temperature": 0.3, "seed": 7 } },
     "cloud": { "provider": "claude-api", "model": "claude-sonnet-5-5", "contextWindow": 200000, "timeoutSec": 600, "reservedOutputTokens": 8192, "charsPerToken": 3.5 },
     "plan": { "provider": "claude-plan", "model": "claude-sonnet-5-5", "contextWindow": 200000, "timeoutSec": 600, "reservedOutputTokens": 8192, "charsPerToken": 3.5 }
@@ -240,7 +247,7 @@ try {
     # -----------------------------------------------------------------------
 
     $goldenCases = @(
-        @{ Label = "shipped"; Config = (Get-ShippedConfigForFakeHost); Model = "qwen3.6:35b" },
+        @{ Label = "shipped"; Config = (Get-ShippedConfigForFakeHost); Model = (Get-ShippedDeveloperModel) },
         @{ Label = "v1"; Config = $v1DevelopConfig; Model = "test-model-a" }
     )
 
@@ -316,7 +323,7 @@ try {
         @{ Name = "a chain with an unknown profile"; Code = "agent_chain"; Edit = { param($c) $c.agents.developer.chain = @("fast", "missing-profile") } },
         @{ Name = "a chain with a profile in another letter case"; Code = "agent_chain"; Edit = { param($c) $c.agents.developer.chain = @("fast", "CLOUD") } },
         @{ Name = "a chain with a repeated profile"; Code = "agent_chain"; Edit = { param($c) $c.agents.developer.chain = @("fast", "cloud", "cloud") } },
-        @{ Name = "a chain with 5 entries"; Code = "agent_chain"; Edit = { param($c) Set-Member $c.profiles "fast2" ([pscustomobject]@{ model = "qwen3.5:9b"; contextWindow = 16384; timeoutSec = 900; reservedOutputTokens = 4096 }); $c.agents.developer.chain = @("fast", "local-oa", "cloud", "plan", "fast2") } },
+        @{ Name = "a chain with 5 entries"; Code = "agent_chain"; Edit = { param($c) Set-Member $c.profiles "fast2" ([pscustomobject]@{ model = "test-model-fast"; contextWindow = 16384; timeoutSec = 900; reservedOutputTokens = 4096 }); $c.agents.developer.chain = @("fast", "local-oa", "cloud", "plan", "fast2") } },
         @{ Name = "a chain with 1 entry"; Code = "agent_chain"; Edit = { param($c) $c.agents.developer.chain = @("fast") } },
         @{ Name = "a chain whose first entry is not the profile"; Code = "agent_chain"; Edit = { param($c) $c.agents.developer.chain = @("local-oa", "fast") } },
         @{ Name = "a chain on spec-reviewer"; Code = "agent_chain_not_allowed"; Edit = { param($c) Set-Member $c.agents."spec-reviewer" "chain" @("fast", "local-oa") } },

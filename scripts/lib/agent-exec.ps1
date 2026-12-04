@@ -419,8 +419,8 @@ function Get-AgentErrorCategory {
     }
 
     # Phase 7 (FR-719): the hints for a provider type other than ollama, where the hint
-    # above names Ollama or its settings. provider_unavailable of an HTTP type is the
-    # package A state without a provider transport.
+    # above names Ollama or its settings. provider_unavailable of an HTTP type is a
+    # fallback: no HTTP path raises it since D-717 gave the provider call a transport.
     $providerHints = [ordered]@{
         'http_5xx'                  = 'The provider answered with a server error. A model request is repeated up to maxAttempts of the provider.'
         'http_4xx'                  = 'The provider rejected the request. Check the model name and the options of the profile against what the provider and the model accept.'
@@ -431,7 +431,7 @@ function Get-AgentErrorCategory {
         'thinking_budget_exhausted' = 'The model spent its output budget on reasoning and returned no answer. Raise reservedOutputTokens of the profile.'
         'model_not_installed'       = 'The model is not available from the provider. Check the model name of the profile.'
         'model_load_failed'         = 'The provider could not load the model. Try again later or choose another profile.'
-        'provider_unavailable'      = 'The provider <name> cannot be called: this harness version has no transport for its type.'
+        'provider_unavailable'      = 'The provider <name> cannot be called by this harness version.'
     }
 
     $type = $ProviderType
@@ -545,8 +545,12 @@ function Reset-AgentExecState {
 # The default transport (FR-204). The only function of the library that calls
 # Invoke-RestMethod and the only catch that turns an exception into a failure
 # record. -Request: Url, Method, Body (UTF-8 bytes or $null), TimeoutSec, Purpose
-# (generate, warmup or tags). The call uses exactly -Uri, -Method, -TimeoutSec
-# and, for generate and warmup, -ContentType and -Body, and nothing else. The fake
+# (generate, warmup, tags or provider-call) and Headers (provider-call only). The call
+# uses exactly -Uri, -Method, -TimeoutSec and, for generate and warmup, -ContentType
+# and -Body, and nothing else. For provider-call (Phase 7 FR-702, D-717) it adds
+# -ContentType application/json, -Body and, when Headers is non-empty, -Headers, and
+# the result gains responseHeaders (retry-after, x-should-retry, request-id of a
+# failure; header values sent are never logged or returned). The fake
 # hosts of Phase 0 and Phase 1 declare these five parameters as a simple function,
 # which silently collects an extra one in $args; only the engine fake host of
 # tests\lib\engine-fake-host.ps1 refuses and records any other (spec revision 3.3).
@@ -565,13 +569,31 @@ function Invoke-OllamaHttp {
         Method     = [string]$Request.Method
         TimeoutSec = [int]$Request.TimeoutSec
     }
+    $providerCall = ($Request.Purpose -ceq 'provider-call')
     if ($Request.Purpose -ceq 'generate' -or $Request.Purpose -ceq 'warmup') {
         $arguments.ContentType = 'application/json; charset=utf-8'
         $arguments.Body = $Request.Body
     }
+    elseif ($providerCall) {
+        $arguments.ContentType = 'application/json'
+        $arguments.Body = $Request.Body
+        # D-717: -Headers only for a provider call with a non-empty map. The values are
+        # never logged, stored or returned.
+        if ($null -ne $Request.Headers -and @($Request.Headers.Keys).Count -gt 0) { $arguments.Headers = $Request.Headers }
+    }
 
     try {
         $answer = Invoke-RestMethod @arguments
+        if ($providerCall) {
+            # Invoke-RestMethod of PowerShell 5.1 does not expose the headers of a success.
+            return [pscustomobject][ordered]@{
+                ok              = $true
+                response        = $answer
+                httpStatus      = $null
+                failure         = $null
+                responseHeaders = $null
+            }
+        }
         return [pscustomobject][ordered]@{
             ok         = $true
             response   = $answer
@@ -615,6 +637,28 @@ function Invoke-OllamaHttp {
             catch { $body = $null }
         }
         if ($null -ne $body -and $body.Length -gt 4096) { $body = $body.Substring(0, 4096) }
+
+        if ($providerCall) {
+            # FR-702: only these three response headers, names in lower case.
+            $kept = [ordered]@{}
+            if ($null -ne $httpResponse -and $null -ne $httpResponse.PSObject.Properties['Headers'] -and $null -ne $httpResponse.Headers) {
+                foreach ($headerName in @('retry-after', 'x-should-retry', 'request-id')) {
+                    $headerValue = $httpResponse.Headers[$headerName]
+                    if ($null -ne $headerValue) { $kept[$headerName] = [string]$headerValue }
+                }
+            }
+            return [pscustomobject][ordered]@{
+                ok              = $false
+                response        = $null
+                httpStatus      = $httpStatus
+                failure         = [pscustomobject][ordered]@{
+                    exceptionType = $exception.GetType().FullName
+                    webStatus     = $webStatus
+                    body          = $body
+                }
+                responseHeaders = $kept
+            }
+        }
 
         return [pscustomobject][ordered]@{
             ok         = $false

@@ -11,11 +11,10 @@
 
     Every provider receives text and returns text: the request bodies are whitelists, no
     request carries a tool definition, and nothing a provider returns is run, evaluated or
-    opened (NFR-703). This file starts no process, calls no HTTP cmdlet and holds no
-    default transport for a provider call: a provider call is made only through an injected
-    -Transport (the extended contract of FR-702, Purpose provider-call with Headers); with
-    none, the call fails closed with provider_unavailable (no_default_transport) before
-    anything is sent.
+    opened (NFR-703). This file starts no process and calls no HTTP cmdlet: a provider call
+    goes through the injected -Transport or, with none, the default transport
+    Invoke-OllamaHttp of agent-exec.ps1 (the extended contract of FR-702, Purpose
+    provider-call with Headers; decision D-717).
 
     Credentials (FR-706): read from the environment variable named by apiKeyEnv at the
     moment of the call, held in a local variable only, sent only in the documented header,
@@ -696,11 +695,10 @@ function Invoke-AgentProviderModel {
             $secret = (Get-ProviderCredential -Provider $Provider -IncludeValue).value
         }
 
-        # 5. No default transport for a provider call: fail closed, nothing sent.
-        if ($null -eq $Transport) {
-            $errorInfo = & $named 'provider_unavailable' 'no_default_transport' $null 0
-            break call
-        }
+        # 5. The default transport (D-717): Invoke-OllamaHttp, which sends -Headers only for
+        #    Purpose provider-call.
+        $send = $Transport
+        if ($null -eq $send) { $send = { param([hashtable]$Request) Invoke-OllamaHttp -Request $Request } }
 
         $request = New-ProviderRequest -Provider $Provider -Execution $Execution -System $System -Prompt $Prompt -Secret $secret
         $maxAttempts = 2
@@ -718,7 +716,7 @@ function Invoke-AgentProviderModel {
             $completed = $false
             foreach ($once in 1) {
                 try {
-                    $returned = @(& $Transport -Request $request)
+                    $returned = @(& $send -Request $request)
                     if ($returned.Count -gt 0) { $record = $returned[$returned.Count - 1] }
                     $completed = $true
                 }

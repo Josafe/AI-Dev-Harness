@@ -23,7 +23,8 @@
 
     Tripwire: Invoke-RestMethod is shadowed by a function that counts the call and throws,
     so a provider path that reached a real HTTP call would be counted
-    ($script:ProviderFakeTripwire) and the suite fails on it.
+    ($script:ProviderFakeTripwire) and the suite fails on it. The D-717 tests reach it on
+    purpose through the default transport and take their own count back.
 #>
 
 $script:ProviderFake = $null
@@ -104,8 +105,19 @@ $script:ProviderFakeTransport = { param([hashtable]$Request) Invoke-ProviderFake
 $script:ProviderFakeSleep = { param($Seconds) $script:ProviderFake.Sleeps.Add([int]$Seconds) }
 $script:ProviderFakeOnRetry = { param($NextAttempt, $Limit, $Category, $Wait) $script:ProviderFake.Retries.Add("$NextAttempt/$Limit $Category $Wait") }
 
-# The tripwire: a real HTTP call from the provider path is counted and refused.
+# The tripwire: a real HTTP call from the provider path is counted and refused. It keeps
+# the names of the parameters it was given and the header names, never a value (D-717).
+$script:ProviderFakeTripwireCalls = New-Object 'System.Collections.Generic.List[object]'
 function Invoke-RestMethod {
+    param($Uri, $Method, $TimeoutSec, $ContentType, $Body, $Headers,
+        [Parameter(ValueFromRemainingArguments = $true)]$Rest)
     $script:ProviderFakeTripwire++
+    $headerNames = @()
+    if ($null -ne $Headers) { $headerNames = @($Headers.Keys | ForEach-Object { [string]$_ }) }
+    $script:ProviderFakeTripwireCalls.Add([pscustomobject]@{
+            Bound       = (@($PSBoundParameters.Keys | ForEach-Object { [string]$_ }) | Sort-Object) -join ","
+            ContentType = [string]$ContentType
+            HeaderNames = $headerNames -join ","
+        })
     throw "tripwire: the real Invoke-RestMethod was reached"
 }

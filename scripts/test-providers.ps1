@@ -672,7 +672,7 @@ try {
         @{ Name = "provider_spend_limit"; Run = "provider_spend_limit"; Hint = "The provider claude-api reports a spend or billing limit." },
         @{ Name = "provider_refused"; Run = "provider_refused"; Hint = "The model refused the request." },
         @{ Name = "provider_error"; Run = "provider_error"; Hint = "claude -p failed (exit <n>)." },
-        @{ Name = "provider_unavailable"; Run = "provider_unavailable"; Hint = "The provider claude-api cannot be called: this harness version has no transport for its type." },
+        @{ Name = "provider_unavailable"; Run = "provider_unavailable"; Hint = "The provider claude-api cannot be called by this harness version." },
         @{ Name = "credential_missing"; Run = "credential_missing"; Hint = "Set the environment variable AI_HARNESS_P7_TEST_ANTHROPIC_KEY." },
         @{ Name = "egress_not_allowed"; Run = "egress_not_allowed"; Hint = "Add an opt-in entry for this target and provider in <ApplicationData>\ai-harness\remote-optin.json." },
         @{ Name = "spend_limit_exceeded"; Run = "spend_limit_exceeded"; Hint = "Raise spend in .ai/config.json or wait for the next UTC day." }
@@ -706,12 +706,52 @@ try {
         Assert-Equal "anthropic 5xx never reads the Ollama load text" "http_5xx" (Get-AgentErrorCategory -Failure $failure -HttpStatus 500 -ProviderType "anthropic").category
     }
 
-    Test-Provider "AC-703 no default transport for a provider call: provider_unavailable (no_default_transport), nothing sent, the tripwire untouched" {
-        $result = Invoke-ProviderCall -Profile "cloud" -NoTransport
-        Assert-Equal "category" "provider_unavailable" $result.error.category
-        Assert-Equal "detail" "no_default_transport" $result.error.detail
-        Assert-Equal "model called" "False" ([string]$result.meta.modelCalled)
-        Assert-Equal "tripwire" 0 $script:ProviderFakeTripwire
+    # D-717: with no injected -Transport the provider call goes through Invoke-OllamaHttp,
+    # which reaches the tripwire (offline). These tests take their own tripwire count back.
+    Test-Provider "D-717 default transport for a provider call: Invoke-OllamaHttp with -ContentType application/json, -Body and -Headers (names only kept), no secret in the result" {
+        $tripwireBefore = $script:ProviderFakeTripwire
+        $script:ProviderFakeTripwireCalls.Clear()
+        try {
+            $result = Invoke-ProviderCall -Profile "cloud" -NoTransport
+            $reached = $script:ProviderFakeTripwire - $tripwireBefore
+        }
+        finally { $script:ProviderFakeTripwire = $tripwireBefore }
+        Assert-True "the default transport was reached" ($reached -ge 1)
+        Assert-Equal "one tripwire call per attempt" $result.meta.attempts $reached
+        Assert-Equal "fake transport not used" 0 $script:ProviderFake.Requests.Count
+        foreach ($call in $script:ProviderFakeTripwireCalls) {
+            Assert-Equal "bound parameters" "Body,ContentType,Headers,Method,TimeoutSec,Uri" $call.Bound
+            Assert-Equal "content type" "application/json" $call.ContentType
+            Assert-Equal "header names" "anthropic-version,x-api-key" ((@($call.HeaderNames -split ",") | Sort-Object) -join ",")
+        }
+        Assert-Equal "category" "transport_other" $result.error.category
+        Assert-Equal "model called" "True" ([string]$result.meta.modelCalled)
+        $resultText = ($result | ConvertTo-Json -Depth 8 -Compress)
+        Assert-True "the canary is not in the result" ($resultText.IndexOf($script:canary, [System.StringComparison]::Ordinal) -lt 0)
+    }
+
+    Test-Provider "D-717 Invoke-OllamaHttp sends -Headers only for Purpose provider-call with a non-empty map; the Ollama purposes never do" {
+        $tripwireBefore = $script:ProviderFakeTripwire
+        $script:ProviderFakeTripwireCalls.Clear()
+        $headers = [ordered]@{ "x-api-key" = "not-a-key" }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes('{}')
+        try {
+            $generate = Invoke-OllamaHttp -Request @{ Url = "http://127.0.0.1:9/api/generate"; Method = "Post"; Body = $bytes; TimeoutSec = 5; Purpose = "generate"; Headers = $headers }
+            $null = Invoke-OllamaHttp -Request @{ Url = "http://127.0.0.1:9/api/generate"; Method = "Post"; Body = $bytes; TimeoutSec = 5; Purpose = "warmup"; Headers = $headers }
+            $null = Invoke-OllamaHttp -Request @{ Url = "http://127.0.0.1:9/api/tags"; Method = "Get"; Body = $null; TimeoutSec = 5; Purpose = "tags"; Headers = $headers }
+            $null = Invoke-OllamaHttp -Request @{ Url = "http://127.0.0.1:9/v1"; Method = "Post"; Body = $bytes; TimeoutSec = 5; Purpose = "provider-call"; Headers = [ordered]@{} }
+            $provider = Invoke-OllamaHttp -Request @{ Url = "http://127.0.0.1:9/v1"; Method = "Post"; Body = $bytes; TimeoutSec = 5; Purpose = "provider-call"; Headers = $headers }
+        }
+        finally { $script:ProviderFakeTripwire = $tripwireBefore }
+        $bound = @($script:ProviderFakeTripwireCalls | ForEach-Object { $_.Bound })
+        Assert-Equal "generate" "Body,ContentType,Method,TimeoutSec,Uri" $bound[0]
+        Assert-Equal "warmup" "Body,ContentType,Method,TimeoutSec,Uri" $bound[1]
+        Assert-Equal "tags" "Method,TimeoutSec,Uri" $bound[2]
+        Assert-Equal "provider-call, empty Headers" "Body,ContentType,Method,TimeoutSec,Uri" $bound[3]
+        Assert-Equal "provider-call" "Body,ContentType,Headers,Method,TimeoutSec,Uri" $bound[4]
+        Assert-Equal "provider-call header names" "x-api-key" $script:ProviderFakeTripwireCalls[4].HeaderNames
+        Assert-Equal "the Ollama record is unchanged (no responseHeaders)" "failure,httpStatus,ok,response" ((@($generate.PSObject.Properties.Name) | Sort-Object) -join ",")
+        Assert-Equal "the provider record has responseHeaders" "failure,httpStatus,ok,response,responseHeaders" ((@($provider.PSObject.Properties.Name) | Sort-Object) -join ",")
     }
 
     Test-Provider "AC-703 claude-cli is not started in package A: provider_unavailable after the opt-in, nothing sent" {

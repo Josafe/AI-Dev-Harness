@@ -2263,7 +2263,7 @@ public class HarnessEndlessResponse : WebResponse
         Assert-Equal "the Start-Sleep calls are the defaults of -Sleep in Test-OllamaModelLoad and Invoke-AgentModel" "Invoke-AgentModel,Test-OllamaModelLoad" ((@($owners) | Sort-Object) -join ",")
     }
 
-    Test-Case "FR-204 static: the Invoke-RestMethod call takes only the splatted hashtable, whose members are Uri, Method, TimeoutSec, ContentType and Body (no -ErrorAction, -Headers or other parameter)" {
+    Test-Case "FR-204 static (D-717): the Invoke-RestMethod call takes only the splatted hashtable, whose members are Uri, Method, TimeoutSec, ContentType, Body and Headers (Headers for provider-call only; no -ErrorAction or other parameter)" {
         $function = $functionAsts["Invoke-OllamaHttp"]
         $call = @($function.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and [string]$n.GetCommandName() -ieq "Invoke-RestMethod" }, $true))[0]
         Assert-Equal "command elements (name and one splat)" 2 $call.CommandElements.Count
@@ -2275,7 +2275,7 @@ public class HarnessEndlessResponse : WebResponse
         foreach ($assignment in $function.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.MemberExpressionAst] -and $n.Left.Expression.Extent.Text -ceq '$arguments' }, $true)) {
             $members += $assignment.Left.Member.Extent.Text
         }
-        Assert-Equal "members of the splat" "Body,ContentType,Method,TimeoutSec,Uri" ((@($members) | Sort-Object) -join ",")
+        Assert-Equal "members of the splat" "Body,ContentType,Headers,Method,TimeoutSec,Uri" ((@($members) | Sort-Object -Unique) -join ",")
     }
 
     Test-Case "NFR-203 static: the only catch clauses that build a failure record from an exception type are those of the default transport and of the two callers of an injected transport" {

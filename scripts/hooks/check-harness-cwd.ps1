@@ -1,10 +1,14 @@
 <#
 .SYNOPSIS
-    PreToolUse hook (D-601, RK-408): refuses a harness.ps1 command when the shell is not in the harness root.
+    PreToolUse hook (D-601, RK-408): refuses a harness.ps1 command when the shell is not in the harness root,
+    and (Phase 7, D-705) any command that names the remote opt-in file.
 
 .DESCRIPTION
     Claude Code starts this script for a Bash or PowerShell tool call whose command text
-    holds "harness.ps1" (the "if" filter in .claude/settings.json). The call arrives as JSON
+    holds "harness.ps1" or "optin" (the "if" filters in .claude/settings.json; a Bash filter is
+    case-sensitive, so the common spellings are listed there; the decision below ignores case).
+    A command whose text names "remote-optin" (ignoring case) is refused first, wherever the
+    shell is (FR-713 item 6, FR-717): the opt-in file is the owner's to write. The call arrives as JSON
     on standard input: cwd (the shell's current directory when the call is made),
     tool_input.command and, in the environment, CLAUDE_PROJECT_DIR (the harness root).
 
@@ -99,6 +103,12 @@ function Get-HarnessCwdDecision {
     param([string]$Cwd, [string]$Command, [string]$ProjectDir, [string]$GitExe = "git")
 
     if ([string]::IsNullOrWhiteSpace($Command)) { return @{ Allow = $true; Reason = "no command" } }
+    # Phase 7 FR-713 item 6, FR-717 (D-705): any command that names the remote opt-in file is
+    # refused, ignoring case and wherever the shell is. Only the owner writes that file, outside
+    # Claude Code. This rule comes first: it does not depend on harness.ps1 or the directory.
+    if ($Command -match '(?i)remote-optin') {
+        return @{ Allow = $false; Kind = "remote-optin"; Reason = "the command names the remote opt-in file (remote-optin); only the owner writes it, outside Claude Code (D-705)" }
+    }
     if ($Command -notmatch '(?i)harness\.ps1') { return @{ Allow = $true; Reason = "not a harness.ps1 command" } }
     if ([string]::IsNullOrWhiteSpace($Cwd) -or [string]::IsNullOrWhiteSpace($ProjectDir)) {
         return @{ Allow = $true; Reason = "no directory to compare" }
@@ -132,7 +142,11 @@ if ($MyInvocation.InvocationName -ne ".") {
             $command = $null
             if ($null -ne $in.tool_input) { $command = [string]$in.tool_input.command }
             $decision = Get-HarnessCwdDecision -Cwd ([string]$in.cwd) -Command $command -ProjectDir ([string]$env:CLAUDE_PROJECT_DIR)
-            if (-not $decision.Allow) {
+            if (-not $decision.Allow -and $decision.Kind -ceq "remote-optin") {
+                [Console]::Error.WriteLine("Blocked by the harness hook: " + $decision.Reason + ". Do not read, write or name the opt-in file; ask the owner to edit it themselves.")
+                $exitCode = 2
+            }
+            elseif (-not $decision.Allow) {
                 [Console]::Error.WriteLine("Blocked by the harness hook: " + $decision.Reason + ". Run every harness.ps1 command from the harness root: do not change the shell's directory first (a target may ship its own scripts/harness.ps1). Run target commands in a subshell, for example ( cd <target> && <command> ).")
                 $exitCode = 2
             }

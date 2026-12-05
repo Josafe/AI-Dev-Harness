@@ -549,13 +549,13 @@ Test-Case "AC-309: the enum lists of the schema equal the literal XR-08 and FR-3
     $runStatuses = @("queued", "running", "succeeded", "failed", "needs_input", "cancelled", "abandoned")
     $stageStatuses = @("pending", "running", "succeeded", "failed", "skipped", "unsupported", "cancelled")
     $trusts = @("untrusted-draft", "deterministic-check", "verified-by-command")
-    $categories = @("invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned")
-    $engineCategories = @("http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed")
+    $categories = @("invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded", "provider_unreachable")
+    $engineCategories = @("http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded")
     Assert-Equal 7 $runStatuses.Count "run statuses"
     Assert-Equal 7 $stageStatuses.Count "stage statuses"
     Assert-Equal 3 $trusts.Count "trust values"
-    Assert-Equal 23 $categories.Count "categories (21 written plus cancelled and abandoned reserved)"
-    Assert-Equal 12 $engineCategories.Count "engine categories"
+    Assert-Equal 33 $categories.Count "categories (21 written plus cancelled and abandoned reserved, plus the 10 run categories of Phase 7 FR-719)"
+    Assert-Equal 21 $engineCategories.Count "engine categories (12, plus the 9 of Phase 7 FR-719)"
     $stageSchema = $schema.properties.stages.items.properties
     Assert-Equal ($runStatuses -join ",") (@($schema.properties.status.enum) -join ",") "run status enum"
     Assert-Equal ($stageStatuses -join ",") (@($stageSchema.status.enum) -join ",") "stage status enum"
@@ -575,14 +575,16 @@ Test-Case "AC-309: engineCategory equals the hints table of the engine, and the 
     $block = [regex]::Match($source, '\$hints = \[ordered\]@\{(.*?)\r?\n    \}', [System.Text.RegularExpressions.RegexOptions]::Singleline)
     Assert-True $block.Success "the hints table of Get-AgentErrorCategory was not found"
     $engineKeys = @([regex]::Matches($block.Groups[1].Value, "(?m)^\s+'([a-z0-9_]+)'\s+=\s+'") | ForEach-Object { $_.Groups[1].Value })
-    Assert-Equal 12 $engineKeys.Count "keys of the hints table"
+    Assert-Equal 21 $engineKeys.Count "keys of the hints table (12, plus the 9 of Phase 7 FR-719)"
     Assert-Equal ($engineKeys -join ",") (@($schema.properties.error.properties.engineCategory.enum) -join ",") "engineCategory enum versus the hints table"
     $mapping = [ordered]@{
         transport_unreachable = "ollama_unreachable"; http_4xx = "http_error"; http_5xx = "http_error"; transport_reset = "http_error"; transport_other = "http_error"
         empty_response = "empty_output"; thinking_budget_exhausted = "empty_output"; format_invalid = "invalid_output_format"
         timeout = "timeout"; context_budget_exceeded = "context_budget_exceeded"; model_not_installed = "model_not_installed"; model_load_failed = "model_load_failed"
+        auth_failed = "auth_failed"; rate_limited = "rate_limited"; provider_spend_limit = "provider_spend_limit"; provider_refused = "provider_refused"; provider_error = "provider_error"
+        provider_unavailable = "provider_unavailable"; credential_missing = "credential_missing"; egress_not_allowed = "egress_not_allowed"; spend_limit_exceeded = "spend_limit_exceeded"
     }
-    Assert-Equal 12 $mapping.Count "FR-307 mapping entries"
+    Assert-Equal 21 $mapping.Count "FR-307 mapping entries (12, plus the 9 of Phase 7 FR-719)"
     foreach ($engine in $engineKeys) {
         Assert-True ($mapping.Contains($engine)) "engine category '$engine' has no FR-307 mapping"
         Assert-True (@($schema.properties.error.properties.category.enum) -ccontains $mapping[$engine]) "mapped category '$($mapping[$engine])' of '$engine' is not in the category enum"

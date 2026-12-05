@@ -667,6 +667,22 @@ The owner's words, in reply to the table of recommendations: "Accept all". D-701
 - **D-715** (new, from F-26) the price table is `.ai/usage-report.json`, tracked in git; a warning when its `retrieved` date is more than 30 days old; a warning when a prompt is above a tier that the table does not model (FR-711).
 - **D-716** (new) streaming stays `[O]` (out of scope) for every provider type; the F-12 risk is accepted within the 600-second cap (Goal, RK-711).
 
+2026-12-04, package A open questions; the owner's words: "Perfecte proseguim com cregues convenient" (accepting the four recommendations).
+
+- **D-717** (package A, Q1) the FR-204 static assertion may be edited, minimally: `Invoke-OllamaHttp` stays the only function that calls `Invoke-RestMethod`, and it adds `-Headers` only when Purpose is `provider-call` and `Headers` is non-empty. The Ollama request stays unchanged byte for byte (AC-701). It is the default transport of the HTTP provider types and replaces the `no_default_transport` fail-closed path. `tests\lib\engine-fake-host.ps1` is not edited (FR-718). Header values are never logged, stored or printed (FR-702, FR-706).
+- **D-718** (package A, Q3) the interpretations of the package A report (`docs\audits\2026-12-03-phase7-a.md`, "Interpretations") are accepted:
+  - an explicit `ollama` provider uses `url`;
+  - every opt-in part longer than 0 characters must be listed, `template` included, and unknown parts fail closed;
+  - the opt-in entry rules and detail codes;
+  - a named `apiKeyEnv` is required on a local `openai-compatible` provider;
+  - Anthropic text blocks are joined with no separator;
+  - answer text is redacted;
+  - `<think>` blocks are removed without a regular expression;
+  - the order of the error detail;
+  - the provider of `parametersFrom`, also with `-Model`;
+  - the registry error codes.
+- **D-719** (package A, Q2 and Q4) the `cli.ps1` category map rows and the `run-manifest.schema.json` enums for the FR-719 names stay in package A. The `PreToolUse` refusal of `remote-optin` keeps its six Bash spellings, and package E re-checks the hook filter's case sensitivity.
+
 ## Open Questions
 
 None for the owner. Every question of Revision 0 is closed:

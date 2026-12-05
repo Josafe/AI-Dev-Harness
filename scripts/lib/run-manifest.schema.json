@@ -16,8 +16,8 @@
       "type": ["object", "null"],
       "required": ["category", "message"],
       "properties": {
-        "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned"] },
-        "engineCategory": { "type": ["string", "null"], "enum": ["http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed"] },
+        "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded", "provider_unreachable"] },
+        "engineCategory": { "type": ["string", "null"], "enum": ["http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded"] },
         "message": { "type": "string" },
         "hint": { "type": ["string", "null"] },
         "retryable": { "type": ["boolean", "null"] },
@@ -123,7 +123,7 @@
                 "type": ["object", "null"],
                 "required": ["category", "message"],
                 "properties": {
-                  "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned"] },
+                  "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded", "provider_unreachable"] },
                   "message": { "type": "string" }
                 }
               },
@@ -162,7 +162,7 @@
                 "type": ["object", "null"],
                 "required": ["category", "message"],
                 "properties": {
-                  "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned"] },
+                  "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded", "provider_unreachable"] },
                   "message": { "type": "string" }
                 }
               },
@@ -265,8 +265,8 @@
             "type": ["object", "null"],
             "required": ["category", "message"],
             "properties": {
-              "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned"] },
-              "engineCategory": { "type": ["string", "null"], "enum": ["http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed"] },
+              "category": { "type": "string", "enum": ["invalid_arguments", "registry_invalid", "agent_not_found", "ollama_unreachable", "model_not_installed", "model_load_failed", "context_budget_exceeded", "context_invalid", "timeout", "http_error", "empty_output", "invalid_output_format", "validation_failed", "review_failed", "max_revisions_reached", "needs_human_input", "unsupported_stage", "artifact_exists", "artifact_in_use", "stage_failed", "internal_error", "cancelled", "abandoned", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded", "provider_unreachable"] },
+              "engineCategory": { "type": ["string", "null"], "enum": ["http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed", "auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded"] },
               "message": { "type": "string" },
               "hint": { "type": ["string", "null"] },
               "retryable": { "type": ["boolean", "null"] },

@@ -149,6 +149,8 @@ if ([string]::IsNullOrEmpty($key)) { $key = "(none)" }
 $global:EscalationCalls.Add($key + "|" + [string]$Model + "|" + ([string](-not [string]::IsNullOrEmpty($ResultFile))))
 $behaviour = $global:EscalationMock[$key]
 if ($null -eq $behaviour) { $behaviour = @{ Output = "MOCK OUTPUT" } }
+# Touch: a target file the owner edits while the step runs (stale_context).
+if ($behaviour.Touch) { [System.IO.File]::AppendAllText([string]$behaviour.Touch, "// edited`n") }
 if ($behaviour.Throw -eq "cancel") { throw (New-Object System.OperationCanceledException "cancelled by the test") }
 $status = "ok"
 if ($behaviour.Status) { $status = [string]$behaviour.Status }
@@ -276,13 +278,15 @@ function Get-ErrorLine {
 
 $script:approvedTarget = $null
 
+function New-ApprovedTarget {
+    $target = New-SuiteTarget
+    $approve = Invoke-SuiteCli -Command "approve" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Revision = "0"; ApprovedBy = "Owner Test"; RunId = (New-RunId "approve") }) -Scripts @{ validator = $script:mockValidator }
+    if ($approve.ExitCode -ne 0) { throw "setup: approve exited $($approve.ExitCode): $($approve.Lines -join ' | ')" }
+    return $target
+}
+
 function Get-ApprovedTarget {
-    if ($null -eq $script:approvedTarget) {
-        $target = New-SuiteTarget
-        $approve = Invoke-SuiteCli -Command "approve" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Revision = "0"; ApprovedBy = "Owner Test"; RunId = (New-RunId "approve") }) -Scripts @{ validator = $script:mockValidator }
-        if ($approve.ExitCode -ne 0) { throw "setup: approve exited $($approve.ExitCode): $($approve.Lines -join ' | ')" }
-        $script:approvedTarget = $target
-    }
+    if ($null -eq $script:approvedTarget) { $script:approvedTarget = New-ApprovedTarget }
     return $script:approvedTarget
 }
 
@@ -319,7 +323,7 @@ foreach ($variable in @($script:keyVariable, $script:oaKeyVariable)) { $savedKey
 
 try {
     Initialize-EngineSuite
-    foreach ($name in @("validate-spec.ps1", "propose-change.ps1")) {
+    foreach ($name in @("validate-spec.ps1", "propose-change.ps1", "scan-repository.ps1", "build-context.ps1")) {
         Copy-Item -LiteralPath (Join-Path $scriptsDirectory $name) -Destination (Join-Path $harnessRoot "scripts\$name")
     }
     Copy-Item -LiteralPath (Join-Path $scriptsDirectory "lib\run-manifest.schema.json") -Destination (Join-Path $harnessRoot "scripts\lib\run-manifest.schema.json")
@@ -476,6 +480,18 @@ try {
         Assert-Equal "calls" 1 $global:EscalationCalls.Count
         $steps = @(Get-Steps $run.Manifest "develop-generate")
         Assert-Equal "step 1" "failed||invalid" ("$($steps[0].outcome)|$($steps[0].trigger)|$($steps[0].check.outcome)")
+    }
+
+    Test-Escalation "AC-705 no second step: a proposal invalid with stale_context (the file changed after the context was built) stops the stage" {
+        $target = New-ApprovedTarget
+        Reset-Mock @{ p1 = @{ Output = $fixture["valid-replace.md"]; Touch = (Join-Path $target "src\app.js") }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        $run = Invoke-SuiteCli -Command "develop" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Task = "Rename the parameters."; Include = "src/app.js"; RunId = (New-RunId "no-stale") }) -Scripts @{ developer = $script:mockAgent; validator = $script:mockValidator }
+        Assert-Equal "exit ($(Get-ErrorLine $run))" 1 $run.ExitCode
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+        $document = [System.IO.File]::ReadAllText((Join-Path $run.RunDir "proposal\proposal.json")) | ConvertFrom-Json
+        Assert-Equal "validation codes" "stale_context" ((@($document.validationErrors) | ForEach-Object { $_.code }) -join ",")
+        $steps = @(Get-Steps $run.Manifest "develop-generate")
+        Assert-Equal "step 1" "1|failed||invalid" ("$($steps.Count)|$($steps[0].outcome)|$($steps[0].trigger)|$($steps[0].check.outcome)")
     }
 
     Test-Escalation "AC-705 no second step: context_budget_exceeded as a warning (warn mode) is an ok result" {

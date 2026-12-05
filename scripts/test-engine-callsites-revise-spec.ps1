@@ -593,7 +593,8 @@ try {
             "Model:string:mandatory=False:set=:default=:other=",
             "OutputFile:string:mandatory=False:set=:default=:other=",
             "Profile:string:mandatory=False:set=:default=:other=",
-            "ContextFile:string:mandatory=False:set=:default=:other=")
+            "ContextFile:string:mandatory=False:set=:default=:other=",
+            "ResultFile:string:mandatory=False:set=:default=:other=")
         Assert-Equal "parameters" ($baseline -join "|") ((Get-ParameterSummary (Join-Path $scriptsDirectory "revise-spec.ps1")) -join "|")
     }
 
@@ -605,8 +606,8 @@ try {
             $hook = Get-HookInfo $ast '$retryNotice'
             Assert-Equal "parameters of the hook" 4 @($hook.Declared).Count
             if (@($hook.Foreign).Count -gt 0) { throw "the hook reads variables that are not its parameters: $($hook.Foreign -join ', ')" }
-            $expected = "Agent,Execution,OnRetry,Parts,Prompt,Registry,System,TelemetryRoot"
-            if ($subject.Key -ceq "review") { $expected = "Agent,Execution,OnRetry,Parts,Prompt,Registry,ResponseCheck,System,TelemetryRoot" }
+            $expected = "Agent,Execution,HarnessRoot,OnRetry,Parts,Prompt,Registry,System,TargetRoot,TelemetryRoot"
+            if ($subject.Key -ceq "review") { $expected = "Agent,Execution,HarnessRoot,OnRetry,Parts,Prompt,Registry,ResponseCheck,System,TargetRoot,TelemetryRoot" }
             Assert-Equal "parameters passed to Invoke-AgentModel" $expected (Get-EngineCallParameters $ast)
         }
     }

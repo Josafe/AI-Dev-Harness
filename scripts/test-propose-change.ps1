@@ -265,12 +265,13 @@ try {
 
     Test-Case "FR-506 static: parameters, one engine call, the enforce copy is what the engine gets, no NFR-503 construct" {
         $expectedParameters = @("SpecFile:string:mandatory=True:set=:default=:other=", "OutputFile:string:mandatory=True:set=:default=:other=", "Task:string:mandatory=False:set=:default=:other=",
-            "TaskFile:string:mandatory=False:set=:default=:other=", "ContextFile:string:mandatory=False:set=:default=:other=", "Model:string:mandatory=False:set=:default=:other=", "Profile:string:mandatory=False:set=:default=:other=")
+            "TaskFile:string:mandatory=False:set=:default=:other=", "ContextFile:string:mandatory=False:set=:default=:other=", "Model:string:mandatory=False:set=:default=:other=", "Profile:string:mandatory=False:set=:default=:other=",
+            "ResultFile:string:mandatory=False:set=:default=:other=")
         Assert-Equal "parameters" ($expectedParameters -join "|") (@(Get-ParameterSummary $stagePath) -join "|")
         $tokens = $null; $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($stagePath, [ref]$tokens, [ref]$errors)
         Assert-Equal "parse errors" 0 @($errors).Count
-        Assert-Equal "parameters of the engine call" "Agent,Execution,OnRetry,Parts,Prompt,Registry,System,TelemetryRoot" (Get-EngineCallParameters $ast)
+        Assert-Equal "parameters of the engine call" "Agent,Execution,HarnessRoot,OnRetry,Parts,Prompt,Registry,System,TargetRoot,TelemetryRoot" (Get-EngineCallParameters $ast)
         # The registry passed to the engine is the enforce copy, never the shared object.
         $call = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and [string]$n.GetCommandName() -ceq "Invoke-AgentModel" }, $true))[0]
         $elements = @($call.CommandElements)

@@ -4,7 +4,8 @@ param(
     [string]$Model,
     [string]$OutputFile,
     [string]$ContextFile,
-    [string]$Profile
+    [string]$Profile,
+    [string]$ResultFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,12 +14,14 @@ $ErrorActionPreference = "Stop"
 trap {
     Write-Host ""
     Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    if ($null -ne $agentStep -and -not $agentStep.Written) { try { Complete-AgentStep -Step $agentStep -Status 'error' -Execution $execution } catch { } }
     exit 1
 }
 
 . (Join-Path $PSScriptRoot "lib\config.ps1")
 . (Join-Path $PSScriptRoot "lib\telemetry.ps1")
 . (Join-Path $PSScriptRoot "lib\agent-exec.ps1")
+. (Join-Path $PSScriptRoot "lib\providers.ps1")
 
 # ---------- 1. Validación de entrada (sin tocar config ni Ollama) ----------
 
@@ -70,6 +73,11 @@ if ([string]::IsNullOrWhiteSpace($Model)) {
 # The engine and the availability check read the model from the execution record.
 $execution.model = $Model
 
+# Phase 7 package B (FR-708, FR-713 item 4): the step of a chain stage. Without
+# -ResultFile there is no step context and no target root, so the script behaves as
+# before and a profile on a remote provider is refused (egress_not_allowed).
+$agentStep = Initialize-AgentStep -ResultFile $ResultFile -Registry $config -Execution $execution -HarnessRoot $root
+
 $ollamaUrl = ([string]$config.ollama.url).TrimEnd('/')
 $telemetryRoot = Split-Path -Parent $PSScriptRoot
 
@@ -84,13 +92,18 @@ Write-Host ""
 # Test-OllamaModel prints nothing; this script prints the legacy lines. A failed
 # check writes the one telemetry record of the call (model_called false).
 
-$availability = Test-OllamaModel `
-    -Execution $execution `
-    -Registry $config `
-    -TelemetryRoot $telemetryRoot `
-    -Agent $Agent
+# Only the implicit ollama provider has this check; another provider's call checks itself.
+$availability = [pscustomobject]@{ available = $true }
+if ($agentStep.Implicit) {
+    $availability = Test-OllamaModel `
+        -Execution $execution `
+        -Registry $config `
+        -TelemetryRoot $telemetryRoot `
+        -Agent $Agent
+}
 
 if (-not $availability.available) {
+    Complete-AgentStep -Step $agentStep -Status 'error' -EngineCategory ([string]$availability.category) -Execution $execution
     if ($availability.category -ceq 'model_not_installed') {
         Write-Host "Model not found: $Model" -ForegroundColor Red
         Write-Host "Available models:" -ForegroundColor Yellow
@@ -155,7 +168,13 @@ $call = Invoke-AgentModel `
     -Parts $built.parts `
     -Agent $Agent `
     -TelemetryRoot $telemetryRoot `
-    -OnRetry $retryNotice
+    -OnRetry $retryNotice `
+    -TargetRoot $agentStep.TargetRoot `
+    -HarnessRoot $root
+
+if ($call.status -ne 'ok') {
+    Complete-AgentStep -Step $agentStep -Status 'error' -EngineCategory ([string]$call.error.category) -Call $call -Execution $execution -System $built.system -Prompt $built.prompt -Parts $built.parts
+}
 
 # budgetMode warn (the default): the prompt was sent, the overflow is not silent.
 if (@($call.meta.warnings) -ccontains 'budget_exceeded') {
@@ -226,6 +245,8 @@ if (-not [string]::IsNullOrWhiteSpace($OutputFile)) {
 
     Write-Host "Output : $OutputFile" -ForegroundColor DarkGray
 }
+
+Complete-AgentStep -Step $agentStep -Status 'ok' -Call $call -Execution $execution -System $built.system -Prompt $built.prompt -Parts $built.parts
 
 $result
 exit 0

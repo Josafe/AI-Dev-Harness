@@ -133,7 +133,8 @@ function Invoke-HarnessStage {
         [Parameter(Mandatory = $true)][string]$Script,
         [Parameter(Mandatory = $true)][hashtable]$Arguments,
         $Hook = $null,
-        [Parameter(Mandatory = $true)][hashtable]$State
+        [Parameter(Mandatory = $true)][hashtable]$State,
+        [AllowNull()]$Replay = $null
     )
 
     $State.id = $Id
@@ -152,6 +153,12 @@ function Invoke-HarnessStage {
     if ($State.hookFailed) { return }
 
     $global:LASTEXITCODE = $null
+    # Phase 7 package B (FR-708): the check already ran for the kept step inside the step
+    # loop, so the check stage records that exit code and does not run the check again.
+    if ($null -ne $Replay) {
+        $State.exitCode = $Replay.exitCode
+        return
+    }
     try {
         & $Script @Arguments
         $State.exitCode = $global:LASTEXITCODE
@@ -237,6 +244,19 @@ function Test-HarnessStageAborted {
         $Hook = $null
     )
 
+    # Phase 7 package B (FR-708, F-05): a missing, unparsable or unknown step result ends
+    # the stage as stage_failed; no next step was made.
+    if (-not $State.hookFailed -and $State.stepUnknown -eq $true) {
+        $message = "Stage '$($State.id)' failed: step_result_unknown (step $($State.keptStep))."
+        Complete-HarnessStage -State $State -Status "failed" -OutputPath $OutputPath -Reason $message -Hook $Hook
+        if (-not $State.hookFailed) {
+            $State.stepUnknown = $false
+            $State.threw = $false
+            Set-HarnessWorkflowResult -Result $Result -Outcome "failed" -Category "stage_failed" -Stage $State.id `
+                -LegacyExitCode 2 -CliExitCode 2 -Message $message
+            return $true
+        }
+    }
     if (-not $State.hookFailed -and $State.threw) {
         $message = "Stage '$($State.id)' failed: it threw an exception (exit code null)."
         Complete-HarnessStage -State $State -Status "failed" -OutputPath $OutputPath -Reason $message -Hook $Hook
@@ -287,6 +307,303 @@ function Format-HarnessExitCode {
     return [string]$ExitCode
 }
 
+# ---------------------------------------------------------------------------
+# Phase 7 package B: the step loop of a chain stage (FR-707, FR-708)
+# ---------------------------------------------------------------------------
+#
+# -Escalation of a workflow (from the CLI; $null or absent keeps every stage as it was):
+#   @{ ResultDirectory = <runs\<id>\results>; Agents = @{ <agent> = <plan> } }
+#   plan: @{ Profiles = @(<profile>, ...); Chain = <bool>; Check = <scriptblock or $null> }
+#   Chain $true: step k runs the agent with -Profile <Profiles[k-1]> instead of the
+#   stage's -Model/-Profile; Chain $false: one step with the stage's own arguments (a
+#   remote provider without a chain, recorded for egress). Every step gets -ResultFile.
+# Hook events of a step (after stage_begin, before stage_end):
+#   step_begin Data: id, attempt, step, profile, resultFile
+#   step_end   Data: id, attempt, step, profile, resultFile, exitCode, result (the parsed
+#              step result or $null), known, outcome, trigger, engineCategory, check,
+#              outputPath, last
+# The check (spec-validate, revised-validate, proposal-parse) runs once per step inside
+# the loop; the check stage later replays the kept step's exit code (Invoke-HarnessStage
+# -Replay), so it is not run again.
+
+# The FR-708 trigger of an engine category, or $null (not a trigger).
+function Get-HarnessStepTrigger {
+    param([AllowNull()][string]$EngineCategory)
+
+    switch -CaseSensitive ([string]$EngineCategory) {
+        'format_invalid' { return 'parse_failure' }
+        'timeout' { return 'timeout' }
+        'model_load_failed' { return 'load_error' }
+        'model_not_installed' { return 'load_error' }
+        'transport_unreachable' { return 'load_error' }
+        'empty_response' { return 'empty_answer' }
+        'thinking_budget_exhausted' { return 'empty_answer' }
+        'context_budget_exceeded' { return 'context_budget' }
+        'auth_failed' { return 'provider_error' }
+        'rate_limited' { return 'provider_error' }
+        'provider_spend_limit' { return 'provider_error' }
+        'provider_error' { return 'provider_error' }
+        'provider_unavailable' { return 'provider_error' }
+        'provider_refused' { return 'provider_error' }
+        'http_4xx' { return 'provider_error' }
+        'http_5xx' { return 'provider_error' }
+        'transport_reset' { return 'provider_error' }
+        'transport_other' { return 'provider_error' }
+    }
+    return $null
+}
+
+# True for the categories that stop the run without a next step (FR-708, FR-711, FR-713).
+function Test-HarnessStepStop {
+    param([AllowNull()][string]$EngineCategory)
+    return (@('credential_missing', 'egress_not_allowed', 'spend_limit_exceeded') -ccontains [string]$EngineCategory)
+}
+
+# The step result file of FR-708, or $null when it is missing, unparsable, or not the
+# result of this stage, attempt and step.
+function Read-HarnessStepResult {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][int]$Attempt,
+        [Parameter(Mandatory = $true)][int]$Step
+    )
+
+    if (-not [System.IO.File]::Exists($Path)) { return $null }
+    $parsed = $null
+    try { $parsed = [System.IO.File]::ReadAllText($Path, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json }
+    catch { return $null }
+    if ($null -eq $parsed -or $parsed -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    foreach ($name in @('schemaVersion', 'stage', 'attempt', 'step', 'status', 'engineCategory')) {
+        if ($null -eq $parsed.PSObject.Properties[$name]) { return $null }
+    }
+    if ($parsed.schemaVersion -isnot [int] -and $parsed.schemaVersion -isnot [long]) { return $null }
+    if ([long]$parsed.schemaVersion -ne 1) { return $null }
+    if ([string]$parsed.stage -cne $Stage) { return $null }
+    if ($parsed.attempt -isnot [int] -and $parsed.attempt -isnot [long]) { return $null }
+    if ($parsed.step -isnot [int] -and $parsed.step -isnot [long]) { return $null }
+    if ([long]$parsed.attempt -ne $Attempt -or [long]$parsed.step -ne $Step) { return $null }
+    if (@('ok', 'error') -cnotcontains [string]$parsed.status) { return $null }
+    return $parsed
+}
+
+# The decision for one step (FR-708). Pure: the category comes from the step result only.
+# Returns @{ outcome (succeeded|failed|skipped); trigger; engineCategory; next; known }.
+#   -Check: $null, or @{ kind; exitCode; outcome; status; parseErrors; validationErrors;
+#   targetState } of the step's deterministic check.
+function Get-HarnessStepDecision {
+    param(
+        [AllowNull()]$StepResult,
+        [AllowNull()]$ExitCode,
+        [bool]$OutputOk,
+        [AllowNull()]$Check
+    )
+
+    $decision = @{ outcome = 'failed'; trigger = $null; engineCategory = $null; next = $false; known = $true }
+    if ($null -eq $StepResult) { $decision.known = $false; return $decision }
+    $category = $null
+    if ($null -ne $StepResult.engineCategory) { $category = [string]$StepResult.engineCategory }
+    $decision.engineCategory = $category
+
+    if ([string]$StepResult.status -ceq 'error') {
+        $trigger = Get-HarnessStepTrigger -EngineCategory $category
+        if ($null -ne $trigger) {
+            $decision.trigger = $trigger
+            $decision.next = $true
+            return $decision
+        }
+        if (Test-HarnessStepStop -EngineCategory $category) {
+            $decision.outcome = 'skipped'
+            return $decision
+        }
+        $decision.known = $false
+        return $decision
+    }
+
+    # status ok: an ok result with a category is not a result this harness writes.
+    if ($null -ne $category) { $decision.known = $false; return $decision }
+    if ((Get-HarnessStageExitCode $ExitCode) -ne 0 -or -not $OutputOk) { return $decision }
+    if ($null -eq $Check) { $decision.outcome = 'succeeded'; return $decision }
+
+    if ([string]$Check.kind -ceq 'proposal-parse') {
+        $status = [string]$Check.status
+        if ($status -ceq 'valid' -or $status -ceq 'needs_input') { $decision.outcome = 'succeeded'; return $decision }
+        if ($status -ceq 'invalid') {
+            if ($Check.targetState) { return $decision }
+            if ([int]$Check.parseErrors -gt 0) { $decision.trigger = 'parse_failure' }
+            else { $decision.trigger = 'invalid' }
+            $decision.next = $true
+        }
+        return $decision
+    }
+
+    $checkExit = Get-HarnessStageExitCode $Check.exitCode
+    if ($checkExit -eq 0 -or $checkExit -eq 3) { $decision.outcome = 'succeeded'; return $decision }
+    if ($checkExit -eq 1) { $decision.trigger = 'invalid'; $decision.next = $true }
+    return $decision
+}
+
+# The deterministic check of a validator (spec-validate, revised-validate) for one step.
+function Invoke-HarnessStepValidator {
+    param(
+        [Parameter(Mandatory = $true)][string]$Kind,
+        [Parameter(Mandatory = $true)][string]$Script,
+        [Parameter(Mandatory = $true)][hashtable]$Arguments,
+        [Parameter(Mandatory = $true)][string]$SpecFile
+    )
+
+    $validatorArguments = @{ SpecFile = $SpecFile }
+    foreach ($key in $Arguments.Keys) { $validatorArguments[$key] = $Arguments[$key] }
+    $global:LASTEXITCODE = $null
+    & $Script @validatorArguments
+    $code = $global:LASTEXITCODE
+    $normalized = Get-HarnessStageExitCode $code
+    $outcome = 'failed'
+    if ($normalized -eq 0) { $outcome = 'passed' }
+    elseif ($normalized -eq 3) { $outcome = 'needs_input' }
+    return @{ kind = $Kind; exitCode = $code; outcome = $outcome; status = $null; parseErrors = 0; validationErrors = 0; targetState = $false }
+}
+
+# An agent stage: the step loop when -Escalation has a plan for the agent, else
+# Invoke-HarnessStage exactly as before.
+function Invoke-HarnessAgentStage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Id,
+        [Parameter(Mandatory = $true)][string]$Agent,
+        [int]$Attempt = 1,
+        [Parameter(Mandatory = $true)][string]$Script,
+        [Parameter(Mandatory = $true)][hashtable]$Arguments,
+        $Hook = $null,
+        [Parameter(Mandatory = $true)][hashtable]$State,
+        [AllowNull()]$Escalation = $null,
+        [AllowNull()][string]$OutputPath = $null,
+        [AllowNull()][string]$CheckKind = $null,
+        [AllowNull()][string]$CheckScript = $null,
+        [AllowNull()][hashtable]$CheckArguments = $null
+    )
+
+    $plan = $null
+    if ($null -ne $Escalation -and $null -ne $Escalation.Agents -and $Escalation.Agents.ContainsKey($Agent)) { $plan = $Escalation.Agents[$Agent] }
+    if ($null -eq $plan) {
+        Invoke-HarnessStage -Id $Id -Kind "agent" -Agent $Agent -Attempt $Attempt -Script $Script -Arguments $Arguments -Hook $Hook -State $State
+        return
+    }
+
+    $State.id = $Id
+    $State.kind = "agent"
+    $State.agent = $Agent
+    $State.attempt = $Attempt
+    $State.threw = $false
+    $State.stageError = $null
+    $State.exitCode = $null
+    $State.hookFailed = $false
+    $State.hookError = $null
+    $State.hookEvent = $null
+    $State.stepUnknown = $false
+    $State.keptStep = $null
+    $State.keptCheck = $null
+
+    Invoke-HarnessStageHook -Hook $Hook -EventName "stage_begin" -State $State `
+        -Data @{ id = $Id; kind = "agent"; agent = $Agent; attempt = $Attempt }
+    if ($State.hookFailed) { return }
+
+    $profiles = @($plan.Profiles)
+    if ($profiles.Count -lt 1) { $profiles = @($null) }
+    for ($stepNumber = 1; $stepNumber -le $profiles.Count; $stepNumber++) {
+        $stepProfile = $profiles[$stepNumber - 1]
+        if (-not [string]::IsNullOrEmpty($OutputPath)) { Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue }
+        $resultFile = Join-Path ([string]$Escalation.ResultDirectory) ($Id + "-" + $Attempt + ".step" + $stepNumber + ".json")
+        Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
+
+        $stepArguments = @{}
+        foreach ($key in $Arguments.Keys) { $stepArguments[$key] = $Arguments[$key] }
+        if ($plan.Chain) {
+            $stepArguments.Remove("Model")
+            $stepArguments.Remove("Profile")
+            $stepArguments.Profile = [string]$stepProfile
+        }
+        $stepArguments.ResultFile = $resultFile
+
+        Invoke-HarnessStageHook -Hook $Hook -EventName "step_begin" -State $State `
+            -Data @{ id = $Id; attempt = $Attempt; step = $stepNumber; profile = $stepProfile; resultFile = $resultFile }
+        if ($State.hookFailed) { return }
+
+        $State.threw = $false
+        $State.stageError = $null
+        $global:LASTEXITCODE = $null
+        try {
+            & $Script @stepArguments
+            $State.exitCode = $global:LASTEXITCODE
+        }
+        catch {
+            $State.threw = $true
+            $State.stageError = $_
+            $State.exitCode = $null
+        }
+
+        $stepResult = Read-HarnessStepResult -Path $resultFile -Stage $Id -Attempt $Attempt -Step $stepNumber
+        $outputOk = $true
+        if (-not [string]::IsNullOrEmpty($OutputPath)) { $outputOk = Test-HarnessStageOutput $OutputPath }
+        $check = $null
+        if (-not $State.threw -and $null -ne $stepResult -and [string]$stepResult.status -ceq 'ok' -and
+            (Get-HarnessStageExitCode $State.exitCode) -eq 0 -and $outputOk) {
+            if (-not [string]::IsNullOrEmpty($CheckScript)) {
+                $arguments = @{}
+                if ($null -ne $CheckArguments) { $arguments = $CheckArguments }
+                $check = Invoke-HarnessStepValidator -Kind $CheckKind -Script $CheckScript -Arguments $arguments -SpecFile $OutputPath
+            }
+            elseif ($null -ne $plan.Check) {
+                $check = & $plan.Check -Step $stepNumber -OutputPath $OutputPath
+            }
+        }
+        $cancelled = $false
+        if ($State.threw) {
+            $thrown = $State.stageError.Exception
+            $cancelled = ($thrown -is [System.Management.Automation.PipelineStoppedException] -or $thrown -is [System.OperationCanceledException])
+        }
+        if ($cancelled) {
+            # A cancelled stage gets no next step.
+            $decision = @{ outcome = 'failed'; trigger = $null; engineCategory = $null; next = $false; known = $true }
+        }
+        elseif ($State.threw -and $null -ne $stepResult -and [string]$stepResult.status -cne 'error') {
+            # A script that threw after an ok result: the stage fails as before, no next step.
+            $decision = @{ outcome = 'failed'; trigger = $null; engineCategory = $null; next = $false; known = $true }
+        }
+        else {
+            # revise-spec.ps1 fails by throwing: its step result decides like an exit code.
+            $decision = Get-HarnessStepDecision -StepResult $stepResult -ExitCode $State.exitCode -OutputOk $outputOk -Check $check
+        }
+        $last = (-not $decision.known -or -not $decision.next -or $stepNumber -eq $profiles.Count)
+
+        Invoke-HarnessStageHook -Hook $Hook -EventName "step_end" -State $State -Data @{
+            id             = $Id
+            attempt        = $Attempt
+            step           = $stepNumber
+            profile        = $stepProfile
+            resultFile     = $resultFile
+            exitCode       = $State.exitCode
+            result         = $stepResult
+            known          = $decision.known
+            outcome        = $decision.outcome
+            trigger        = $decision.trigger
+            engineCategory = $decision.engineCategory
+            check          = $check
+            outputPath     = $OutputPath
+            last           = $last
+        }
+        if ($State.hookFailed) { return }
+
+        $State.keptStep = $stepNumber
+        $State.keptCheck = $check
+        if (-not $decision.known) {
+            $State.stepUnknown = $true
+            break
+        }
+        if ($last) { break }
+        Write-Host ("Escalation: step " + $stepNumber + " of '" + $Id + "' failed (" + $decision.trigger + "); trying step " + ($stepNumber + 1) + " of " + $profiles.Count + ".") -ForegroundColor Yellow
+    }
+}
+
 # The specify workflow (FR-303): generate, validate, then up to 1 + 3 review
 # rounds with a revision and a validation between them. Prints the console
 # lines specify.ps1 printed at phase2-calibrated, never calls exit, and fills
@@ -307,6 +624,7 @@ function Invoke-SpecifyWorkflow {
         [string]$Profile,
         [string]$ContextFile,
         [scriptblock]$Hook,
+        [AllowNull()][hashtable]$Escalation = $null,
         [Parameter(Mandatory = $true)][hashtable]$Result
     )
 
@@ -449,9 +767,11 @@ $Task
         $runnerArgs = @{ Agent = "spec"; Task = $workflowTask }
         foreach ($key in $modelArgs.Keys) { $runnerArgs[$key] = $modelArgs[$key] }
         $runnerArgs.OutputFile = $specFile
-        Invoke-HarnessStage -Id "spec-generate" -Kind "agent" -Agent "spec" -Attempt 1 `
-            -Script $runner -Arguments $runnerArgs -Hook $Hook -State $state
+        Invoke-HarnessAgentStage -Id "spec-generate" -Agent "spec" -Attempt 1 `
+            -Script $runner -Arguments $runnerArgs -Hook $Hook -State $state -Escalation $Escalation `
+            -OutputPath $specFile -CheckKind "spec-validate" -CheckScript $validator -CheckArguments $validatorArgs
         if (Test-HarnessStageAborted -State $state -Result $Result -OutputPath $specFile -Hook $Hook) { return }
+        $keptCheck = $state.keptCheck
 
         $runnerExitCode = Get-HarnessStageExitCode $state.exitCode
         if ($runnerExitCode -ne 0) {
@@ -493,7 +813,7 @@ $Task
         $stageArgs = @{ SpecFile = $specFile }
         foreach ($key in $validatorArgs.Keys) { $stageArgs[$key] = $validatorArgs[$key] }
         Invoke-HarnessStage -Id "spec-validate" -Kind "deterministic" -Attempt 1 `
-            -Script $validator -Arguments $stageArgs -Hook $Hook -State $state
+            -Script $validator -Arguments $stageArgs -Hook $Hook -State $state -Replay $keptCheck
         if (Test-HarnessStageAborted -State $state -Result $Result -Hook $Hook) { return }
         $validatorExitCode = Get-HarnessStageExitCode $state.exitCode
 
@@ -566,8 +886,8 @@ $Task
             $stageArgs = @{ Mode = $Mode; Task = $Task; SpecFile = $currentSpecFile }
             foreach ($key in $modelArgs.Keys) { $stageArgs[$key] = $modelArgs[$key] }
             $stageArgs.OutputFile = $currentReviewFile
-            Invoke-HarnessStage -Id "spec-review" -Kind "agent" -Agent "spec-reviewer" -Attempt $reviewIteration `
-                -Script $reviewer -Arguments $stageArgs -Hook $Hook -State $state
+            Invoke-HarnessAgentStage -Id "spec-review" -Agent "spec-reviewer" -Attempt $reviewIteration `
+                -Script $reviewer -Arguments $stageArgs -Hook $Hook -State $state -Escalation $Escalation -OutputPath $currentReviewFile
             if (Test-HarnessStageAborted -State $state -Result $Result -OutputPath $currentReviewFile -Hook $Hook) { return }
 
             # RN-8 exception: a reviewer that sets no exit code is unexpected.
@@ -676,9 +996,11 @@ $Task
             $stageArgs = @{ Mode = $Mode; Task = $Task; SpecFile = $currentSpecFile; ReviewFile = $currentReviewFile }
             foreach ($key in $modelArgs.Keys) { $stageArgs[$key] = $modelArgs[$key] }
             $stageArgs.OutputFile = $nextSpecFile
-            Invoke-HarnessStage -Id "spec-revise" -Kind "agent" -Agent "spec-reviser" -Attempt $nextRevision `
-                -Script $reviser -Arguments $stageArgs -Hook $Hook -State $state
+            Invoke-HarnessAgentStage -Id "spec-revise" -Agent "spec-reviser" -Attempt $nextRevision `
+                -Script $reviser -Arguments $stageArgs -Hook $Hook -State $state -Escalation $Escalation `
+                -OutputPath $nextSpecFile -CheckKind "revised-validate" -CheckScript $validator -CheckArguments $validatorArgs
             if (Test-HarnessStageAborted -State $state -Result $Result -OutputPath $nextSpecFile -Hook $Hook) { return }
+            $keptCheck = $state.keptCheck
             $reviserExitCode = Get-HarnessStageExitCode $state.exitCode
 
             if ($reviserExitCode -ne 0) {
@@ -721,7 +1043,7 @@ $Task
             $stageArgs = @{ SpecFile = $nextSpecFile }
             foreach ($key in $validatorArgs.Keys) { $stageArgs[$key] = $validatorArgs[$key] }
             Invoke-HarnessStage -Id "revised-validate" -Kind "deterministic" -Attempt $nextRevision `
-                -Script $validator -Arguments $stageArgs -Hook $Hook -State $state
+                -Script $validator -Arguments $stageArgs -Hook $Hook -State $state -Replay $keptCheck
             if (Test-HarnessStageAborted -State $state -Result $Result -Hook $Hook) { return }
             $revisedExitCode = Get-HarnessStageExitCode $state.exitCode
 
@@ -783,6 +1105,7 @@ function Invoke-ReviewWorkflow {
         [string]$Profile,
         [string]$ContextFile,
         [scriptblock]$Hook,
+        [AllowNull()][hashtable]$Escalation = $null,
         [Parameter(Mandatory = $true)][hashtable]$Result
     )
 
@@ -827,8 +1150,8 @@ function Invoke-ReviewWorkflow {
         $stageArgs = @{ Mode = $Mode; Task = $Task; SpecFile = $SpecFile }
         foreach ($key in $modelArgs.Keys) { $stageArgs[$key] = $modelArgs[$key] }
         $stageArgs.OutputFile = $OutputFile
-        Invoke-HarnessStage -Id "spec-review" -Kind "agent" -Agent "spec-reviewer" -Attempt $Attempt `
-            -Script $ReviewerScript -Arguments $stageArgs -Hook $Hook -State $state
+        Invoke-HarnessAgentStage -Id "spec-review" -Agent "spec-reviewer" -Attempt $Attempt `
+            -Script $ReviewerScript -Arguments $stageArgs -Hook $Hook -State $state -Escalation $Escalation -OutputPath $OutputFile
         if (Test-HarnessStageAborted -State $state -Result $Result -OutputPath $OutputFile -Hook $Hook) { return }
 
         # RN-8 exception: a reviewer that sets no exit code is unexpected.
@@ -898,6 +1221,7 @@ function Invoke-ReviseWorkflow {
         [string]$Profile,
         [string]$ContextFile,
         [scriptblock]$Hook,
+        [AllowNull()][hashtable]$Escalation = $null,
         [Parameter(Mandatory = $true)][hashtable]$Result
     )
 
@@ -966,9 +1290,11 @@ function Invoke-ReviseWorkflow {
         $stageArgs = @{ Mode = $Mode; Task = $Task; SpecFile = $SpecFile; ReviewFile = $ReviewFile }
         foreach ($key in $modelArgs.Keys) { $stageArgs[$key] = $modelArgs[$key] }
         $stageArgs.OutputFile = $OutputFile
-        Invoke-HarnessStage -Id "spec-revise" -Kind "agent" -Agent "spec-reviser" -Attempt $Attempt `
-            -Script $ReviserScript -Arguments $stageArgs -Hook $Hook -State $state
+        Invoke-HarnessAgentStage -Id "spec-revise" -Agent "spec-reviser" -Attempt $Attempt `
+            -Script $ReviserScript -Arguments $stageArgs -Hook $Hook -State $state -Escalation $Escalation `
+            -OutputPath $OutputFile -CheckKind "revised-validate" -CheckScript $ValidatorScript -CheckArguments $validatorArgs
         if (Test-HarnessStageAborted -State $state -Result $Result -OutputPath $OutputFile -Hook $Hook) { return }
+        $keptCheck = $state.keptCheck
         $reviserExitCode = Get-HarnessStageExitCode $state.exitCode
 
         if ($reviserExitCode -ne 0) {
@@ -996,7 +1322,7 @@ function Invoke-ReviseWorkflow {
         $stageArgs = @{ SpecFile = $OutputFile }
         foreach ($key in $validatorArgs.Keys) { $stageArgs[$key] = $validatorArgs[$key] }
         Invoke-HarnessStage -Id "revised-validate" -Kind "deterministic" -Attempt $Attempt `
-            -Script $ValidatorScript -Arguments $stageArgs -Hook $Hook -State $state
+            -Script $ValidatorScript -Arguments $stageArgs -Hook $Hook -State $state -Replay $keptCheck
         if (Test-HarnessStageAborted -State $state -Result $Result -Hook $Hook) { return }
         $validatorExitCode = Get-HarnessStageExitCode $state.exitCode
 
@@ -1109,6 +1435,7 @@ function Invoke-DevelopWorkflow {
         [string]$Profile,
         [string]$ContextFile,
         [scriptblock]$Hook,
+        [AllowNull()][hashtable]$Escalation = $null,
         [Parameter(Mandatory = $true)][hashtable]$Result
     )
 
@@ -1136,8 +1463,8 @@ function Invoke-DevelopWorkflow {
         if ($PSBoundParameters.ContainsKey("Profile")) { $stageArgs.Profile = $Profile }
 
         $state = @{}
-        Invoke-HarnessStage -Id "develop-generate" -Kind "agent" -Agent "developer" `
-            -Script $DeveloperScript -Arguments $stageArgs -Hook $Hook -State $state
+        Invoke-HarnessAgentStage -Id "develop-generate" -Agent "developer" `
+            -Script $DeveloperScript -Arguments $stageArgs -Hook $Hook -State $state -Escalation $Escalation -OutputPath $OutputFile
         if (Test-HarnessStageAborted -State $state -Result $Result -OutputPath $OutputFile -Hook $Hook) { return }
         $developerExitCode = Get-HarnessStageExitCode $state.exitCode
 

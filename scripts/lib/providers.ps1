@@ -869,6 +869,7 @@ function Invoke-AgentProviderOllama {
         [Parameter(Mandatory = $true)]$Provider
     )
 
+    $optIn = $null
     if ([string]$Provider.location -cne 'local') {
         $optIn = Test-ProviderOptIn -TargetRoot $Arguments.TargetRoot -HarnessRoot $Arguments.HarnessRoot -ProviderName ([string]$Provider.name) -Parts $Arguments.Parts -ApplicationDataRoot $Arguments.ApplicationDataRoot -NowUtc $Arguments.NowUtc
         if (-not $optIn.allowed) {
@@ -891,5 +892,232 @@ function Invoke-AgentProviderOllama {
         if ($Arguments.ContainsKey($key)) { $forward[$key] = $Arguments[$key] }
     }
     $forward.Registry = $registry
-    return (Invoke-AgentModel @forward)
+    $answer = Invoke-AgentModel @forward
+    # Package B (FR-714): the hash of the opt-in file as read, for the egress record.
+    if ($null -ne $optIn -and $null -ne $answer -and $null -ne $answer.meta) { $answer.meta | Add-Member -NotePropertyName 'optInSha256' -NotePropertyValue $optIn.optInSha256 -Force }
+    return $answer
+}
+
+# ---------------------------------------------------------------------------
+# Package B: the structured step result (FR-708) and the egress record (FR-714)
+# ---------------------------------------------------------------------------
+
+# The name of a step result file: runs\<id>\results\<stage>-<attempt>.step<k>.json.
+$script:ProviderStepResultPattern = '\A(?<stage>[a-z][a-z0-9-]{0,63})-(?<attempt>[1-9][0-9]{0,5})\.step(?<step>[1-4])\.json\z'
+
+# The FR-714 notCovered list per provider type: empty for the HTTP types.
+$script:ProviderEgressNotCovered = @{ 'claude-cli' = @('managed-policy-instructions', 'cli-own-traffic') }
+
+function Get-ProviderTextSha256 {
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+
+    if ($null -eq $Text) { $Text = '' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($sha.ComputeHash((New-Object System.Text.UTF8Encoding($false)).GetBytes($Text)))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+# The step that a -ResultFile names (FR-708). The target root of the step comes from the
+# run's manifest (target.root), and only when the file lies in runs\<id>\results\ of this
+# harness and <id> is the run id that the CLI set (AI_HARNESS_RUN_ID). Otherwise the step
+# has no target, so a remote profile is refused with egress_not_allowed (FR-713 item 4).
+# Returns { path, stage, attempt, step, runId, targetRoot }; throws for a bad file name.
+function Get-AgentStepContext {
+    param([Parameter(Mandatory = $true)][string]$ResultFile, [Parameter(Mandatory = $true)][string]$HarnessRoot)
+
+    $full = [System.IO.Path]::GetFullPath($ResultFile)
+    $match = [regex]::Match([System.IO.Path]::GetFileName($full), $script:ProviderStepResultPattern)
+    if (-not $match.Success) { throw 'invalid_arguments: -ResultFile must be named <stage>-<attempt>.step<k>.json.' }
+    $results = [System.IO.Path]::GetDirectoryName($full)
+    $runPath = [System.IO.Path]::GetDirectoryName($results)
+    $runId = $null
+    $targetRoot = $null
+    if ($null -ne $runPath) {
+        $runId = [System.IO.Path]::GetFileName($runPath)
+        $runs = [System.IO.Path]::GetDirectoryName($runPath)
+        $expected = [System.IO.Path]::GetFullPath((Join-Path $HarnessRoot 'runs')).TrimEnd('\')
+        if ([System.IO.Path]::GetFileName($results) -ceq 'results' -and $null -ne $runs -and
+            [string]::Equals($runs.TrimEnd('\'), $expected, [System.StringComparison]::OrdinalIgnoreCase) -and
+            -not [string]::IsNullOrEmpty($runId) -and [string]$env:AI_HARNESS_RUN_ID -ceq $runId) {
+            $manifestPath = Join-Path $runPath 'manifest.json'
+            if ([System.IO.File]::Exists($manifestPath)) {
+                try {
+                    $manifest = [System.IO.File]::ReadAllText($manifestPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
+                    if ($null -ne $manifest.target -and -not [string]::IsNullOrWhiteSpace([string]$manifest.target.root)) { $targetRoot = [string]$manifest.target.root }
+                }
+                catch { $targetRoot = $null }
+            }
+        }
+    }
+    return [pscustomobject][ordered]@{
+        path       = $full
+        stage      = $match.Groups['stage'].Value
+        attempt    = [int]$match.Groups['attempt'].Value
+        step       = [int]$match.Groups['step'].Value
+        runId      = $runId
+        targetRoot = $targetRoot
+    }
+}
+
+# The step of a legacy script: the -ResultFile context (or $null), the provider of the
+# resolved profile and whether it is the implicit ollama provider (the Ollama path, with
+# its availability check). Without -ResultFile the script behaves as before, and its
+# target root is $null.
+function Initialize-AgentStep {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$ResultFile,
+        [Parameter(Mandatory = $true)]$Registry,
+        [Parameter(Mandatory = $true)]$Execution,
+        [Parameter(Mandatory = $true)][string]$HarnessRoot
+    )
+
+    $context = $null
+    if (-not [string]::IsNullOrWhiteSpace($ResultFile)) { $context = Get-AgentStepContext -ResultFile $ResultFile -HarnessRoot $HarnessRoot }
+    $profileRecord = $null
+    if ($null -ne $Execution.PSObject.Properties['parametersFrom'] -and -not [string]::IsNullOrWhiteSpace([string]$Execution.parametersFrom)) {
+        $member = $Registry.profiles.PSObject.Properties[[string]$Execution.parametersFrom]
+        if ($null -ne $member) { $profileRecord = $member.Value }
+    }
+    $provider = Get-HarnessProfileProvider -Registry $Registry -Profile $profileRecord
+    $implicit = ($null -eq $provider -or [string]$provider.name -ceq 'ollama')
+    $targetRoot = $null
+    if ($null -ne $context) { $targetRoot = $context.targetRoot }
+    return [pscustomobject]@{
+        Context    = $context
+        TargetRoot = $targetRoot
+        Provider   = $provider
+        Implicit   = $implicit
+        StartedAt  = [datetime]::UtcNow
+        Watch      = [System.Diagnostics.Stopwatch]::StartNew()
+        Written    = $false
+    }
+}
+
+# One FR-714 egress entry of a remote step. No content and no credential: hashes, sizes,
+# the part names and the opt-in hash. contextFiles is filled by the CLI, which knows the
+# run's context files.
+function New-ProviderEgressEntry {
+    param(
+        [Parameter(Mandatory = $true)]$Provider,
+        [Parameter(Mandatory = $true)][string]$Model,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$System,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Prompt,
+        [AllowNull()][object[]]$Parts = $null,
+        [AllowNull()][string]$OptInSha256 = $null,
+        [Parameter(Mandatory = $true)][datetime]$SentAtUtc,
+        [AllowNull()]$Context = $null
+    )
+
+    $type = [string]$Provider.type
+    $endpointHost = 'claude-cli'
+    if ($type -cne 'claude-cli') {
+        $endpointHost = $null
+        $uri = $null
+        if ([System.Uri]::TryCreate([string]$Provider.endpoint, [System.UriKind]::Absolute, [ref]$uri)) { $endpointHost = $uri.Host }
+    }
+    $partList = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($part in @($Parts)) {
+        if ($null -eq $part) { continue }
+        $partText = [string]$part.Text
+        $partList.Add([ordered]@{ name = [string]$part.Name; chars = [long]$partText.Length; sha256 = (Get-ProviderTextSha256 -Text $partText) })
+    }
+    $notCovered = @()
+    if ($script:ProviderEgressNotCovered.ContainsKey($type)) { $notCovered = @($script:ProviderEgressNotCovered[$type]) }
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    $entry = [ordered]@{
+        stage         = $(if ($null -ne $Context) { [string]$Context.stage } else { $null })
+        attempt       = $(if ($null -ne $Context) { [int]$Context.attempt } else { $null })
+        step          = $(if ($null -ne $Context) { [int]$Context.step } else { $null })
+        provider      = [string]$Provider.name
+        providerType  = $type
+        endpointHost  = $endpointHost
+        model         = $Model
+        sentAtUtc     = $SentAtUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        systemSha256  = (Get-ProviderTextSha256 -Text $System)
+        promptSha256  = (Get-ProviderTextSha256 -Text $Prompt)
+        bytes         = [long]($encoding.GetByteCount($System) + $encoding.GetByteCount($Prompt))
+        parts         = @($partList.ToArray())
+        contextFiles  = @()
+        optInSha256   = $OptInSha256
+        notCovered    = $notCovered
+    }
+    return $entry
+}
+
+# Writes the step result of FR-708 (schema version 1) and the fields the CLI records in
+# the step (FR-709): never content, never a credential. The file is written whole (a
+# temporary file, then moved), so a reader sees the old file, none, or the new one.
+function Complete-AgentStep {
+    param(
+        [AllowNull()]$Step,
+        [Parameter(Mandatory = $true)][ValidateSet('ok', 'error')][string]$Status,
+        [AllowNull()][string]$EngineCategory = $null,
+        [AllowNull()]$Call = $null,
+        [AllowNull()]$Execution = $null,
+        [AllowNull()][string]$System = $null,
+        [AllowNull()][string]$Prompt = $null,
+        [AllowNull()][object[]]$Parts = $null
+    )
+
+    if ($null -eq $Step -or $null -eq $Step.Context) { return }
+    $meta = $null
+    if ($null -ne $Call) { $meta = $Call.meta }
+    $provider = $Step.Provider
+    $providerType = 'ollama'
+    $providerName = 'ollama'
+    $location = 'local'
+    if ($null -ne $provider) { $providerType = [string]$provider.type; $providerName = [string]$provider.name; $location = [string]$provider.location }
+    $model = $null
+    if ($null -ne $Execution) { $model = [string]$Execution.model }
+    $httpStatus = $null
+    if ($null -ne $Call -and $null -ne $Call.error -and $null -ne $Call.error.httpStatus) { $httpStatus = [int]$Call.error.httpStatus }
+    $member = {
+        param($Object, [string]$Name)
+        if ($null -eq $Object -or $null -eq $Object.PSObject.Properties[$Name]) { return $null }
+        return $Object.$Name
+    }
+    $tokensIn = & $member $meta 'inputTokens'
+    $tokensOut = & $member $meta 'outputTokens'
+    if ($providerType -ceq 'ollama') {
+        if ($null -eq $tokensIn) { $tokensIn = & $member $meta 'promptEvalCount' }
+        if ($null -eq $tokensOut) { $tokensOut = & $member $meta 'evalCount' }
+    }
+    $egress = $null
+    if ($location -cne 'local' -and $null -ne $meta -and (& $member $meta 'modelCalled') -eq $true -and $null -ne $Execution -and $null -ne $System -and $null -ne $Prompt) {
+        $egress = New-ProviderEgressEntry -Provider $provider -Model $model -System $System -Prompt $Prompt -Parts $Parts -OptInSha256 ([string](& $member $meta 'optInSha256')) -SentAtUtc $Step.StartedAt -Context $Step.Context
+    }
+    $Step.Watch.Stop()
+    $warnings = @()
+    if ($null -ne $meta -and $null -ne (& $member $meta 'warnings')) { $warnings = @($meta.warnings | ForEach-Object { [string]$_ }) }
+    $result = [ordered]@{
+        schemaVersion  = 1
+        stage          = [string]$Step.Context.stage
+        attempt        = [int]$Step.Context.attempt
+        step           = [int]$Step.Context.step
+        status         = $Status
+        engineCategory = $(if ([string]::IsNullOrEmpty($EngineCategory)) { $null } else { $EngineCategory })
+        callId         = $(if ($null -ne $meta) { [string](& $member $meta 'callId') } else { $null })
+        httpStatus     = $httpStatus
+        providerType   = $providerType
+        provider       = $providerName
+        location       = $location
+        profile        = $(if ($null -ne $Execution) { [string]$Execution.profile } else { $null })
+        model          = $model
+        startedAtUtc   = $Step.StartedAt.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        durationMs     = [long]$Step.Watch.ElapsedMilliseconds
+        httpAttempts   = $(if ($null -ne $meta -and $null -ne (& $member $meta 'attempts')) { [int]$meta.attempts } else { 0 })
+        modelCalled    = $(if ($null -ne $meta) { [bool](& $member $meta 'modelCalled') } else { $false })
+        tokensIn       = $(if ($null -ne $tokensIn) { [long]$tokensIn } else { $null })
+        tokensOut      = $(if ($null -ne $tokensOut) { [long]$tokensOut } else { $null })
+        warnings       = $warnings
+        egress         = $egress
+    }
+    $path = [string]$Step.Context.path
+    $directory = [System.IO.Path]::GetDirectoryName($path)
+    if (-not [System.IO.Directory]::Exists($directory)) { [void][System.IO.Directory]::CreateDirectory($directory) }
+    $temporary = $path + '.tmp'
+    [System.IO.File]::WriteAllText($temporary, ($result | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+    if ([System.IO.File]::Exists($path)) { [System.IO.File]::Delete($path) }
+    [System.IO.File]::Move($temporary, $path)
+    $Step.Written = $true
 }

@@ -6,7 +6,8 @@ param(
     [string]$Model,
     [string]$OutputFile,
     [string]$Profile,
-    [string]$ContextFile
+    [string]$ContextFile,
+    [string]$ResultFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,6 +35,7 @@ try {
     . (Join-Path $PSScriptRoot "lib\config.ps1")
     . (Join-Path $PSScriptRoot "lib\telemetry.ps1")
     . (Join-Path $PSScriptRoot "lib\agent-exec.ps1")
+    . (Join-Path $PSScriptRoot "lib\providers.ps1")
 
     $config = Get-HarnessRegistry -ConfigPath $configFile
 
@@ -49,6 +51,11 @@ try {
 
     # The engine and the availability check read the model from the execution record.
     $execution.model = $Model
+
+    # Phase 7 package B (FR-708, FR-713 item 4): the step of a stage of a provider other
+    # than the implicit ollama provider. Without -ResultFile there is no step context and
+    # no target root, so the script behaves as before and a remote profile is refused.
+    $agentStep = Initialize-AgentStep -ResultFile $ResultFile -Registry $config -Execution $execution -HarnessRoot $root
 
     $specContent         = Get-Content $SpecFile -Raw -Encoding UTF8
     $agentInstructions   = Get-Content $agentFile -Raw -Encoding UTF8
@@ -103,13 +110,18 @@ $ollamaUrl = ([string]$config.ollama.url).TrimEnd('/')
 # FR-010: no generation request unless Ollama is reachable and the model installed.
 # Test-OllamaModel prints nothing; this script prints the legacy lines. A failed
 # check writes the one telemetry record of the call (model_called false).
-$availability = Test-OllamaModel `
-    -Execution $execution `
-    -Registry $config `
-    -TelemetryRoot $root `
-    -Agent "spec-reviewer"
+# Only the implicit ollama provider has this check; another provider's call checks itself.
+$availability = [pscustomobject]@{ available = $true }
+if ($agentStep.Implicit) {
+    $availability = Test-OllamaModel `
+        -Execution $execution `
+        -Registry $config `
+        -TelemetryRoot $root `
+        -Agent "spec-reviewer"
+}
 
 if (-not $availability.available) {
+    Complete-AgentStep -Step $agentStep -Status 'error' -EngineCategory ([string]$availability.category) -Execution $execution
     if ($availability.category -ceq 'model_not_installed') {
         Write-Host "Model not found: $Model" -ForegroundColor Red
         Write-Host "Available models:" -ForegroundColor Yellow
@@ -152,7 +164,9 @@ try {
         -Agent "spec-reviewer" `
         -TelemetryRoot $root `
         -ResponseCheck $statusCheck `
-        -OnRetry $retryNotice
+        -OnRetry $retryNotice `
+        -TargetRoot $agentStep.TargetRoot `
+        -HarnessRoot $root
 }
 catch {
     Write-Host "=== OLLAMA ERROR ===" -ForegroundColor Red
@@ -176,6 +190,7 @@ if (@($call.meta.warnings) -ccontains 'possible_prompt_truncation') {
 }
 
 if ($call.status -ne 'ok') {
+    Complete-AgentStep -Step $agentStep -Status 'error' -EngineCategory ([string]$call.error.category) -Call $call -Execution $execution -System $built.system -Prompt $built.prompt -Parts $built.parts
     $failure = $call.error
 
     if ($failure.category -ceq 'empty_response' -or $failure.category -ceq 'thinking_budget_exhausted') {
@@ -237,6 +252,8 @@ if (-not [string]::IsNullOrWhiteSpace($OutputFile)) {
         exit 2
     }
 }
+
+Complete-AgentStep -Step $agentStep -Status 'ok' -Call $call -Execution $execution -System $built.system -Prompt $built.prompt -Parts $built.parts
 
 Write-Host ""
 Write-Host "Review Status: $status" -ForegroundColor $(if ($status -eq "PASS") { "Green" } else { "Red" })

@@ -24,7 +24,8 @@ param(
     [string]$TaskFile,
     [string]$ContextFile,
     [string]$Model,
-    [string]$Profile
+    [string]$Profile,
+    [string]$ResultFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,12 +34,14 @@ $ErrorActionPreference = "Stop"
 trap {
     Write-Host ""
     Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    if ($null -ne $agentStep -and -not $agentStep.Written) { try { Complete-AgentStep -Step $agentStep -Status 'error' -Execution $execution } catch { } }
     exit 1
 }
 
 . (Join-Path $PSScriptRoot "lib\config.ps1")
 . (Join-Path $PSScriptRoot "lib\telemetry.ps1")
 . (Join-Path $PSScriptRoot "lib\agent-exec.ps1")
+. (Join-Path $PSScriptRoot "lib\providers.ps1")
 
 $agentName = "developer"
 
@@ -108,6 +111,11 @@ if ([string]::IsNullOrWhiteSpace($Model)) {
 # The engine and the availability check read the model from the execution record.
 $execution.model = $Model
 
+# Phase 7 package B (FR-708, FR-713 item 4): the step of a chain stage. Without
+# -ResultFile there is no step context and no target root, so the script behaves as
+# before and a profile on a remote provider is refused (egress_not_allowed).
+$agentStep = Initialize-AgentStep -ResultFile $ResultFile -Registry $config -Execution $execution -HarnessRoot $root
+
 # D-509: the budget is enforced for this stage only. The engine receives a copy of the
 # registry (a shallow copy of the registry and of its defaults) with budgetMode "enforce";
 # $config itself, and the file it came from, keep the configured mode.
@@ -131,13 +139,18 @@ Write-Host ""
 # Test-OllamaModel prints nothing; this script prints the lines. A failed check writes
 # the one telemetry record of the call (model_called false).
 
-$availability = Test-OllamaModel `
-    -Execution $execution `
-    -Registry $config `
-    -TelemetryRoot $telemetryRoot `
-    -Agent $agentName
+# Only the implicit ollama provider has this check; another provider's call checks itself.
+$availability = [pscustomobject]@{ available = $true }
+if ($agentStep.Implicit) {
+    $availability = Test-OllamaModel `
+        -Execution $execution `
+        -Registry $config `
+        -TelemetryRoot $telemetryRoot `
+        -Agent $agentName
+}
 
 if (-not $availability.available) {
+    Complete-AgentStep -Step $agentStep -Status 'error' -EngineCategory ([string]$availability.category) -Execution $execution
     if ($availability.category -ceq 'model_not_installed') {
         Write-Host "Model not found: $Model" -ForegroundColor Red
         Write-Host "Available models:" -ForegroundColor Yellow
@@ -199,7 +212,13 @@ $call = Invoke-AgentModel `
     -Parts $built.parts `
     -Agent $agentName `
     -TelemetryRoot $telemetryRoot `
-    -OnRetry $retryNotice
+    -OnRetry $retryNotice `
+    -TargetRoot $agentStep.TargetRoot `
+    -HarnessRoot $root
+
+if ($call.status -ne 'ok') {
+    Complete-AgentStep -Step $agentStep -Status 'error' -EngineCategory ([string]$call.error.category) -Call $call -Execution $execution -System $built.system -Prompt $built.prompt -Parts $built.parts
+}
 
 # budgetMode is enforce here, so budget_exceeded cannot occur on a sent request; the
 # check stays so that the console never hides it if the mode ever changes.
@@ -264,6 +283,7 @@ if (-not [string]::IsNullOrWhiteSpace($outputDirectory) -and
 }
 
 [System.IO.File]::WriteAllText($OutputFile, $result, $utf8NoBom)
+Complete-AgentStep -Step $agentStep -Status 'ok' -Call $call -Execution $execution -System $built.system -Prompt $built.prompt -Parts $built.parts
 
 Write-Host "=== Developer Answer ===" -ForegroundColor Green
 Write-Host "Answer : $($result.Length) characters (not shown: untrusted draft)"

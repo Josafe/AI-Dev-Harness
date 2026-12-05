@@ -191,9 +191,9 @@ try {
 
     # A literal copy of the FR-302 table: command, required, one of, optional.
     $literalTable = [ordered]@{
-        "specify"      = @{ Required = @("TargetPath", "Name"); OneOf = @("Task", "TaskFile"); Optional = @("Mode", "Include", "Model", "Profile", "RunId", "Overwrite", "LoadCheck") }
+        "specify"      = @{ Required = @("TargetPath", "Name"); OneOf = @("Task", "TaskFile"); Optional = @("Mode", "Include", "Model", "Profile", "RunId", "Overwrite", "LoadCheck", "NoEscalation") }
         "review"       = @{ Required = @("TargetPath", "Name"); OneOf = @("Task", "TaskFile"); Optional = @("Revision", "Mode", "Model", "Profile", "RunId", "Overwrite") }
-        "revise"       = @{ Required = @("TargetPath", "Name", "Revision"); OneOf = @("Task", "TaskFile"); Optional = @("Mode", "Model", "Profile", "RunId", "Overwrite") }
+        "revise"       = @{ Required = @("TargetPath", "Name", "Revision"); OneOf = @("Task", "TaskFile"); Optional = @("Mode", "Model", "Profile", "RunId", "Overwrite", "NoEscalation") }
         "scan"         = @{ Required = @("TargetPath"); OneOf = @(); Optional = @("RunId") }
         "context"      = @{ Required = @("TargetPath", "Include"); OneOf = @(); Optional = @("RunId") }
         "validate"     = @{ Required = @("SpecFile"); OneOf = @(); Optional = @("Mode") }
@@ -206,14 +206,14 @@ try {
         "plan"         = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
         "qa"           = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
         "code-review"  = @{ Required = @(); OneOf = @(); Optional = @("TargetPath", "RunId") }
-        "develop"      = @{ Required = @("TargetPath", "Name"); OneOf = @("Task", "TaskFile"); Optional = @("Include", "Model", "Profile", "RunId") }
+        "develop"      = @{ Required = @("TargetPath", "Name"); OneOf = @("Task", "TaskFile"); Optional = @("Include", "Model", "Profile", "RunId", "NoEscalation") }
         "approve"      = @{ Required = @("TargetPath", "Name", "Revision", "ApprovedBy"); OneOf = @(); Optional = @("Mode", "RunId", "Overwrite") }
         # Phase 6 (FR-611, D-608): two tokens; New-ArgumentList splits the command at the space.
         "proposal check" = @{ Required = @("TargetPath", "RunId"); OneOf = @(); Optional = @("Verify", "RestoredFrom") }
         # Phase 6 (FR-611, FR-604): the command or -NotVerified rule is the handler's.
         "record"       = @{ Required = @("TargetPath", "RunId", "Applied", "ApprovedBy"); OneOf = @(); Optional = @("Command", "CommandFile", "ExitCode", "WorkingDirectory", "NotVerified", "Executor") }
     }
-    $switchNames = @("Json", "Overwrite", "LoadCheck", "NotVerified")
+    $switchNames = @("Json", "Overwrite", "LoadCheck", "NotVerified", "NoEscalation")
     $samples = @{
         TargetPath = $targetDir; Name = "feature"; Task = "Do the thing."; TaskFile = $taskFilePath; Mode = "baseline"; Include = "a.md,b.md"
         Model = "some-model:1"; Profile = "fast"; RunId = "run-1"; Revision = "1"; SpecFile = (Join-Path $specFixtures "minimal-valid-spec.md"); Last = "5"; Agent = "spec"

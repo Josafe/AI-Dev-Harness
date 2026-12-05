@@ -1038,7 +1038,7 @@ function New-ProviderEgressEntry {
         bytes         = [long]($encoding.GetByteCount($System) + $encoding.GetByteCount($Prompt))
         parts         = @($partList.ToArray())
         contextFiles  = @()
-        optInSha256   = $OptInSha256
+        optInSha256   = $(if ([string]::IsNullOrEmpty($OptInSha256)) { $null } else { $OptInSha256 })
         notCovered    = $notCovered
     }
     return $entry

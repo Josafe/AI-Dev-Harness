@@ -198,6 +198,75 @@
         }
       }
     },
+    "escalation": {
+      "$comment": "Phase 7 (FR-709), optional: the run summary of the steps.",
+      "type": ["object", "null"],
+      "required": ["enabled", "disabledBy", "steps", "remoteSteps"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "disabledBy": { "type": ["string", "null"], "enum": ["override", "switch", "no-chain"] },
+        "steps": { "type": "integer", "minimum": 0 },
+        "remoteSteps": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "spend": {
+      "$comment": "Phase 7 (FR-709, FR-711), optional: the spend summary of the run (written from package C).",
+      "type": ["object", "null"],
+      "properties": {
+        "countedUsd": { "type": ["number", "null"], "minimum": 0 },
+        "reportedUsd": { "type": ["number", "null"], "minimum": 0 },
+        "remoteSteps": { "type": ["integer", "null"], "minimum": 0 },
+        "perRunUsd": { "type": ["number", "null"], "minimum": 0 },
+        "perDayUsd": { "type": ["number", "null"], "minimum": 0 },
+        "dayCountedUsdAtStart": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "egress": {
+      "$comment": "Phase 7 (FR-714), optional: one entry per remote step that was sent. No content and no credential.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "attempt", "step", "provider", "providerType", "endpointHost", "model", "sentAtUtc", "systemSha256", "promptSha256", "bytes", "parts", "contextFiles", "optInSha256", "notCovered"],
+        "properties": {
+          "stage": { "type": "string" },
+          "attempt": { "type": "integer", "minimum": 1 },
+          "step": { "type": "integer", "minimum": 1 },
+          "provider": { "type": "string" },
+          "providerType": { "type": "string", "enum": ["ollama", "openai-compatible", "anthropic", "claude-cli"] },
+          "endpointHost": { "type": ["string", "null"] },
+          "model": { "type": ["string", "null"] },
+          "sentAtUtc": { "type": "string", "pattern": "\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,7})?Z\\z" },
+          "systemSha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" },
+          "promptSha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" },
+          "bytes": { "type": "integer", "minimum": 0 },
+          "parts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "chars", "sha256"],
+              "properties": {
+                "name": { "type": "string" },
+                "chars": { "type": "integer", "minimum": 0 },
+                "sha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" }
+              }
+            }
+          },
+          "contextFiles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "sha256"],
+              "properties": {
+                "path": { "type": "string" },
+                "sha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" }
+              }
+            }
+          },
+          "optInSha256": { "type": ["string", "null"], "pattern": "\\A[0-9a-f]{64}\\z" },
+          "notCovered": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
     "stages": {
       "type": "array",
       "items": {
@@ -272,6 +341,59 @@
               "retryable": { "type": ["boolean", "null"] },
               "httpStatus": { "type": ["integer", "null"], "minimum": 0 }
             }
+          },
+          "escalation": {
+            "$comment": "Phase 7 (FR-709), optional: the steps of the stage (a chain stage, or the one step of a provider other than the implicit ollama provider). The last step is the kept step.",
+            "type": ["object", "null"],
+            "required": ["chain", "steps"],
+            "properties": {
+              "chain": { "type": "array", "items": { "type": "string" } },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["step", "profile", "provider", "providerType", "location", "model", "startedAtUtc", "durationMs", "callId", "outcome", "trigger", "engineCategory", "check", "httpAttempts", "tokensIn", "tokensOut", "costUsd", "costSource", "countedUsd", "egress", "output"],
+                  "properties": {
+                    "step": { "type": "integer", "minimum": 1 },
+                    "profile": { "type": ["string", "null"] },
+                    "provider": { "type": ["string", "null"] },
+                    "providerType": { "type": ["string", "null"], "enum": ["ollama", "openai-compatible", "anthropic", "claude-cli"] },
+                    "location": { "type": ["string", "null"], "enum": ["local", "remote"] },
+                    "model": { "type": ["string", "null"] },
+                    "startedAtUtc": { "type": ["string", "null"], "pattern": "\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,7})?Z\\z" },
+                    "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+                    "callId": { "type": ["string", "null"] },
+                    "outcome": { "type": "string", "enum": ["succeeded", "failed", "skipped"] },
+                    "trigger": { "type": ["string", "null"], "enum": ["parse_failure", "invalid", "timeout", "load_error", "empty_answer", "provider_error", "context_budget"] },
+                    "engineCategory": { "type": ["string", "null"] },
+                    "check": {
+                      "type": ["object", "null"],
+                      "required": ["kind", "exitCode", "outcome"],
+                      "properties": {
+                        "kind": { "type": "string", "enum": ["spec-validate", "revised-validate", "proposal-parse"] },
+                        "exitCode": { "type": ["integer", "null"] },
+                        "outcome": { "type": "string" }
+                      }
+                    },
+                    "httpAttempts": { "type": "integer", "minimum": 0 },
+                    "tokensIn": { "type": ["integer", "null"], "minimum": 0 },
+                    "tokensOut": { "type": ["integer", "null"], "minimum": 0 },
+                    "costUsd": { "type": ["number", "null"], "minimum": 0 },
+                    "costSource": { "type": "string" },
+                    "countedUsd": { "type": ["number", "null"], "minimum": 0 },
+                    "egress": { "type": "boolean" },
+                    "output": {
+                      "type": ["object", "null"],
+                      "required": ["path", "sha256"],
+                      "properties": {
+                        "path": { "type": "string" },
+                        "sha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -286,7 +408,19 @@
           "root": { "type": "string", "enum": ["target", "run"] },
           "path": { "type": "string" },
           "sha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" },
-          "trust": { "type": "string", "enum": ["untrusted-draft", "deterministic-check", "verified-by-command"] }
+          "trust": { "type": "string", "enum": ["untrusted-draft", "deterministic-check", "verified-by-command"] },
+          "producedBy": {
+            "$comment": "Phase 7 (FR-710), optional: what produced a model artifact. Never a source of trust.",
+            "type": ["object", "null"],
+            "required": ["provider", "providerType", "location", "model", "step"],
+            "properties": {
+              "provider": { "type": ["string", "null"] },
+              "providerType": { "type": ["string", "null"], "enum": ["ollama", "openai-compatible", "anthropic", "claude-cli"] },
+              "location": { "type": ["string", "null"], "enum": ["local", "remote"] },
+              "model": { "type": ["string", "null"] },
+              "step": { "type": "integer", "minimum": 1 }
+            }
+          }
         }
       }
     },

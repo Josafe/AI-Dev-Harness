@@ -56,15 +56,15 @@ $script:HarnessCliLibDirectory = $PSScriptRoot
 # ---------------------------------------------------------------------------
 
 # Every option name, canonical spelling; the three switches take no value.
-$script:HarnessCliOptionNames = @('TargetPath', 'Name', 'Task', 'TaskFile', 'Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck', 'Revision', 'SpecFile', 'Last', 'Agent', 'Json', 'ApprovedBy', 'Verify', 'RestoredFrom', 'Applied', 'Command', 'CommandFile', 'ExitCode', 'WorkingDirectory', 'NotVerified', 'Executor')
-$script:HarnessCliSwitchNames = @('Json', 'Overwrite', 'LoadCheck', 'NotVerified')
+$script:HarnessCliOptionNames = @('TargetPath', 'Name', 'Task', 'TaskFile', 'Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck', 'Revision', 'SpecFile', 'Last', 'Agent', 'Json', 'ApprovedBy', 'Verify', 'RestoredFrom', 'Applied', 'Command', 'CommandFile', 'ExitCode', 'WorkingDirectory', 'NotVerified', 'Executor', 'NoEscalation')
+$script:HarnessCliSwitchNames = @('Json', 'Overwrite', 'LoadCheck', 'NotVerified', 'NoEscalation')
 
 # Command -> Required, OneOf (exactly one of the two), Optional. Order of the table is
 # the order of 'harness stages'.
 $script:HarnessCliCommands = [ordered]@{
-    specify        = @{ Required = @('TargetPath', 'Name'); OneOf = @('Task', 'TaskFile'); Optional = @('Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck') }
+    specify        = @{ Required = @('TargetPath', 'Name'); OneOf = @('Task', 'TaskFile'); Optional = @('Mode', 'Include', 'Model', 'Profile', 'RunId', 'Overwrite', 'LoadCheck', 'NoEscalation') }
     review         = @{ Required = @('TargetPath', 'Name'); OneOf = @('Task', 'TaskFile'); Optional = @('Revision', 'Mode', 'Model', 'Profile', 'RunId', 'Overwrite') }
-    revise         = @{ Required = @('TargetPath', 'Name', 'Revision'); OneOf = @('Task', 'TaskFile'); Optional = @('Mode', 'Model', 'Profile', 'RunId', 'Overwrite') }
+    revise         = @{ Required = @('TargetPath', 'Name', 'Revision'); OneOf = @('Task', 'TaskFile'); Optional = @('Mode', 'Model', 'Profile', 'RunId', 'Overwrite', 'NoEscalation') }
     scan           = @{ Required = @('TargetPath'); OneOf = @(); Optional = @('RunId') }
     context        = @{ Required = @('TargetPath', 'Include'); OneOf = @(); Optional = @('RunId') }
     validate       = @{ Required = @('SpecFile'); OneOf = @(); Optional = @('Mode') }
@@ -77,7 +77,7 @@ $script:HarnessCliCommands = [ordered]@{
     plan           = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
     qa             = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
     'code-review'  = @{ Required = @(); OneOf = @(); Optional = @('TargetPath', 'RunId') }
-    develop        = @{ Required = @('TargetPath', 'Name'); OneOf = @('Task', 'TaskFile'); Optional = @('Include', 'Model', 'Profile', 'RunId') }
+    develop        = @{ Required = @('TargetPath', 'Name'); OneOf = @('Task', 'TaskFile'); Optional = @('Include', 'Model', 'Profile', 'RunId', 'NoEscalation') }
     approve        = @{ Required = @('TargetPath', 'Name', 'Revision', 'ApprovedBy'); OneOf = @(); Optional = @('Mode', 'RunId', 'Overwrite') }
     # Phase 6 (FR-602, D-608): two tokens; -RunId names the develop run (A-606).
     'proposal check' = @{ Required = @('TargetPath', 'RunId'); OneOf = @(); Optional = @('Verify', 'RestoredFrom') }
@@ -1583,6 +1583,336 @@ function Get-HarnessCliRelativePath {
 
 # Writes the manifest of a specify run (atomic, FR-305): stages, the union of the run and
 # stage warnings, and the artifacts (the replaced family, then each existing model output).
+# ---------------------------------------------------------------------------
+# Phase 7 package B: chains, the records of the step loop, producedBy and the egress
+# record (FR-707 to FR-710, FR-714). A run whose agents all use the implicit ollama
+# provider and no chain gets no plan: its stages run exactly as before (NFR-704); the
+# manifest gains only escalation { enabled false, disabledBy no-chain } and egress [].
+# ---------------------------------------------------------------------------
+
+# The provider record of a profile name (the implicit ollama provider for a profile
+# without one), or $null.
+function Get-HarnessCliProfileProvider {
+    param([Parameter(Mandatory = $true)]$Registry, [AllowNull()][string]$ProfileName)
+
+    $profileRecord = $null
+    if (-not [string]::IsNullOrEmpty($ProfileName) -and $null -ne $Registry.profiles) {
+        $member = $Registry.profiles.PSObject.Properties[$ProfileName]
+        if ($null -ne $member -and $member.Name -ceq $ProfileName) { $profileRecord = $member.Value }
+    }
+    return (Get-HarnessProfileProvider -Registry $Registry -Profile $profileRecord)
+}
+
+# FR-707: the plan of the run's agents. A chain of 2 or more profiles runs step by step
+# unless -Profile, -Model, AI_HARNESS_MODEL (without -Profile) or -NoEscalation turned
+# escalation off; an agent whose resolved provider is not the implicit ollama provider runs
+# as one step (it needs the step context for its target and its egress record). -Model or
+# AI_HARNESS_MODEL without -Profile on a provider whose type is not ollama is refused
+# before any call (model_override_remote).
+# Returns @{ ok; message; Escalation (for the workflows, or $null); Summary; Warn }.
+function Get-HarnessCliEscalationPlan {
+    param(
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)]$Registry,
+        [Parameter(Mandatory = $true)][string[]]$Agents,
+        [Parameter(Mandatory = $true)]$Options
+    )
+
+    $hasProfile = $Options.Contains('Profile')
+    $modelOverride = $Options.Contains('Model') -or (-not $hasProfile -and -not [string]::IsNullOrWhiteSpace([string]$env:AI_HARNESS_MODEL))
+    $switchOff = $Options.Contains('NoEscalation')
+    $override = ($hasProfile -or $modelOverride)
+    $plans = @{}
+    $anyChain = $false
+    $enabled = $false
+    foreach ($agent in $Agents) {
+        $resolveArguments = @{ Agent = $agent; Registry = $Registry }
+        if ($Options.Contains('Model')) { $resolveArguments.Model = [string]$Options['Model'] }
+        if ($hasProfile) { $resolveArguments.Profile = [string]$Options['Profile'] }
+        $execution = Resolve-HarnessExecution @resolveArguments
+        $resolvedProfile = [string]$execution.parametersFrom
+        $provider = Get-HarnessCliProfileProvider -Registry $Registry -ProfileName $resolvedProfile
+        if ($modelOverride -and -not $hasProfile -and $null -ne $provider -and [string]$provider.type -cne 'ollama') {
+            return @{ ok = $false; message = ("model_override_remote: -Model or AI_HARNESS_MODEL without -Profile cannot replace the model of the agent '" + $agent + "', whose profile is on the provider '" + [string]$provider.name + "' of type '" + [string]$provider.type + "'; name the profile with -Profile.") }
+        }
+        $chain = @()
+        $agentMember = $null
+        if ($null -ne $Registry.agents) { $agentMember = $Registry.agents.PSObject.Properties[$agent] }
+        if ($null -ne $agentMember -and $null -ne $agentMember.Value -and $null -ne $agentMember.Value.PSObject.Properties['chain'] -and $null -ne $agentMember.Value.chain) {
+            $chain = @($agentMember.Value.chain | ForEach-Object { [string]$_ })
+        }
+        if ($chain.Count -ge 2) { $anyChain = $true }
+        if ($chain.Count -ge 2 -and -not $override -and -not $switchOff) {
+            $plans[$agent] = @{ Profiles = $chain; Chain = $true; Check = $null }
+            $enabled = $true
+        }
+        elseif ($null -eq $provider -or [string]$provider.name -cne 'ollama') {
+            $plans[$agent] = @{ Profiles = @($resolvedProfile); Chain = $false; Check = $null }
+        }
+    }
+    $disabledBy = $null
+    if (-not $enabled) {
+        if ($switchOff) { $disabledBy = 'switch' }
+        elseif ($override) { $disabledBy = 'override' }
+        else { $disabledBy = 'no-chain' }
+    }
+    $escalation = $null
+    if ($plans.Count -gt 0) { $escalation = @{ ResultDirectory = (Join-Path $Run.RunPath 'results'); Agents = $plans } }
+    return @{
+        ok         = $true
+        message    = $null
+        Escalation = $escalation
+        Summary    = [ordered]@{ enabled = $enabled; disabledBy = $disabledBy; steps = 0; remoteSteps = 0 }
+        Warn       = ($anyChain -and ($override -or $switchOff))
+    }
+}
+
+# Sets the plan on the run (after the registry was resolved, before the first stage) and
+# the run keys escalation and egress. Returns $false when the run was stopped.
+function Initialize-HarnessCliEscalation {
+    param(
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)]$Registry,
+        [Parameter(Mandatory = $true)][string[]]$Agents,
+        [Parameter(Mandatory = $true)]$Options
+    )
+
+    $plan = $null
+    try { $plan = Get-HarnessCliEscalationPlan -Run $Run -Registry $Registry -Agents $Agents -Options $Options }
+    catch {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'registry_invalid' -Message (Get-HarnessCliTokenText -Message ([string]$_.Exception.Message) -Token 'registry_invalid')
+        return $false
+    }
+    if (-not $plan.ok) {
+        Stop-HarnessCliSpecifyRun -Run $Run -Category 'invalid_arguments' -Message ([string]$plan.message)
+        return $false
+    }
+    $Run.Registry = $Registry
+    $Run.Escalation = $plan.Escalation
+    $Run.StepTelemetry = $null
+    $Run.StepResult = $null
+    $Run.StepDocuments = @{}
+    $Run.Manifest.escalation = $plan.Summary
+    $Run.Manifest.egress = @()
+    if ($plan.Warn) {
+        $Run.Warnings = @(@($Run.Warnings) + 'escalation_disabled_by_override')
+        Write-Host 'WARNING: escalation_disabled_by_override'
+    }
+    if ($null -ne $Run.Escalation) { [void][System.IO.Directory]::CreateDirectory([string]$Run.Escalation.ResultDirectory) }
+    Save-HarnessCliRun -Run $Run
+    return $true
+}
+
+# FR-710: what produced a stage's output: the kept step of a chain stage, else the
+# implicit ollama provider and the resolved model. Never used to decide trust.
+function Get-HarnessCliProducedBy {
+    param([AllowNull()]$Stage)
+
+    if ($null -ne $Stage -and $null -ne $Stage.escalation -and @($Stage.escalation.steps).Count -gt 0) {
+        $kept = @($Stage.escalation.steps)[-1]
+        return [ordered]@{ provider = $kept.provider; providerType = $kept.providerType; location = $kept.location; model = $kept.model; step = [int]$kept.step }
+    }
+    $model = $null
+    if ($null -ne $Stage -and $null -ne $Stage.resolution) { $model = $Stage.resolution.model }
+    return [ordered]@{ provider = 'ollama'; providerType = 'ollama'; location = 'local'; model = $model; step = 1 }
+}
+
+# A parsed JSON object as an ordered dictionary (one level), for the manifest.
+function ConvertTo-HarnessCliOrdered {
+    param([AllowNull()]$Value)
+
+    if ($null -eq $Value) { return $null }
+    $ordered = [ordered]@{}
+    foreach ($property in $Value.PSObject.Properties) { $ordered[$property.Name] = $property.Value }
+    return $ordered
+}
+
+# FR-709, FR-714: the records of one step (step_begin, step_end of the step loop).
+function Invoke-HarnessCliStepEvent {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)][string]$EventName, [Parameter(Mandatory = $true)]$Data)
+
+    $stage = $Run.Current
+    if ($null -eq $stage -or ([string]$stage.id) -cne [string]$Data.id) { throw ("internal_error: " + $EventName + " of '" + [string]$Data.id + "' outside its stage.") }
+    if ($EventName -ceq 'step_begin') {
+        if ($null -eq $stage.escalation) {
+            $plan = $Run.Escalation.Agents[[string]$stage.agent]
+            $stage.escalation = [ordered]@{ chain = @($plan.Profiles | ForEach-Object { [string]$_ }); steps = @() }
+        }
+        $offset = Get-HarnessCliTelemetryOffset -HarnessRoot $Run.Root
+        if ($offset.LockTimedOut) { Add-HarnessCliStageWarning -Stage $stage -Codes @('telemetry_lock_timeout') }
+        $Run.StepClock = @{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); Offset = [long]$offset.Offset; StartedAtUtc = (Get-HarnessUtcTimestamp) }
+        return
+    }
+
+    $number = [int]$Data.step
+    $result = $Data.result
+    $telemetry = Get-HarnessCliStageTelemetry -HarnessRoot $Run.Root -RunId $Run.RunId -FromOffset ([long]$Run.StepClock.Offset)
+    Add-HarnessCliStageWarning -Stage $stage -Codes @($telemetry.Warnings)
+    $fields = $telemetry.Fields
+    $Run.StepTelemetry = $fields
+    $Run.StepResult = $result
+    $read = {
+        param([string]$Name)
+        if ($null -ne $result -and $null -ne $result.PSObject.Properties[$Name]) { return $result.$Name }
+        return $null
+    }
+
+    $profileName = [string]$Data.profile
+    if ([string]::IsNullOrEmpty($profileName)) { $profileName = [string](& $read 'profile') }
+    $provider = Get-HarnessCliProfileProvider -Registry $Run.Registry -ProfileName $profileName
+    $providerName = [string](& $read 'provider')
+    $providerType = [string](& $read 'providerType')
+    $location = [string](& $read 'location')
+    if ([string]::IsNullOrEmpty($providerName) -and $null -ne $provider) { $providerName = [string]$provider.name }
+    if ([string]::IsNullOrEmpty($providerType) -and $null -ne $provider) { $providerType = [string]$provider.type }
+    if ([string]::IsNullOrEmpty($location) -and $null -ne $provider) { $location = [string]$provider.location }
+    $model = & $read 'model'
+    if ($null -eq $model -and -not [string]::IsNullOrEmpty($profileName)) {
+        $profileMember = $Run.Registry.profiles.PSObject.Properties[$profileName]
+        if ($null -ne $profileMember) { $model = [string]$profileMember.Value.model }
+    }
+
+    $output = $null
+    $outputPath = [string]$Data.outputPath
+    if (-not [string]::IsNullOrEmpty($outputPath) -and [System.IO.File]::Exists($outputPath)) {
+        $outputs = Join-Path $Run.RunPath 'outputs'
+        [void][System.IO.Directory]::CreateDirectory($outputs)
+        $leaf = [string]$stage.id + '-' + [string]$stage.attempt + '.step' + $number + '.raw.md'
+        $copy = Join-Path $outputs $leaf
+        [System.IO.File]::Copy($outputPath, $copy, $true)
+        $output = [ordered]@{ path = ('outputs\' + $leaf); sha256 = (Get-HarnessFileSha256 -Path $copy) }
+    }
+    $check = $null
+    if ($null -ne $Data.check) {
+        $checkExit = $null
+        if ($null -ne $Data.check.exitCode) { $checkExit = [int]$Data.check.exitCode }
+        $check = [ordered]@{ kind = [string]$Data.check.kind; exitCode = $checkExit; outcome = [string]$Data.check.outcome }
+    }
+
+    $egressMade = $false
+    $egressEntry = & $read 'egress'
+    if ($null -ne $egressEntry) {
+        $entry = ConvertTo-HarnessCliOrdered -Value $egressEntry
+        $entry.parts = @(@($egressEntry.parts) | Where-Object { $null -ne $_ } | ForEach-Object { ConvertTo-HarnessCliOrdered -Value $_ })
+        $entry.notCovered = @(@($egressEntry.notCovered) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+        $contextFiles = @()
+        if (@($entry.parts | Where-Object { [string]$_.name -ceq 'repository-context' }).Count -gt 0 -and $null -ne $Run.Manifest.context) {
+            $contextFiles = @(@($Run.Manifest.context.files) | Where-Object { $null -ne $_ } | ForEach-Object { [ordered]@{ path = [string]$_.path; sha256 = [string]$_.sha256 } })
+        }
+        $entry.contextFiles = $contextFiles
+        $Run.Manifest.egress = @(@($Run.Manifest.egress) + $entry)
+        $egressMade = $true
+    }
+
+    $startedAtUtc = & $read 'startedAtUtc'
+    if ($null -eq $startedAtUtc) { $startedAtUtc = $Run.StepClock.StartedAtUtc }
+    $durationMs = & $read 'durationMs'
+    if ($null -eq $durationMs) { $durationMs = [long]$Run.StepClock.Watch.ElapsedMilliseconds }
+    $callId = & $read 'callId'
+    if ($null -eq $callId -and $null -ne $fields) { $callId = $fields.callId }
+    $httpAttempts = & $read 'httpAttempts'
+    if ($null -eq $httpAttempts) { $httpAttempts = 0; if ($null -ne $fields -and $null -ne $fields.engineAttempts) { $httpAttempts = $fields.engineAttempts } }
+    $remote = ($location -cne 'local')
+    $countedUsd = 0
+    if ($remote) { $countedUsd = $null }
+    $step = [ordered]@{
+        step           = $number
+        profile        = $profileName
+        provider       = $providerName
+        providerType   = $providerType
+        location       = $location
+        model          = $model
+        startedAtUtc   = [string]$startedAtUtc
+        durationMs     = [long]$durationMs
+        callId         = $callId
+        outcome        = [string]$Data.outcome
+        trigger        = $Data.trigger
+        engineCategory = $Data.engineCategory
+        check          = $check
+        httpAttempts   = [int]$httpAttempts
+        tokensIn       = (& $read 'tokensIn')
+        tokensOut      = (& $read 'tokensOut')
+        costUsd        = $null
+        costSource     = 'none'
+        countedUsd     = $countedUsd
+        egress         = $egressMade
+        output         = $output
+    }
+    $stage.escalation.steps = @(@($stage.escalation.steps) + $step)
+    $Run.Manifest.escalation.steps = [int]$Run.Manifest.escalation.steps + 1
+    if ($remote -and ([string]$Data.outcome) -cne 'skipped') { $Run.Manifest.escalation.remoteSteps = [int]$Run.Manifest.escalation.remoteSteps + 1 }
+    Save-HarnessCliRun -Run $Run
+}
+
+# FR-708: the error of a failed chain stage comes from the last step's result only.
+# Returns @{ engine; http; category } (category $null when the result has none).
+function Get-HarnessCliStepFailure {
+    param([Parameter(Mandatory = $true)]$Run)
+
+    $last = $Run.StepResult
+    if ($null -eq $last -or $null -eq $last.PSObject.Properties['engineCategory'] -or $null -eq $last.engineCategory) { return @{ engine = $null; http = $null; category = $null } }
+    $http = $null
+    if ($null -ne $last.PSObject.Properties['httpStatus'] -and $null -ne $last.httpStatus) { $http = [int]$last.httpStatus }
+    $type = 'ollama'
+    if ($null -ne $last.PSObject.Properties['providerType'] -and -not [string]::IsNullOrEmpty([string]$last.providerType)) { $type = [string]$last.providerType }
+    return @{ engine = [string]$last.engineCategory; http = $http; category = (ConvertTo-HarnessCliCategory -EngineCategory ([string]$last.engineCategory) -ProviderType $type) }
+}
+
+# FR-708: " (n steps tried)" for a run whose last chain stage did not keep a succeeded step.
+function Get-HarnessCliStepsTriedText {
+    param([Parameter(Mandatory = $true)]$Run)
+
+    $chained = $null
+    foreach ($stage in $Run.Stages) {
+        if ($null -ne $stage.escalation -and @($stage.escalation.chain).Count -gt 1 -and @($stage.escalation.steps).Count -gt 0) { $chained = $stage }
+    }
+    if ($null -eq $chained) { return '' }
+    $count = @($chained.escalation.steps).Count
+    $noun = 'steps'
+    if ($count -eq 1) { $noun = 'step' }
+    return (' (' + $count + ' ' + $noun + ' tried)')
+}
+
+# FR-708 (F-04): the check of one develop step: the parse into runs\<id>\proposal\step<k>\
+# (raw.md, proposal.json, files\NN.txt). Returns the check of the step loop.
+function Invoke-HarnessCliProposalStepCheck {
+    param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)][int]$Step, [Parameter(Mandatory = $true)][string]$OutputPath)
+
+    $stepDirectory = Join-Path (Join-Path $Run.RunPath 'proposal') ('step' + $Step)
+    [void][System.IO.Directory]::CreateDirectory($stepDirectory)
+    [System.IO.File]::Copy($OutputPath, (Join-Path $stepDirectory 'raw.md'), $true)
+    $resultPath = Join-Path (Join-Path $Run.RunPath 'results') ('develop-generate-1.step' + $Step + '.json')
+    $stepResult = $null
+    try { $stepResult = [System.IO.File]::ReadAllText($resultPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json } catch { $stepResult = $null }
+    $truncated = ($null -ne $stepResult -and @($stepResult.warnings) -ccontains 'output_truncated')
+    $rawText = [System.IO.File]::ReadAllText($OutputPath, (New-Object System.Text.UTF8Encoding($false)))
+    $proposal = ConvertFrom-HarnessProposalText -Text $rawText -OutputTruncated:$truncated
+    $contextFiles = @()
+    if ($null -ne $Run.Manifest.context) { $contextFiles = @($Run.Manifest.context.files) }
+    [void](Test-HarnessProposal -Proposal $proposal -TargetRoot $Run.TargetPath -ContextFiles $contextFiles)
+    $info = $Run.ProposalInfo
+    $profileName = $null
+    $model = $null
+    if ($null -ne $stepResult) { $profileName = [string]$stepResult.profile; $model = [string]$stepResult.model }
+    $modelInfo = [pscustomobject]@{ agent = 'developer'; profile = $profileName; model = $model }
+    $document = New-HarnessProposalDocument -Proposal $proposal -RunId $Run.RunId -Spec $info.Spec -ContextSha256 $info.ContextSha256 -Model $modelInfo
+    $providerName = 'ollama'; $providerType = 'ollama'; $location = 'local'
+    if ($null -ne $stepResult) { $providerName = [string]$stepResult.provider; $providerType = [string]$stepResult.providerType; $location = [string]$stepResult.location }
+    $document.producedBy = [ordered]@{ provider = $providerName; providerType = $providerType; location = $location; model = $model; step = $Step }
+    $written = Write-HarnessProposalArtifacts -Document $document -OutputDirectory $stepDirectory
+    $Run.StepDocuments[$Step] = @{ Document = $document; Directory = $stepDirectory; Sha256 = [string]$written.sha256 }
+    $targetState = (@(@($document.validationErrors) | Where-Object { @('stale_context', 'replace_without_full_context') -ccontains [string]$_.code }).Count -gt 0)
+    return @{
+        kind             = 'proposal-parse'
+        exitCode         = $null
+        outcome          = [string]$document.status
+        status           = [string]$document.status
+        parseErrors      = @($document.parseErrors).Count
+        validationErrors = @($document.validationErrors).Count
+        targetState      = $targetState
+    }
+}
+
 function Save-HarnessCliRun {
     param([Parameter(Mandatory = $true)]$Run)
 
@@ -1605,7 +1935,7 @@ function Save-HarnessCliRun {
         $relative = Get-HarnessCliRelativePath -Root $Run.TargetPath -Path ([string]$stage.output.path)
         if ($null -eq $relative -or $listed.Contains($relative.ToLowerInvariant())) { continue }
         $listed.Add($relative.ToLowerInvariant())
-        $artifacts.Add([ordered]@{ role = [string]$roles[[string]$stage.id]; root = 'target'; path = $relative; sha256 = [string]$stage.output.sha256; trust = 'untrusted-draft' })
+        $artifacts.Add([ordered]@{ role = [string]$roles[[string]$stage.id]; root = 'target'; path = $relative; sha256 = [string]$stage.output.sha256; trust = 'untrusted-draft'; producedBy = (Get-HarnessCliProducedBy -Stage $stage) })
     }
     # Phase 5 (approve, develop): the artifacts the run lists itself (approval record,
     # proposal-raw, proposal).
@@ -1624,6 +1954,12 @@ function Invoke-HarnessCliSpecifyEvent {
     param([Parameter(Mandatory = $true)]$Run, [Parameter(Mandatory = $true)][string]$EventName, [Parameter(Mandatory = $true)]$Data)
 
     $id = [string]$Data.id
+    # Phase 7 package B (FR-709): the step events of a chain stage.
+    if ($EventName -ceq 'step_begin' -or $EventName -ceq 'step_end') {
+        Invoke-HarnessCliStepEvent -Run $Run -EventName $EventName -Data $Data
+        if ($null -ne $Run.ExternalHook) { $null = & $Run.ExternalHook -EventName $EventName -Data $Data }
+        return
+    }
     if ($EventName -ceq 'stage_begin') {
         $attempt = 1
         if ($null -ne $Data.attempt) { $attempt = [int]$Data.attempt }
@@ -1668,7 +2004,29 @@ function Invoke-HarnessCliSpecifyEvent {
         }
 
         $fields = $null
-        if (([string]$stage.kind) -ceq 'agent') {
+        # Phase 7 package B (FR-708, FR-709): a chain stage takes the telemetry fields of its
+        # kept step (one record per step), never a trigger.
+        $stepped = (([string]$stage.kind) -ceq 'agent' -and $null -ne $stage.escalation)
+        if ($stepped) {
+            $fields = $Run.StepTelemetry
+            if ($null -ne $fields) {
+                $stage.callId = $fields.callId
+                $stage.engineAttempts = $fields.engineAttempts
+                $stage.callDurationMs = $fields.callDurationMs
+                $stage.resolution = $fields.resolution
+                if ($null -ne $Run.StageBudget -and $Run.StageBudget.ContainsKey($id) -and $null -ne $Run.StageBudget[$id]) {
+                    $stage.budget = Merge-HarnessCliStageBudget -Breakdown $Run.StageBudget[$id] -Telemetry $fields
+                }
+                else { $stage.budget = $fields.budget }
+                Add-HarnessCliStageWarning -Stage $stage -Codes @($fields.warnings)
+            }
+            elseif (@($stage.escalation.steps).Count -gt 0) {
+                $kept = @($stage.escalation.steps)[-1]
+                $stage.callId = $kept.callId
+                $stage.resolution = [ordered]@{ profile = $kept.profile; model = $kept.model; modelSource = $null; timeoutSec = $null }
+            }
+        }
+        elseif (([string]$stage.kind) -ceq 'agent') {
             $telemetry = Get-HarnessCliStageTelemetry -HarnessRoot $Run.Root -RunId $Run.RunId -FromOffset ([long]$Run.Clock.Offset)
             $fields = $telemetry.Fields
             if ($null -ne $fields) {
@@ -1690,7 +2048,13 @@ function Invoke-HarnessCliSpecifyEvent {
             $engine = $null
             $http = $null
             $category = 'stage_failed'
-            if ($null -ne $fields) {
+            if ($stepped) {
+                $failure = Get-HarnessCliStepFailure -Run $Run
+                $engine = $failure.engine
+                $http = $failure.http
+                if ($null -ne $failure.category) { $category = $failure.category }
+            }
+            elseif ($null -ne $fields) {
                 $engine = $fields.engineCategory
                 $http = $fields.httpStatus
                 $mapped = ConvertTo-HarnessCliCategory -EngineCategory $engine
@@ -1909,6 +2273,8 @@ function Invoke-HarnessCliSpecifyRun {
             return
         }
     }
+    # Phase 7 package B (FR-707): the chains and overrides of the three agents.
+    if (-not (Initialize-HarnessCliEscalation -Run $Run -Registry $registry -Agents @($script:HarnessSpecifyAgents) -Options $Options)) { return }
 
     # FR-313: with -Include the scan and context stages run first (after the lock, before any
     # model call); a rejection is context_invalid and ends the run here. Then the repository
@@ -1960,6 +2326,7 @@ function Invoke-HarnessCliSpecifyRun {
     if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
     if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
     if ($null -ne $Run.ContextFile) { $workflowArguments.ContextFile = [string]$Run.ContextFile }
+    if ($null -ne $Run.Escalation) { $workflowArguments.Escalation = $Run.Escalation }
     Invoke-SpecifyWorkflow @workflowArguments
     Complete-HarnessCliWorkflowOutcome -Run $Run -Result $result
 }
@@ -1995,11 +2362,20 @@ function Complete-HarnessCliWorkflowOutcome {
             $useRecord = ($null -ne $decider.exitCode -and [int]$decider.exitCode -eq 2)
         }
         $mapped = ConvertTo-HarnessCliCategory -EngineCategory $engine
+        # Phase 7 package B (FR-708): a chain stage's category comes from its last step's
+        # result file only.
+        if ($null -ne $decider.escalation) {
+            $failure = Get-HarnessCliStepFailure -Run $Run
+            $engine = $failure.engine
+            $http = $failure.http
+            $mapped = $failure.category
+        }
         if ($useRecord -and $null -ne $mapped) {
             $category = $mapped
-            if ($null -ne $fields.errorText) { $message = $fields.errorText }
+            if ($null -ne $fields -and $null -ne $fields.errorText) { $message = $fields.errorText }
         }
     }
+    if (([string]$result.outcome) -cne 'needs_input') { $message = $message + (Get-HarnessCliStepsTriedText -Run $Run) }
     $runError = New-HarnessCliError -Category $category -Message $message -EngineCategory $engine -HttpStatus $http
     if ($null -ne $decider -and ([string]$decider.status) -ceq 'failed') { $decider.error = $runError }
     $status = 'failed'
@@ -2197,6 +2573,8 @@ function Invoke-HarnessCliSingleRun {
         Stop-HarnessCliSpecifyRun -Run $Run -Category 'agent_not_found' -Message ("The agent file .ai\agents\" + $agent + ".md does not exist.")
         return
     }
+    # Phase 7 package B (FR-707): the chain and overrides of the agent of the command.
+    if (-not (Initialize-HarnessCliEscalation -Run $Run -Registry $registry -Agents @($agent) -Options $Options)) { return }
 
     # FR-313: the repository context, after the lock and before any artifact is moved.
     if (-not (Initialize-HarnessCliRunContext -Run $Run -Context $Context)) { return }
@@ -2233,6 +2611,7 @@ function Invoke-HarnessCliSingleRun {
         if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
         if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
         if ($null -ne $Run.ContextFile) { $workflowArguments.ContextFile = [string]$Run.ContextFile }
+        if ($null -ne $Run.Escalation) { $workflowArguments.Escalation = $Run.Escalation }
         Invoke-ReviewWorkflow @workflowArguments
     }
     else {
@@ -2251,6 +2630,7 @@ function Invoke-HarnessCliSingleRun {
         if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
         if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
         if ($null -ne $Run.ContextFile) { $workflowArguments.ContextFile = [string]$Run.ContextFile }
+        if ($null -ne $Run.Escalation) { $workflowArguments.Escalation = $Run.Escalation }
         Invoke-ReviseWorkflow @workflowArguments
     }
     Complete-HarnessCliWorkflowOutcome -Run $Run -Result $result
@@ -2426,6 +2806,16 @@ function Invoke-HarnessCommandStatus {
             manifestPath   = $manifestPath
         }
         if ($null -ne $applicationSummary) { $summary['application'] = $applicationSummary }
+        # Phase 7 package B (FR-709, FR-714): only for a manifest that has the keys.
+        if ($null -ne $manifest.PSObject.Properties['escalation']) {
+            $summary['escalation'] = $manifest.escalation
+            $spendValue = $null
+            if ($null -ne $manifest.PSObject.Properties['spend']) { $spendValue = $manifest.spend }
+            $summary['spend'] = $spendValue
+            $egressCount = 0
+            if ($null -ne $manifest.PSObject.Properties['egress']) { $egressCount = @($manifest.egress | Where-Object { $null -ne $_ }).Count }
+            $summary['egress'] = $egressCount
+        }
         Write-Output (ConvertTo-HarnessCliJson -Value $summary)
     }
     else {
@@ -2441,6 +2831,12 @@ function Invoke-HarnessCommandStatus {
         foreach ($stage in $stages) { Write-Output ('stage: ' + $stage.id + ' (attempt ' + [string]$stage.attempt + '): ' + $stage.status) }
         foreach ($warning in @($manifest.warnings)) { Write-Output ('warning: ' + (Format-HarnessCliText -Text ([string]$warning))) }
         if ($null -ne $manifest.error) { Write-Output ('error: ' + (Format-HarnessCliText -Text ([string]$manifest.error.category)) + ': ' + (Format-HarnessCliText -Text ([string]$manifest.error.message))) }
+        # Phase 7 package B (FR-709): one line for a run that made steps.
+        if ($null -ne $manifest.PSObject.Properties['escalation'] -and $null -ne $manifest.escalation -and $null -ne $manifest.escalation.steps -and [long]$manifest.escalation.steps -gt 0) {
+            $countedText = 'n/a'
+            if ($null -ne $manifest.PSObject.Properties['spend'] -and $null -ne $manifest.spend -and $null -ne $manifest.spend.countedUsd) { $countedText = ([double]$manifest.spend.countedUsd).ToString('0.######', [System.Globalization.CultureInfo]::InvariantCulture) }
+            Write-Output ('escalation: ' + [string][long]$manifest.escalation.steps + ' steps, ' + [string][long]$manifest.escalation.remoteSteps + ' remote, ' + $countedText + ' USD counted')
+        }
         if ($null -ne $applicationSummary) {
             $applicationText = '-'
             if ($null -ne $applicationSummary.status) { $applicationText = Format-HarnessCliText -Text ([string]$applicationSummary.status) }
@@ -3124,9 +3520,29 @@ function Invoke-HarnessCliProposalParse {
     Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_begin' -Data @{ id = 'proposal-parse'; kind = 'deterministic'; agent = $null; attempt = 1 }
     $proposalDirectory = Join-Path $Run.RunPath 'proposal'
     $rawPath = Join-Path $proposalDirectory 'raw.md'
-    $Run.Extra.Add([ordered]@{ role = 'proposal-raw'; root = 'run'; path = 'proposal\raw.md'; sha256 = (Get-HarnessFileSha256 -Path $rawPath); trust = 'untrusted-draft' })
-
     $generate = Find-HarnessCliStage -Run $Run -Id 'develop-generate'
+    $producedBy = Get-HarnessCliProducedBy -Stage $generate
+    $Run.Extra.Add([ordered]@{ role = 'proposal-raw'; root = 'run'; path = 'proposal\raw.md'; sha256 = (Get-HarnessFileSha256 -Path $rawPath); trust = 'untrusted-draft'; producedBy = $producedBy })
+
+    # Phase 7 package B (FR-708, F-04): a chain run parsed every step into proposal\step<k>\;
+    # the kept step's files are copied into proposal\, the only folder proposal check reads.
+    $keptStep = $null
+    if ($null -ne $generate -and $null -ne $generate.escalation -and $null -ne $Run.StepDocuments -and @($generate.escalation.steps).Count -gt 0) {
+        $keptNumber = [int](@($generate.escalation.steps)[-1].step)
+        if ($Run.StepDocuments.ContainsKey($keptNumber)) { $keptStep = $Run.StepDocuments[$keptNumber] }
+    }
+    if ($null -ne $keptStep) {
+        $document = $keptStep.Document
+        [System.IO.File]::Copy((Join-Path $keptStep.Directory 'proposal.json'), (Join-Path $proposalDirectory 'proposal.json'), $true)
+        $keptFiles = Join-Path $keptStep.Directory 'files'
+        if ([System.IO.Directory]::Exists($keptFiles)) {
+            $filesDirectory = Join-Path $proposalDirectory 'files'
+            [void][System.IO.Directory]::CreateDirectory($filesDirectory)
+            foreach ($keptFile in [System.IO.Directory]::GetFiles($keptFiles)) { [System.IO.File]::Copy($keptFile, (Join-Path $filesDirectory ([System.IO.Path]::GetFileName($keptFile))), $true) }
+        }
+        $written = [pscustomobject]@{ sha256 = (Get-HarnessFileSha256 -Path (Join-Path $proposalDirectory 'proposal.json')) }
+    }
+    else {
     $truncated = ($null -ne $generate -and @($generate.warnings) -ccontains 'output_truncated')
     $rawText = [System.IO.File]::ReadAllText($rawPath, (New-Object System.Text.UTF8Encoding($false)))
     $proposal = ConvertFrom-HarnessProposalText -Text $rawText -OutputTruncated:$truncated
@@ -3145,8 +3561,11 @@ function Invoke-HarnessCliProposalParse {
     $contextSha = $null
     if (-not [string]::IsNullOrEmpty([string]$Run.ContextSha256)) { $contextSha = [string]$Run.ContextSha256 }
     $document = New-HarnessProposalDocument -Proposal $proposal -RunId $Run.RunId -Spec $spec -ContextSha256 $contextSha -Model $modelInfo
+    # FR-710: what produced the proposal; trust stays untrusted-draft whatever it is.
+    $document.producedBy = $producedBy
     $written = Write-HarnessProposalArtifacts -Document $document -OutputDirectory $proposalDirectory
-    $Run.Extra.Add([ordered]@{ role = 'proposal'; root = 'run'; path = 'proposal\proposal.json'; sha256 = [string]$written.sha256; trust = 'untrusted-draft' })
+    }
+    $Run.Extra.Add([ordered]@{ role = 'proposal'; root = 'run'; path = 'proposal\proposal.json'; sha256 = [string]$written.sha256; trust = 'untrusted-draft'; producedBy = $producedBy })
 
     $status = [string]$document.status
     $parseCount = @($document.parseErrors).Count
@@ -3184,6 +3603,7 @@ function Invoke-HarnessCliProposalParse {
         else { $first = [string]@($document.validationErrors)[0].code }
         $message = 'proposal invalid with ' + $parseCount + ' parse errors and ' + $validationCount + ' validation errors; first: ' + $first
         if ($null -ne $firstLine) { $message = $message + ' at line ' + [string][long]$firstLine }
+        $message = $message + (Get-HarnessCliStepsTriedText -Run $Run)
         $runError = New-HarnessCliError -Category $category -Message $message
         $stage.error = $runError
         Complete-HarnessCliSpecifyRun -Run $Run -Status 'failed' -ExitCode 1 -RunError $runError
@@ -3272,6 +3692,8 @@ function Invoke-HarnessCliDevelopRun {
         Stop-HarnessCliSpecifyRun -Run $Run -Category 'agent_not_found' -Message 'The agent file .ai\agents\developer.md does not exist.'
         return
     }
+    # Phase 7 package B (FR-707): the chain and overrides of the developer agent.
+    if (-not (Initialize-HarnessCliEscalation -Run $Run -Registry $registry -Agents @('developer') -Options $Options)) { return }
 
     # approval-check (FR-505): missing, invalid, stale or unbound is needs_input, exit 3.
     Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_begin' -Data @{ id = 'approval-check'; kind = 'deterministic'; agent = $null; attempt = 1 }
@@ -3327,6 +3749,20 @@ function Invoke-HarnessCliDevelopRun {
     if ($null -ne $modelOverride) { $workflowArguments.Model = $modelOverride }
     if ($null -ne $profileOverride) { $workflowArguments.Profile = $profileOverride }
     if ($null -ne $contextArgument) { $workflowArguments.ContextFile = $contextArgument }
+    # Phase 7 package B (FR-708, F-04): a chain parses each step into proposal\step<k>\.
+    if ($null -ne $Run.Escalation) {
+        $developerPlan = $Run.Escalation.Agents['developer']
+        if ($null -ne $developerPlan -and $developerPlan.Chain) {
+            $contextSha = $null
+            if (-not [string]::IsNullOrEmpty([string]$Run.ContextSha256)) { $contextSha = [string]$Run.ContextSha256 }
+            $Run.ProposalInfo = @{
+                Spec          = [pscustomobject]@{ name = $name; revision = [int]$approval.record.revision; file = $approval.specRelative; sha256 = $approval.specSha256 }
+                ContextSha256 = $contextSha
+            }
+            $developerPlan.Check = { param($Step, $OutputPath) Invoke-HarnessCliProposalStepCheck -Run $harnessSpecifyRun -Step $Step -OutputPath $OutputPath }
+        }
+        $workflowArguments.Escalation = $Run.Escalation
+    }
     Invoke-DevelopWorkflow @workflowArguments
     if (([string]$result.outcome) -cne 'passed') {
         Complete-HarnessCliWorkflowOutcome -Run $Run -Result $result

@@ -391,12 +391,15 @@ function Read-HarnessStepResult {
 # Returns @{ outcome (succeeded|failed|skipped); trigger; engineCategory; next; known }.
 #   -Check: $null, or @{ kind; exitCode; outcome; status; parseErrors; validationErrors;
 #   targetState } of the step's deterministic check.
+#   -SuccessExitCodes: the exit codes of a made step; review-spec.ps1 exits 1 on a FAIL
+#   verdict, which is an answer and never a trigger (FR-708).
 function Get-HarnessStepDecision {
     param(
         [AllowNull()]$StepResult,
         [AllowNull()]$ExitCode,
         [bool]$OutputOk,
-        [AllowNull()]$Check
+        [AllowNull()]$Check,
+        [int[]]$SuccessExitCodes = @(0)
     )
 
     $decision = @{ outcome = 'failed'; trigger = $null; engineCategory = $null; next = $false; known = $true }
@@ -422,7 +425,7 @@ function Get-HarnessStepDecision {
 
     # status ok: an ok result with a category is not a result this harness writes.
     if ($null -ne $category) { $decision.known = $false; return $decision }
-    if ((Get-HarnessStageExitCode $ExitCode) -ne 0 -or -not $OutputOk) { return $decision }
+    if ($SuccessExitCodes -notcontains (Get-HarnessStageExitCode $ExitCode) -or -not $OutputOk) { return $decision }
     if ($null -eq $Check) { $decision.outcome = 'succeeded'; return $decision }
 
     if ([string]$Check.kind -ceq 'proposal-parse') {
@@ -548,9 +551,10 @@ function Invoke-HarnessAgentStage {
         if (-not $State.threw -and $null -ne $stepResult -and [string]$stepResult.status -ceq 'ok' -and
             (Get-HarnessStageExitCode $State.exitCode) -eq 0 -and $outputOk) {
             if (-not [string]::IsNullOrEmpty($CheckScript)) {
-                $arguments = @{}
-                if ($null -ne $CheckArguments) { $arguments = $CheckArguments }
-                $check = Invoke-HarnessStepValidator -Kind $CheckKind -Script $CheckScript -Arguments $arguments -SpecFile $OutputPath
+                # Not $arguments: PowerShell names ignore case, and $Arguments is the stage's.
+                $stepCheckArguments = @{}
+                if ($null -ne $CheckArguments) { $stepCheckArguments = $CheckArguments }
+                $check = Invoke-HarnessStepValidator -Kind $CheckKind -Script $CheckScript -Arguments $stepCheckArguments -SpecFile $OutputPath
             }
             elseif ($null -ne $plan.Check) {
                 $check = & $plan.Check -Step $stepNumber -OutputPath $OutputPath
@@ -571,7 +575,9 @@ function Invoke-HarnessAgentStage {
         }
         else {
             # revise-spec.ps1 fails by throwing: its step result decides like an exit code.
-            $decision = Get-HarnessStepDecision -StepResult $stepResult -ExitCode $State.exitCode -OutputOk $outputOk -Check $check
+            $successExitCodes = @(0)
+            if ($Agent -ceq 'spec-reviewer') { $successExitCodes = @(0, 1) }
+            $decision = Get-HarnessStepDecision -StepResult $stepResult -ExitCode $State.exitCode -OutputOk $outputOk -Check $check -SuccessExitCodes $successExitCodes
         }
         $last = (-not $decision.known -or -not $decision.next -or $stepNumber -eq $profiles.Count)
 

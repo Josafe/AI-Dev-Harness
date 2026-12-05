@@ -1,0 +1,862 @@
+<#
+.SYNOPSIS
+    Offline suite of Phase 7 package B: chains, the escalation triggers and the step loop,
+    the step records in the manifest, trust and producedBy, the egress record, the legacy
+    refusal of a remote profile (AC-705, AC-706, the package B part of AC-708).
+
+.DESCRIPTION
+    Every case runs in process against a temporary copy of the harness (New-TempHarness of
+    tests\lib\engine-fake-host.ps1, its guards, dot-sourced and not edited). The CLI is the
+    copied lib\cli.ps1, called through Invoke-HarnessCli.
+
+    Two kinds of agent stage:
+      - mock agent scripts (-StageScripts) driven by a literal behaviour per profile: they
+        write the FR-708 step result and the output, and no telemetry at all, so every
+        escalation in these rows is decided by the step result file alone;
+      - the real propose-change.ps1 with an in-process fake of Invoke-RestMethod (the only
+        HTTP call of the default transport): an Ollama step whose model is not installed,
+        then an anthropic step with a generated fake key and a temporary opt-in.
+
+    The opt-in file lives under ApplicationData and has no override (FR-713, D-705). The
+    temporary copy of lib\providers.ps1 gets one line changed, the base folder of
+    Get-ProviderOptInPath, so that the suite never reads or writes the real
+    %APPDATA%\ai-harness\remote-optin.json. The tracked file is not changed.
+
+    -Only <text> runs only the cases whose name contains the text (mutation proofs).
+#>
+param([string]$Only = "")
+
+$ErrorActionPreference = "Stop"
+
+$scriptsDirectory = $PSScriptRoot
+. (Join-Path $scriptsDirectory "..\tests\lib\engine-fake-host.ps1")
+
+$fixturesDirectory = Join-Path $root "tests\fixtures"
+$proposalFixtures = Join-Path $fixturesDirectory "proposals"
+
+function Test-Escalation {
+    param([string]$Name, [scriptblock]$Body)
+    if ($Only -ne "" -and -not $Name.Contains($Only)) { return }
+    Test-Case $Name $Body
+}
+
+function Get-TextSha {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($sha.ComputeHash($utf8NoBom.GetBytes($Text)))).Replace("-", "").ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Get-FileSha {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($Path)))).Replace("-", "").ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+# ---------------------------------------------------------------------------
+# The registry of the suite: two local profiles on the implicit ollama provider, a remote
+# anthropic profile and a remote openai-compatible profile; chains on the three agents
+# that may have one (D-706).
+# ---------------------------------------------------------------------------
+
+$script:keyVariable = "AI_HARNESS_P7B_TEST_KEY"
+$script:oaKeyVariable = "AI_HARNESS_P7B_TEST_OA_KEY"
+
+function Get-SuiteConfigText {
+    param(
+        [string]$SpecAgent = '{ "profile": "p1", "chain": ["p1", "p2"] }',
+        [string]$ReviewerAgent = '{ "profile": "p1" }',
+        [string]$ReviserAgent = '{ "profile": "p1", "chain": ["p1", "p2"] }',
+        [string]$DeveloperAgent = '{ "profile": "p1", "chain": ["p1", "p2"] }'
+    )
+    return @"
+{
+  "schemaVersion": 2,
+  "ollama": { "url": "$fakeUrl", "healthTimeoutSec": 15, "maxAttempts": 1, "retryBackoffSec": 0, "warmup": false },
+  "defaults": { "profile": "p1", "options": { "temperature": 0.2 }, "safetyMarginRatio": 0.10, "charsPerToken": 4.0, "stripThinking": true },
+  "providers": {
+    "claude-api": { "type": "anthropic", "apiKeyEnv": "$($script:keyVariable)", "apiVersion": "2026-10-21", "maxAttempts": 1, "retryBackoffSec": 0 },
+    "remote-oa": { "type": "openai-compatible", "baseUrl": "https://api.example.test/v1", "apiKeyEnv": "$($script:oaKeyVariable)", "maxAttempts": 1, "retryBackoffSec": 0 }
+  },
+  "profiles": {
+    "p1": { "model": "test-model-one", "contextWindow": 32768, "timeoutSec": 900, "reservedOutputTokens": 4096, "think": "default" },
+    "p2": { "model": "test-model-two", "contextWindow": 32768, "timeoutSec": 900, "reservedOutputTokens": 4096, "think": "default" },
+    "cloud": { "provider": "claude-api", "model": "claude-test-model", "contextWindow": 200000, "timeoutSec": 600, "reservedOutputTokens": 8192, "charsPerToken": 3.5 },
+    "oa": { "provider": "remote-oa", "model": "oa-test-model", "contextWindow": 100000, "timeoutSec": 600, "reservedOutputTokens": 4096, "charsPerToken": 4.0 }
+  },
+  "agents": {
+    "spec": $SpecAgent,
+    "spec-reviewer": $ReviewerAgent,
+    "spec-reviser": $ReviserAgent,
+    "developer": $DeveloperAgent
+  },
+  "spend": { "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }
+}
+"@
+}
+
+function Set-SuiteConfig {
+    param([string]$Text)
+    [System.IO.File]::WriteAllText($harnessConfig, $Text, $utf8NoBom)
+    # Guard 1 before every run: the Ollama URL of the temporary harness is the fake URL.
+    if (-not (Test-TempHarnessConfig -Path $harnessConfig)) { Stop-Suite "guard 1 rejected the suite configuration" }
+}
+
+# ---------------------------------------------------------------------------
+# Targets
+# ---------------------------------------------------------------------------
+
+$script:targetIndex = 0
+$script:specText = $null
+$reviewPass = "# Specification Review`r`n`r`n## Status`r`n`r`nPASS`r`n`r`n## Summary`r`n`r`nMock review.`r`n"
+$reviewFail = "# Specification Review`r`n`r`n## Status`r`n`r`nFAIL`r`n`r`n## Summary`r`n`r`nMock review.`r`n"
+
+function New-SuiteTarget {
+    $script:targetIndex++
+    $path = Join-Path $tempRoot ("targets\t" + $script:targetIndex)
+    foreach ($directory in @(".ai-harness\specs", "src", ".git")) { [void][System.IO.Directory]::CreateDirectory((Join-Path $path $directory)) }
+    [System.IO.File]::WriteAllText((Join-Path $path ".ai-harness\specs\demo.md"), $script:specText, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $path ".ai-harness\specs\demo.review.md"), $reviewFail, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $path "src\app.js"), "export function add(a, b) {`n  return a + b;`n}`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $path "README.md"), "# Target`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $path ".git\HEAD"), "ref: refs/heads/main`n", $utf8NoBom)
+    return $path
+}
+
+# The hashes of every target file outside .ai-harness (AC-706: the target is unchanged).
+function Get-TargetState {
+    param([string]$Target)
+    $lines = @()
+    foreach ($file in [System.IO.Directory]::GetFiles($Target, "*", [System.IO.SearchOption]::AllDirectories)) {
+        $relative = $file.Substring($Target.Length + 1)
+        if ($relative.StartsWith(".ai-harness\", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $lines += ($relative + "=" + (Get-FileSha $file))
+    }
+    return (($lines | Sort-Object) -join "`n")
+}
+
+# ---------------------------------------------------------------------------
+# The mock agent and validator (in process; -StageScripts)
+# ---------------------------------------------------------------------------
+
+$mockAgentSource = @'
+param([string]$Agent, [string]$Task, [string]$TaskFile, [string]$Model, [string]$OutputFile, [string]$ContextFile,
+    [string]$Profile, [string]$ResultFile, [string]$SpecFile, [string]$ReviewFile, [string]$Mode)
+
+$key = $Profile
+if ([string]::IsNullOrEmpty($key)) { $key = "(none)" }
+$global:EscalationCalls.Add($key + "|" + [string]$Model + "|" + ([string](-not [string]::IsNullOrEmpty($ResultFile))))
+$behaviour = $global:EscalationMock[$key]
+if ($null -eq $behaviour) { $behaviour = @{ Output = "MOCK OUTPUT" } }
+if ($behaviour.Throw -eq "cancel") { throw (New-Object System.OperationCanceledException "cancelled by the test") }
+$status = "ok"
+if ($behaviour.Status) { $status = [string]$behaviour.Status }
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+if (-not [string]::IsNullOrEmpty($ResultFile)) {
+    $match = [regex]::Match([System.IO.Path]::GetFileName($ResultFile), '^(?<stage>.+)-(?<attempt>[0-9]+)\.step(?<step>[0-9]+)\.json$')
+    $mode = "write"
+    if ($behaviour.Result) { $mode = [string]$behaviour.Result }
+    if ($mode -eq "garbage") { [System.IO.File]::WriteAllText($ResultFile, "{ not json", $utf8) }
+    elseif ($mode -ne "missing") {
+        $category = $null
+        if ($behaviour.Category) { $category = [string]$behaviour.Category }
+        if ($mode -eq "unknown") { $category = "made_up_category" }
+        $type = "ollama"; $provider = "ollama"; $location = "local"
+        if ($behaviour.ProviderType) { $type = [string]$behaviour.ProviderType; $provider = [string]$behaviour.Provider; $location = [string]$behaviour.Location }
+        $warnings = @()
+        if ($behaviour.Warnings) { $warnings = @($behaviour.Warnings) }
+        $result = [ordered]@{
+            schemaVersion = 1; stage = $match.Groups["stage"].Value; attempt = [int]$match.Groups["attempt"].Value; step = [int]$match.Groups["step"].Value
+            status = $status; engineCategory = $category; callId = [guid]::NewGuid().ToString(); httpStatus = $null; providerType = $type
+            provider = $provider; location = $location; profile = $Profile; model = ("model-of-" + $key); startedAtUtc = "2026-12-05T10:00:00.000Z"
+            durationMs = 5; httpAttempts = 1; modelCalled = $true; tokensIn = 10; tokensOut = 5; warnings = $warnings; egress = $null
+        }
+        [System.IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Depth 5), $utf8)
+    }
+}
+if ($status -eq "ok") {
+    if (-not [string]::IsNullOrEmpty($OutputFile)) { [System.IO.File]::WriteAllText($OutputFile, [string]$behaviour.Output, $utf8) }
+    $code = 0
+    if ($null -ne $behaviour.Exit) { $code = [int]$behaviour.Exit }
+    exit $code
+}
+if ($behaviour.Throw -eq "error") { throw "mock agent failure" }
+exit 1
+'@
+
+$mockValidatorSource = @'
+param([string]$SpecFile, [string]$Mode)
+$global:EscalationValidatorCalls++
+$text = [System.IO.File]::ReadAllText($SpecFile)
+if ($text.Contains("VALIDATE-EXIT:1")) { exit 1 }
+if ($text.Contains("VALIDATE-EXIT:3")) { exit 3 }
+exit 0
+'@
+
+# ---------------------------------------------------------------------------
+# The in-process fake of Invoke-RestMethod (the real children's only HTTP call)
+# ---------------------------------------------------------------------------
+
+$global:EscalationHttp = [pscustomobject]@{
+    Requests   = New-Object 'System.Collections.Generic.List[object]'
+    Tags       = @()
+    Anthropic  = $null
+    Violations = 0
+}
+
+function global:Invoke-RestMethod {
+    param($Uri, $Method, $TimeoutSec, $ContentType, $Body, $Headers)
+    $state = $global:EscalationHttp
+    $headerNames = @()
+    if ($null -ne $Headers) { $headerNames = @($Headers.Keys | ForEach-Object { [string]$_ }) }
+    $bodyText = $null
+    if ($Body -is [byte[]]) { $bodyText = (New-Object System.Text.UTF8Encoding($false)).GetString($Body) }
+    $state.Requests.Add([pscustomobject]@{ Uri = [string]$Uri; Method = [string]$Method; HeaderNames = ($headerNames -join ","); BodyText = $bodyText })
+    if ([string]$Uri -ceq "http://127.0.0.1:9/api/tags") {
+        return [pscustomobject]@{ models = @($state.Tags | ForEach-Object { [pscustomobject]@{ name = [string]$_ } }) }
+    }
+    if ([string]$Uri -ceq "https://api.anthropic.com/v1/messages" -and $null -ne $state.Anthropic) {
+        return ($state.Anthropic | ConvertFrom-Json)
+    }
+    $state.Violations++
+    throw "fake Invoke-RestMethod: no answer for $Uri"
+}
+
+# ---------------------------------------------------------------------------
+# Running the CLI
+# ---------------------------------------------------------------------------
+
+$script:runIndex = 0
+
+function Reset-Mock {
+    param([hashtable]$Behaviour = @{})
+    $global:EscalationMock = $Behaviour
+    $global:EscalationCalls = New-Object 'System.Collections.Generic.List[string]'
+    $global:EscalationValidatorCalls = 0
+}
+
+function Invoke-SuiteCli {
+    param([string]$Command, [System.Collections.Specialized.OrderedDictionary]$Options, [hashtable]$Scripts = $null)
+    if (-not (Test-TempHarnessConfig -Path $harnessConfig)) { Stop-Suite "guard 1 rejected the configuration before a run" }
+    $result = @{}
+    $lines = @(Invoke-HarnessCli -Command $Command -Options $Options -StageScripts $Scripts -Result $result 6>&1 | ForEach-Object { [string]$_ })
+    $manifest = $null
+    $runDir = $null
+    if ($Options.Contains("RunId") -and $Command -cne "proposal check") {
+        $runDir = Join-Path $harnessRoot ("runs\" + [string]$Options["RunId"])
+        $manifestPath = Join-Path $runDir "manifest.json"
+        if ([System.IO.File]::Exists($manifestPath)) { $manifest = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json }
+    }
+    return [pscustomobject]@{ ExitCode = $result.exitCode; Lines = $lines; Manifest = $manifest; RunDir = $runDir }
+}
+
+function New-RunId {
+    param([string]$Label)
+    $script:runIndex++
+    return ("b-" + $script:runIndex + "-" + $Label)
+}
+
+function Get-Stages {
+    param($Manifest, [string]$Id)
+    return @(@($Manifest.stages) | Where-Object { [string]$_.id -ceq $Id })
+}
+
+function Get-Steps {
+    param($Manifest, [string]$Id)
+    $stage = @(Get-Stages $Manifest $Id)[0]
+    if ($null -eq $stage -or $null -eq $stage.PSObject.Properties["escalation"] -or $null -eq $stage.escalation) { return @() }
+    return @($stage.escalation.steps)
+}
+
+function Get-ErrorLine {
+    param($Run)
+    return [string](@($Run.Lines | Where-Object { $_.StartsWith("ERROR: ") }) | Select-Object -First 1)
+}
+
+$script:approvedTarget = $null
+
+function Get-ApprovedTarget {
+    if ($null -eq $script:approvedTarget) {
+        $target = New-SuiteTarget
+        $approve = Invoke-SuiteCli -Command "approve" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Revision = "0"; ApprovedBy = "Owner Test"; RunId = (New-RunId "approve") }) -Scripts @{ validator = $script:mockValidator }
+        if ($approve.ExitCode -ne 0) { throw "setup: approve exited $($approve.ExitCode): $($approve.Lines -join ' | ')" }
+        $script:approvedTarget = $target
+    }
+    return $script:approvedTarget
+}
+
+function Invoke-MockDevelop {
+    param([hashtable]$Behaviour, [string]$Label, [hashtable]$Extra = @{})
+    Reset-Mock $Behaviour
+    $options = [ordered]@{ TargetPath = (Get-ApprovedTarget); Name = "demo"; Task = "Implement the slug helper."; RunId = (New-RunId $Label) }
+    foreach ($key in $Extra.Keys) { $options[$key] = $Extra[$key] }
+    return (Invoke-SuiteCli -Command "develop" -Options $options -Scripts @{ developer = $script:mockAgent; validator = $script:mockValidator })
+}
+
+function Invoke-MockSpecify {
+    param([hashtable]$Behaviour, [string]$Label, [hashtable]$Extra = @{})
+    Reset-Mock $Behaviour
+    $options = [ordered]@{ TargetPath = (New-SuiteTarget); Name = "fresh"; Task = "Specify the slug helper."; Mode = "requirements"; RunId = (New-RunId $Label) }
+    foreach ($key in $Extra.Keys) { $options[$key] = $Extra[$key] }
+    return (Invoke-SuiteCli -Command "specify" -Options $options -Scripts @{ runner = $script:mockAgent; validator = $script:mockValidator; reviewer = $script:mockAgent; reviser = $script:mockAgent })
+}
+
+function Invoke-MockRevise {
+    param([hashtable]$Behaviour, [string]$Label, [hashtable]$Extra = @{})
+    Reset-Mock $Behaviour
+    $options = [ordered]@{ TargetPath = (New-SuiteTarget); Name = "demo"; Revision = "1"; Task = "Revise the slug helper."; Mode = "requirements"; RunId = (New-RunId $Label) }
+    foreach ($key in $Extra.Keys) { $options[$key] = $Extra[$key] }
+    return (Invoke-SuiteCli -Command "revise" -Options $options -Scripts @{ reviser = $script:mockAgent; validator = $script:mockValidator })
+}
+
+# ---------------------------------------------------------------------------
+# The suite
+# ---------------------------------------------------------------------------
+
+$savedKeys = @{}
+foreach ($variable in @($script:keyVariable, $script:oaKeyVariable)) { $savedKeys[$variable] = [Environment]::GetEnvironmentVariable($variable) }
+
+try {
+    Initialize-EngineSuite
+    foreach ($name in @("validate-spec.ps1", "propose-change.ps1")) {
+        Copy-Item -LiteralPath (Join-Path $scriptsDirectory $name) -Destination (Join-Path $harnessRoot "scripts\$name")
+    }
+    Copy-Item -LiteralPath (Join-Path $scriptsDirectory "lib\run-manifest.schema.json") -Destination (Join-Path $harnessRoot "scripts\lib\run-manifest.schema.json")
+
+    # The opt-in base folder of the copy only (see the description).
+    $script:appData = Join-Path $tempRoot "appdata"
+    [void][System.IO.Directory]::CreateDirectory($script:appData)
+    $providersCopy = Join-Path $harnessRoot "scripts\lib\providers.ps1"
+    $providersText = [System.IO.File]::ReadAllText($providersCopy)
+    $baseLine = "if ([string]::IsNullOrWhiteSpace(`$base)) { `$base = [Environment]::GetFolderPath('ApplicationData') }"
+    if (([regex]::Matches($providersText, [regex]::Escape($baseLine))).Count -ne 1) { Stop-Suite "the opt-in base line of providers.ps1 was not found exactly once" }
+    [System.IO.File]::WriteAllText($providersCopy, $providersText.Replace($baseLine, "if ([string]::IsNullOrWhiteSpace(`$base)) { `$base = '" + $script:appData + "' }"), $utf8NoBom)
+
+    $routes = Get-ForbiddenRoutes
+    if ($routes.Found.Count -gt 0) { Stop-Suite "guard 4 after the copies: found: $($routes.Found -join ', ')" }
+    if (@($routes.RestCalls | Where-Object { $_ -cne "agent-exec.ps1:Invoke-OllamaHttp" }).Count -gt 0) { Stop-Suite "guard 4: Invoke-RestMethod is called from: $($routes.RestCalls -join ', ')" }
+    Write-Host "[PASS] guard 4 after the copies: no other HTTP route; Invoke-RestMethod only in the transport" -ForegroundColor Green
+    $script:passed++
+
+    $script:mockAgent = Join-Path $tempRoot "mock-agent.ps1"
+    $script:mockValidator = Join-Path $tempRoot "mock-validator.ps1"
+    [System.IO.File]::WriteAllText($script:mockAgent, $mockAgentSource, $utf8NoBom)
+    [System.IO.File]::WriteAllText($script:mockValidator, $mockValidatorSource, $utf8NoBom)
+    $script:specText = Read-Utf8 (Join-Path $fixturesDirectory "minimal-valid-spec.md")
+
+    . (Join-Path $harnessRoot "scripts\lib\cli.ps1")
+    Set-SuiteConfig (Get-SuiteConfigText)
+
+    $fixture = @{}
+    foreach ($name in @("valid-create.md", "sections-missing.md", "nonascii-path.md", "open-questions.md", "valid-replace.md")) { $fixture[$name] = Read-Utf8 (Join-Path $proposalFixtures $name) }
+    $goodSpec = $script:specText
+    $invalidSpec = $script:specText + "`r`nVALIDATE-EXIT:1`r`n"
+    $questionSpec = $script:specText + "`r`nVALIDATE-EXIT:3`r`n"
+
+    # -----------------------------------------------------------------------
+    # AC-705: the trigger table. Step 1 (profile p1) fails with the signal; step 2 is
+    # made with the next profile (p2), and succeeds.
+    # -----------------------------------------------------------------------
+
+    $engineRows = @(
+        @{ Category = "format_invalid"; Trigger = "parse_failure" },
+        @{ Category = "timeout"; Trigger = "timeout" },
+        @{ Category = "model_not_installed"; Trigger = "load_error" },
+        @{ Category = "model_load_failed"; Trigger = "load_error" },
+        @{ Category = "transport_unreachable"; Trigger = "load_error" },
+        @{ Category = "empty_response"; Trigger = "empty_answer" },
+        @{ Category = "thinking_budget_exhausted"; Trigger = "empty_answer" },
+        @{ Category = "auth_failed"; Trigger = "provider_error" },
+        @{ Category = "rate_limited"; Trigger = "provider_error" },
+        @{ Category = "provider_spend_limit"; Trigger = "provider_error" },
+        @{ Category = "provider_error"; Trigger = "provider_error" },
+        @{ Category = "provider_unavailable"; Trigger = "provider_error" },
+        @{ Category = "provider_refused"; Trigger = "provider_error" },
+        @{ Category = "http_4xx"; Trigger = "provider_error" },
+        @{ Category = "http_5xx"; Trigger = "provider_error" },
+        @{ Category = "transport_reset"; Trigger = "provider_error" },
+        @{ Category = "transport_other"; Trigger = "provider_error" },
+        @{ Category = "context_budget_exceeded"; Trigger = "context_budget" }
+    )
+
+    function Assert-Escalated {
+        param($Run, [string]$StageId, [string]$Trigger, [string]$Category, [int]$Exit = 0)
+        Assert-Equal "exit code ($($Run.Lines | Where-Object { $_.StartsWith('ERROR') }))" $Exit $Run.ExitCode
+        $steps = @(Get-Steps $Run.Manifest $StageId)
+        Assert-Equal "steps" 2 $steps.Count
+        Assert-Equal "step 1" "1|p1|failed|$Trigger|$Category" ("$($steps[0].step)|$($steps[0].profile)|$($steps[0].outcome)|$($steps[0].trigger)|$($steps[0].engineCategory)")
+        Assert-Equal "step 2" "2|p2|succeeded|" ("$($steps[1].step)|$($steps[1].profile)|$($steps[1].outcome)|$($steps[1].trigger)")
+        Assert-Equal "one stage record" 1 @(Get-Stages $Run.Manifest $StageId).Count
+        $calls = @($global:EscalationCalls | Where-Object { $_.StartsWith("p1|") -or $_.StartsWith("p2|") })
+        Assert-Equal "calls in chain order" "p1||True,p2||True" ($calls -join ",")
+    }
+
+    foreach ($row in $engineRows) {
+        Test-Escalation "AC-705 develop-generate: engine $($row.Category) is $($row.Trigger); the second step is made with p2" {
+            $run = Invoke-MockDevelop -Label ("eng-" + $row.Category) -Behaviour @{ p1 = @{ Status = "error"; Category = $row.Category }; p2 = @{ Output = $fixture["valid-create.md"] } }
+            Assert-Escalated $run "develop-generate" $row.Trigger $row.Category
+        }
+    }
+
+    Test-Escalation "AC-705 develop-generate: a proposal with a parse error is parse_failure; the second step is made" {
+        $run = Invoke-MockDevelop -Label "parse" -Behaviour @{ p1 = @{ Output = $fixture["sections-missing.md"] }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Escalated $run "develop-generate" "parse_failure" ""
+    }
+
+    Test-Escalation "AC-705 develop-generate: a proposal with validation errors only is invalid; the second step is made" {
+        $run = Invoke-MockDevelop -Label "invalid" -Behaviour @{ p1 = @{ Output = $fixture["nonascii-path.md"] }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Escalated $run "develop-generate" "invalid" ""
+    }
+
+    $specRows = @(
+        @{ Name = "format_invalid"; P1 = @{ Status = "error"; Category = "format_invalid" }; Trigger = "parse_failure"; Category = "format_invalid" },
+        @{ Name = "validator exit 1"; P1 = @{ Output = $invalidSpec }; Trigger = "invalid"; Category = "" },
+        @{ Name = "timeout"; P1 = @{ Status = "error"; Category = "timeout" }; Trigger = "timeout"; Category = "timeout" },
+        @{ Name = "model_not_installed"; P1 = @{ Status = "error"; Category = "model_not_installed" }; Trigger = "load_error"; Category = "model_not_installed" },
+        @{ Name = "empty_response"; P1 = @{ Status = "error"; Category = "empty_response" }; Trigger = "empty_answer"; Category = "empty_response" },
+        @{ Name = "http_5xx"; P1 = @{ Status = "error"; Category = "http_5xx" }; Trigger = "provider_error"; Category = "http_5xx" },
+        @{ Name = "context_budget_exceeded"; P1 = @{ Status = "error"; Category = "context_budget_exceeded" }; Trigger = "context_budget"; Category = "context_budget_exceeded" }
+    )
+    foreach ($row in $specRows) {
+        Test-Escalation "AC-705 spec-generate: $($row.Name) is $($row.Trigger); the second step is made with p2" {
+            $run = Invoke-MockSpecify -Label ("spec-" + $row.Trigger) -Behaviour @{ p1 = $row.P1; p2 = @{ Output = $goodSpec }; "(none)" = @{ Output = $reviewPass } }
+            Assert-Escalated $run "spec-generate" $row.Trigger $row.Category
+            $validate = @(Get-Stages $run.Manifest "spec-validate")
+            Assert-Equal "one spec-validate record, exit 0 (the kept step)" "1|0" ("$($validate.Count)|$($validate[0].exitCode)")
+        }
+        Test-Escalation "AC-705 spec-revise: $($row.Name) is $($row.Trigger); the second step is made with p2" {
+            # The reviser fails by throwing (revise-spec.ps1): the mock throws after its result.
+            $p1 = @{}
+            foreach ($key in $row.P1.Keys) { $p1[$key] = $row.P1[$key] }
+            if ($p1.Status -eq "error") { $p1.Throw = "error" }
+            $run = Invoke-MockRevise -Label ("rev-" + $row.Trigger) -Behaviour @{ p1 = $p1; p2 = @{ Output = $goodSpec } }
+            Assert-Escalated $run "spec-revise" $row.Trigger $row.Category
+            $validate = @(Get-Stages $run.Manifest "revised-validate")
+            Assert-Equal "one revised-validate record, exit 0 (the kept step)" "1|0" ("$($validate.Count)|$($validate[0].exitCode)")
+        }
+    }
+
+    Test-Escalation "AC-705 the check runs once per step: a two-step spec-generate calls the validator twice, not three times" {
+        $run = Invoke-MockSpecify -Label "validator-count" -Behaviour @{ p1 = @{ Output = $invalidSpec }; p2 = @{ Output = $goodSpec }; "(none)" = @{ Output = $reviewPass } }
+        Assert-Equal "exit" 0 $run.ExitCode
+        Assert-Equal "validator calls" 2 $global:EscalationValidatorCalls
+        $steps = @(Get-Steps $run.Manifest "spec-generate")
+        Assert-Equal "checks" "spec-validate|1|failed;spec-validate|0|passed" ((@($steps | ForEach-Object { "$($_.check.kind)|$($_.check.exitCode)|$($_.check.outcome)" })) -join ";")
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-705: no second step
+    # -----------------------------------------------------------------------
+
+    Test-Escalation "AC-705 no second step: a valid proposal" {
+        $run = Invoke-MockDevelop -Label "no-valid" -Behaviour @{ p1 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Equal "exit" 0 $run.ExitCode
+        Assert-Equal "steps" "1|succeeded" ("$(@(Get-Steps $run.Manifest 'develop-generate').Count)|$((Get-Steps $run.Manifest 'develop-generate')[0].outcome)")
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+    }
+
+    Test-Escalation "AC-705 no second step: a proposal needs_input (exit 3)" {
+        $run = Invoke-MockDevelop -Label "no-question" -Behaviour @{ p1 = @{ Output = $fixture["open-questions.md"] } }
+        Assert-Equal "exit" 3 $run.ExitCode
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+    }
+
+    Test-Escalation "AC-705 no second step: spec-validate needs_input (exit 3)" {
+        $run = Invoke-MockSpecify -Label "no-spec-question" -Behaviour @{ p1 = @{ Output = $questionSpec } }
+        Assert-Equal "exit" 3 $run.ExitCode
+        Assert-Equal "steps" 1 @(Get-Steps $run.Manifest "spec-generate").Count
+        Assert-Equal "runner calls" 1 @($global:EscalationCalls | Where-Object { $_.StartsWith("p") }).Count
+    }
+
+    Test-Escalation "AC-705 no second step: a proposal invalid with a target-state error (replace_without_full_context) stops the stage" {
+        $run = Invoke-MockDevelop -Label "no-target-state" -Behaviour @{ p1 = @{ Output = $fixture["valid-replace.md"] }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Equal "exit" 1 $run.ExitCode
+        Assert-Equal "error" "validation_failed" $run.Manifest.error.category
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+        $steps = @(Get-Steps $run.Manifest "develop-generate")
+        Assert-Equal "step 1" "failed||invalid" ("$($steps[0].outcome)|$($steps[0].trigger)|$($steps[0].check.outcome)")
+    }
+
+    Test-Escalation "AC-705 no second step: context_budget_exceeded as a warning (warn mode) is an ok result" {
+        $run = Invoke-MockDevelop -Label "no-budget-warn" -Behaviour @{ p1 = @{ Output = $fixture["valid-create.md"]; Warnings = @("budget_exceeded") }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Equal "exit" 0 $run.ExitCode
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+    }
+
+    Test-Escalation "AC-705 no second step: a cancelled stage" {
+        $run = Invoke-MockDevelop -Label "no-cancel" -Behaviour @{ p1 = @{ Throw = "cancel" }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Equal "exit" 2 $run.ExitCode
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+    }
+
+    foreach ($mode in @("missing", "garbage", "unknown")) {
+        Test-Escalation "AC-705 no second step: a step result that is $mode ends the stage as stage_failed, step_result_unknown" {
+            $run = Invoke-MockDevelop -Label ("no-result-" + $mode) -Behaviour @{ p1 = @{ Status = "error"; Category = "timeout"; Result = $mode }; p2 = @{ Output = $fixture["valid-create.md"] } }
+            Assert-Equal "exit" 2 $run.ExitCode
+            Assert-Equal "calls" 1 $global:EscalationCalls.Count
+            Assert-Equal "category" "stage_failed" $run.Manifest.error.category
+            Assert-True "message names step_result_unknown: $($run.Manifest.error.message)" ([string]$run.Manifest.error.message).Contains("step_result_unknown")
+            $stage = @(Get-Stages $run.Manifest "develop-generate")[0]
+            Assert-Equal "stage" "failed|stage_failed" ("$($stage.status)|$($stage.error.category)")
+        }
+    }
+
+    Test-Escalation "AC-705 no telemetry record at all (the mock writes none): the step result file alone decides, and escalates" {
+        $logs = Join-Path $harnessRoot "logs"
+        $before = @()
+        if ([System.IO.Directory]::Exists($logs)) { $before = @([System.IO.Directory]::GetFiles($logs, "*", [System.IO.SearchOption]::AllDirectories) | ForEach-Object { $_ + "=" + (Get-FileSha $_) }) }
+        $run = Invoke-MockDevelop -Label "no-telemetry" -Behaviour @{ p1 = @{ Status = "error"; Category = "timeout" }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Escalated $run "develop-generate" "timeout" "timeout"
+        $after = @()
+        if ([System.IO.Directory]::Exists($logs)) { $after = @([System.IO.Directory]::GetFiles($logs, "*", [System.IO.SearchOption]::AllDirectories) | ForEach-Object { $_ + "=" + (Get-FileSha $_) }) }
+        Assert-Equal "telemetry unchanged by the run" ($before -join ";") ($after -join ";")
+    }
+
+    Test-Escalation "AC-705 every step fails: the stage fails with the last step's category, and the message names the steps tried" {
+        $run = Invoke-MockDevelop -Label "all-fail" -Behaviour @{ p1 = @{ Status = "error"; Category = "timeout" }; p2 = @{ Status = "error"; Category = "http_5xx" } }
+        Assert-Equal "exit" 2 $run.ExitCode
+        Assert-Equal "category" "http_error" $run.Manifest.error.category
+        Assert-Equal "engine category" "http_5xx" $run.Manifest.error.engineCategory
+        Assert-True "message: $($run.Manifest.error.message)" ([string]$run.Manifest.error.message).EndsWith("(2 steps tried)")
+        Assert-Equal "steps" "failed|timeout;failed|provider_error" ((@(Get-Steps $run.Manifest "develop-generate") | ForEach-Object { "$($_.outcome)|$($_.trigger)" }) -join ";")
+        Assert-Equal "summary" "True||2|0" ("$($run.Manifest.escalation.enabled)|$($run.Manifest.escalation.disabledBy)|$($run.Manifest.escalation.steps)|$($run.Manifest.escalation.remoteSteps)")
+    }
+
+    Test-Escalation "AC-705 a stop category (egress_not_allowed) is no trigger: the step is skipped and the run stops with exit 2" {
+        $run = Invoke-MockDevelop -Label "stop" -Behaviour @{ p1 = @{ Status = "error"; Category = "egress_not_allowed" }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Equal "exit" 2 $run.ExitCode
+        Assert-Equal "category" "egress_not_allowed" $run.Manifest.error.category
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+        Assert-Equal "step" "skipped|" ("$((Get-Steps $run.Manifest 'develop-generate')[0].outcome)|$((Get-Steps $run.Manifest 'develop-generate')[0].trigger)")
+    }
+
+    foreach ($override in @(
+            @{ Name = "-NoEscalation"; Extra = @{ NoEscalation = $true }; Key = "(none)"; DisabledBy = "switch" },
+            @{ Name = "-Profile p2"; Extra = @{ Profile = "p2" }; Key = "p2"; DisabledBy = "override" },
+            @{ Name = "-Model"; Extra = @{ Model = "test-model-two" }; Key = "(none)"; DisabledBy = "override" })) {
+        Test-Escalation "AC-705 $($override.Name) makes one step and the warning escalation_disabled_by_override" {
+            $behaviour = @{}
+            $behaviour[$override.Key] = @{ Status = "error"; Category = "timeout" }
+            $run = Invoke-MockDevelop -Label ("override-" + $override.DisabledBy + $script:runIndex) -Behaviour $behaviour -Extra $override.Extra
+            Assert-Equal "exit" 2 $run.ExitCode
+            Assert-Equal "calls (no -ResultFile: no plan for a local provider)" 1 $global:EscalationCalls.Count
+            Assert-True "warning" (@($run.Manifest.warnings) -ccontains "escalation_disabled_by_override")
+            Assert-Equal "summary" "False|$($override.DisabledBy)|0" ("$($run.Manifest.escalation.enabled)|$($run.Manifest.escalation.disabledBy)|$($run.Manifest.escalation.steps)")
+            Assert-Equal "category (as before: telemetry has none, so stage_failed)" "stage_failed" $run.Manifest.error.category
+        }
+    }
+
+    Test-Escalation "AC-705 AI_HARNESS_MODEL turns escalation off too (override)" {
+        $env:AI_HARNESS_MODEL = "test-model-two"
+        try { $run = Invoke-MockDevelop -Label "override-env" -Behaviour @{ "(none)" = @{ Output = $fixture["valid-create.md"] } } }
+        finally { $env:AI_HARNESS_MODEL = $null }
+        Assert-Equal "exit" 0 $run.ExitCode
+        Assert-Equal "calls" 1 $global:EscalationCalls.Count
+        Assert-Equal "summary" "False|override" ("$($run.Manifest.escalation.enabled)|$($run.Manifest.escalation.disabledBy)")
+    }
+
+    Test-Escalation "FR-707 -Model and AI_HARNESS_MODEL without -Profile on a non-ollama provider are refused before any call (invalid_arguments, model_override_remote)" {
+        Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "cloud" }')
+        try {
+            $run = Invoke-MockDevelop -Label "override-remote" -Behaviour @{} -Extra @{ Model = "other-model" }
+            Assert-Equal "exit" 2 $run.ExitCode
+            Assert-True "ERROR line: $(Get-ErrorLine $run)" (Get-ErrorLine $run).StartsWith("ERROR: invalid_arguments: model_override_remote: ")
+            Assert-Equal "calls" 0 $global:EscalationCalls.Count
+            $env:AI_HARNESS_MODEL = "other-model"
+            try { $run = Invoke-MockDevelop -Label "override-remote-env" -Behaviour @{} }
+            finally { $env:AI_HARNESS_MODEL = $null }
+            Assert-Equal "exit (env)" 2 $run.ExitCode
+            Assert-True "ERROR line (env)" (Get-ErrorLine $run).StartsWith("ERROR: invalid_arguments: model_override_remote: ")
+            Assert-Equal "calls (env)" 0 $global:EscalationCalls.Count
+        }
+        finally { Set-SuiteConfig (Get-SuiteConfigText) }
+    }
+
+    Test-Escalation "NFR-704 no chain and only the implicit ollama provider: no plan, no -ResultFile, escalation off by no-chain, egress empty" {
+        Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "p1" }')
+        try {
+            $run = Invoke-MockDevelop -Label "no-chain" -Behaviour @{ "(none)" = @{ Output = $fixture["valid-create.md"] } }
+            Assert-Equal "exit" 0 $run.ExitCode
+            Assert-Equal "calls" "(none)||False" ($global:EscalationCalls -join ",")
+            Assert-Equal "summary" "False|no-chain|0|0" ("$($run.Manifest.escalation.enabled)|$($run.Manifest.escalation.disabledBy)|$($run.Manifest.escalation.steps)|$($run.Manifest.escalation.remoteSteps)")
+            Assert-Equal "egress" 0 @($run.Manifest.egress).Count
+            $stage = @(Get-Stages $run.Manifest "develop-generate")[0]
+            Assert-True "no stage escalation" ($null -eq $stage.PSObject.Properties["escalation"])
+            Assert-True "no results folder" (-not (Test-Path -LiteralPath (Join-Path $run.RunDir "results")))
+            Assert-True "no step folder" (-not (Test-Path -LiteralPath (Join-Path $run.RunDir "proposal\step1")))
+            Assert-True "no warning" (-not (@($run.Manifest.warnings) -ccontains "escalation_disabled_by_override"))
+        }
+        finally { Set-SuiteConfig (Get-SuiteConfigText) }
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-705: the two-step develop
+    # -----------------------------------------------------------------------
+
+    Test-Escalation "AC-705 two-step develop: one develop-generate and one proposal-parse record; proposal\ holds step 2 only; step folders and files exist; proposal check reads proposal\ only" {
+        $run = Invoke-MockDevelop -Label "two-step" -Behaviour @{ p1 = @{ Output = $fixture["sections-missing.md"] }; p2 = @{ Output = $fixture["valid-create.md"] } }
+        Assert-Equal "exit" 0 $run.ExitCode
+        Assert-Equal "develop-generate records" 1 @(Get-Stages $run.Manifest "develop-generate").Count
+        Assert-Equal "proposal-parse records" 1 @(Get-Stages $run.Manifest "proposal-parse").Count
+        $steps = @(Get-Steps $run.Manifest "develop-generate")
+        Assert-Equal "checks" "proposal-parse|invalid;proposal-parse|valid" ((@($steps | ForEach-Object { "$($_.check.kind)|$($_.check.outcome)" })) -join ";")
+        foreach ($step in $steps) {
+            Assert-Equal "step $($step.step) fields" "ollama|ollama|local|model-of-p$($step.step)" ("$($step.provider)|$($step.providerType)|$($step.location)|$($step.model)")
+            $output = Join-Path $run.RunDir ("outputs\develop-generate-1.step" + $step.step + ".raw.md")
+            Assert-Equal "step $($step.step) output path" ("outputs\develop-generate-1.step" + $step.step + ".raw.md") $step.output.path
+            Assert-Equal "step $($step.step) output hash" (Get-FileSha $output) $step.output.sha256
+            Assert-True "step $($step.step) result file" (Test-Path -LiteralPath (Join-Path $run.RunDir ("results\develop-generate-1.step" + $step.step + ".json")))
+            Assert-True "proposal\step$($step.step)\proposal.json" (Test-Path -LiteralPath (Join-Path $run.RunDir ("proposal\step" + $step.step + "\proposal.json")))
+        }
+        Assert-Equal "step 1 output is the step 1 answer" (Get-TextSha $fixture["sections-missing.md"]) $steps[0].output.sha256
+        Assert-Equal "proposal\raw.md is step 2" (Get-FileSha (Join-Path $run.RunDir "proposal\step2\raw.md")) (Get-FileSha (Join-Path $run.RunDir "proposal\raw.md"))
+        Assert-Equal "proposal\proposal.json is step 2" (Get-FileSha (Join-Path $run.RunDir "proposal\step2\proposal.json")) (Get-FileSha (Join-Path $run.RunDir "proposal\proposal.json"))
+        Assert-Equal "manifest proposal" "valid|$(Get-FileSha (Join-Path $run.RunDir 'proposal\proposal.json'))" ("$($run.Manifest.proposal.status)|$($run.Manifest.proposal.sha256)")
+        $files = @([System.IO.Directory]::GetFiles((Join-Path $run.RunDir "proposal\files")) | ForEach-Object { [System.IO.Path]::GetFileName($_) + "=" + (Get-FileSha $_) })
+        $stepFiles = @([System.IO.Directory]::GetFiles((Join-Path $run.RunDir "proposal\step2\files")) | ForEach-Object { [System.IO.Path]::GetFileName($_) + "=" + (Get-FileSha $_) })
+        Assert-Equal "proposal\files are step 2's" ($stepFiles -join ";") ($files -join ";")
+
+        # The step folders are never read: break them, then the preview still passes.
+        foreach ($k in @(1, 2)) { [System.IO.File]::WriteAllText((Join-Path $run.RunDir ("proposal\step" + $k + "\proposal.json")), "{ broken", $utf8NoBom) }
+        $check = Invoke-SuiteCli -Command "proposal check" -Options ([ordered]@{ TargetPath = (Get-ApprovedTarget); RunId = [string]$run.Manifest.runId })
+        Assert-Equal "proposal check exit ($(Get-ErrorLine $check))" 0 $check.ExitCode
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-706 (mock part): a FAIL verdict is a succeeded step, never a trigger; trust and
+    # producedBy for kept steps of every type.
+    # -----------------------------------------------------------------------
+
+    Test-Escalation "AC-705 a FAIL review verdict is no trigger: the reviewer's one remote step is succeeded with no trigger" {
+        Set-SuiteConfig (Get-SuiteConfigText -ReviewerAgent '{ "profile": "oa" }')
+        try {
+            # A one-step plan (no chain) passes no -Profile: the mock's key is (none).
+            Reset-Mock @{ "(none)" = @{ Output = $reviewFail; Exit = 1; ProviderType = "openai-compatible"; Provider = "remote-oa"; Location = "remote" } }
+            $target = New-SuiteTarget
+            [System.IO.File]::Delete((Join-Path $target ".ai-harness\specs\demo.review.md"))
+            $run = Invoke-SuiteCli -Command "review" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Task = "Review."; Mode = "requirements"; RunId = (New-RunId "review-fail") }) -Scripts @{ reviewer = $script:mockAgent }
+            Assert-Equal "exit (FAIL verdict)" 1 $run.ExitCode
+            $steps = @(Get-Steps $run.Manifest "spec-review")
+            Assert-Equal "one step" 1 $steps.Count
+            Assert-Equal "step" "oa|remote-oa|openai-compatible|remote|succeeded|" ("$($steps[0].profile)|$($steps[0].provider)|$($steps[0].providerType)|$($steps[0].location)|$($steps[0].outcome)|$($steps[0].trigger)")
+            Assert-Equal "verdict" "FAIL" (@(Get-Stages $run.Manifest "spec-review")[0].verdict)
+            Assert-Equal "calls" 1 $global:EscalationCalls.Count
+        }
+        finally { Set-SuiteConfig (Get-SuiteConfigText) }
+    }
+
+    foreach ($kept in @(
+            @{ Type = "ollama"; Provider = "ollama"; Location = "local" },
+            @{ Type = "openai-compatible"; Provider = "remote-oa"; Location = "remote" },
+            @{ Type = "claude-cli"; Provider = "claude-plan"; Location = "remote" })) {
+        Test-Escalation "AC-706 kept step $($kept.Type): every model artifact and the proposal document are untrusted-draft with the right producedBy; verification[] is empty" {
+            $p2 = @{ Output = $fixture["valid-create.md"] }
+            if ($kept.Type -cne "ollama") { $p2.ProviderType = $kept.Type; $p2.Provider = $kept.Provider; $p2.Location = $kept.Location }
+            $run = Invoke-MockDevelop -Label ("trust-" + $kept.Type) -Behaviour @{ p1 = @{ Status = "error"; Category = "timeout" }; p2 = $p2 }
+            Assert-Equal "exit" 0 $run.ExitCode
+            $expected = "$($kept.Provider)|$($kept.Type)|$($kept.Location)|model-of-p2|2"
+            foreach ($artifact in @($run.Manifest.artifacts)) {
+                Assert-Equal "$($artifact.role) trust" "untrusted-draft" $artifact.trust
+                Assert-Equal "$($artifact.role) producedBy" $expected ("$($artifact.producedBy.provider)|$($artifact.producedBy.providerType)|$($artifact.producedBy.location)|$($artifact.producedBy.model)|$($artifact.producedBy.step)")
+            }
+            Assert-Equal "artifact roles" "proposal-raw,proposal" ((@($run.Manifest.artifacts) | ForEach-Object { $_.role }) -join ",")
+            $document = [System.IO.File]::ReadAllText((Join-Path $run.RunDir "proposal\proposal.json")) | ConvertFrom-Json
+            Assert-Equal "document trust" "untrusted-draft" $document.trust
+            Assert-Equal "document producedBy" $expected ("$($document.producedBy.provider)|$($document.producedBy.providerType)|$($document.producedBy.location)|$($document.producedBy.model)|$($document.producedBy.step)")
+            Assert-Equal "verification" 0 @($run.Manifest.verification).Count
+        }
+    }
+
+    Test-Escalation "AC-706 specify: the spec artifact of a chain run is untrusted-draft with the kept step's producedBy" {
+        $run = Invoke-MockSpecify -Label "trust-spec" -Behaviour @{ p1 = @{ Status = "error"; Category = "timeout" }; p2 = @{ Output = $goodSpec; ProviderType = "openai-compatible"; Provider = "remote-oa"; Location = "remote" }; "(none)" = @{ Output = $reviewPass } }
+        Assert-Equal "exit" 0 $run.ExitCode
+        $spec = @(@($run.Manifest.artifacts) | Where-Object { $_.role -ceq "spec" })[0]
+        Assert-Equal "spec" "untrusted-draft|remote-oa|openai-compatible|remote|2" ("$($spec.trust)|$($spec.producedBy.provider)|$($spec.producedBy.providerType)|$($spec.producedBy.location)|$($spec.producedBy.step)")
+        $review = @(@($run.Manifest.artifacts) | Where-Object { $_.role -ceq "review" })[0]
+        Assert-Equal "review (no plan: the implicit ollama provider)" "untrusted-draft|ollama|ollama|local|1" ("$($review.trust)|$($review.producedBy.provider)|$($review.producedBy.providerType)|$($review.producedBy.location)|$($review.producedBy.step)")
+    }
+
+    Test-Escalation "AC-706 static: no assignment of trust reads a provider, a location, a model or a step" {
+        $files = @([System.IO.Directory]::GetFiles((Join-Path $scriptsDirectory "lib"), "*.ps1")) + @([System.IO.Directory]::GetFiles($scriptsDirectory, "*.ps1") | Where-Object { -not [System.IO.Path]::GetFileName($_).StartsWith("test-") })
+        $found = 0
+        $bad = @()
+        foreach ($file in $files) {
+            $tokens = $null; $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+            $values = @()
+            foreach ($table in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)) {
+                foreach ($pair in $table.KeyValuePairs) {
+                    if ($pair.Item1 -is [System.Management.Automation.Language.StringConstantExpressionAst] -and [string]$pair.Item1.Value -ceq "trust") { $values += $pair.Item2.Extent.Text }
+                }
+            }
+            foreach ($assignment in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+                if ($assignment.Left.Extent.Text -match '(?i)(\.|\$)trust$') { $values += $assignment.Right.Extent.Text }
+            }
+            foreach ($value in $values) {
+                $found++
+                if ($value -match '(?i)provider|location|model|step|producedBy|remote|local') { $bad += ([System.IO.Path]::GetFileName($file) + ": " + $value) }
+            }
+        }
+        Assert-True "trust assignments found ($found)" ($found -ge 10)
+        Assert-Equal "trust assignments that read a provider, location, model or step" "" ($bad -join " | ")
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-706 and AC-708 with the real propose-change.ps1: an Ollama step whose model is
+    # not installed (load_error), then a remote anthropic step with the opt-in.
+    # -----------------------------------------------------------------------
+
+    Test-Escalation "AC-706/AC-708 real children: local step load_error, then the anthropic step is made with the opt-in; egress[] holds the FR-714 fields and no content" {
+        Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "p1", "chain": ["p1", "cloud"] }')
+        $key = "fake-" + [guid]::NewGuid().ToString("N")
+        [Environment]::SetEnvironmentVariable($script:keyVariable, $key)
+        try {
+            $target = New-SuiteTarget
+            $approve = Invoke-SuiteCli -Command "approve" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Revision = "0"; ApprovedBy = "Owner Test"; RunId = (New-RunId "approve-real") }) -Scripts @{ validator = $script:mockValidator }
+            Assert-Equal "approve" 0 $approve.ExitCode
+            $optInPath = Join-Path $script:appData "ai-harness\remote-optin.json"
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($optInPath))
+            $optIn = [ordered]@{ schemaVersion = 1; targets = @([ordered]@{ root = $target; providers = @("claude-api"); parts = @("template", "project-instructions", "agent-contract", "agent-role", "approved-specification", "repository-context", "task"); approvedBy = "Owner Test"; approvedAtUtc = "2026-12-01T10:00:00Z"; expiresAtUtc = "2099-01-01T00:00:00Z" }) }
+            [System.IO.File]::WriteAllText($optInPath, (ConvertTo-Json -InputObject $optIn -Depth 6), $utf8NoBom)
+            $optInSha = Get-FileSha $optInPath
+
+            $global:EscalationHttp.Requests.Clear()
+            $global:EscalationHttp.Violations = 0
+            $global:EscalationHttp.Tags = @("some-other-model")
+            $answer = [ordered]@{ id = "msg_1"; type = "message"; role = "assistant"; content = @([ordered]@{ type = "text"; text = $fixture["valid-create.md"] }); stop_reason = "end_turn"; usage = [ordered]@{ input_tokens = 120; output_tokens = 40 } }
+            $global:EscalationHttp.Anthropic = ConvertTo-Json -InputObject $answer -Depth 6
+            $stateBefore = Get-TargetState $target
+            $task = "Implement the slug helper of the approved specification."
+            $runId = New-RunId "real"
+            $run = Invoke-SuiteCli -Command "develop" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Task = $task; RunId = $runId })
+            Assert-Equal "exit ($(Get-ErrorLine $run))" 0 $run.ExitCode
+            Assert-Equal "fake violations" 0 $global:EscalationHttp.Violations
+            Assert-Equal "requests" "http://127.0.0.1:9/api/tags,https://api.anthropic.com/v1/messages" (($global:EscalationHttp.Requests.ToArray() | ForEach-Object { $_.Uri }) -join ",")
+
+            $steps = @(Get-Steps $run.Manifest "develop-generate")
+            Assert-Equal "step 1" "p1|ollama|ollama|local|test-model-one|failed|load_error|model_not_installed|False" ("$($steps[0].profile)|$($steps[0].provider)|$($steps[0].providerType)|$($steps[0].location)|$($steps[0].model)|$($steps[0].outcome)|$($steps[0].trigger)|$($steps[0].engineCategory)|$($steps[0].egress)")
+            Assert-Equal "step 2" "cloud|claude-api|anthropic|remote|claude-test-model|succeeded||True" ("$($steps[1].profile)|$($steps[1].provider)|$($steps[1].providerType)|$($steps[1].location)|$($steps[1].model)|$($steps[1].outcome)|$($steps[1].trigger)|$($steps[1].egress)")
+            Assert-Equal "step 2 tokens and cost" "120|40||none|" ("$($steps[1].tokensIn)|$($steps[1].tokensOut)|$($steps[1].costUsd)|$($steps[1].costSource)|$($steps[1].countedUsd)")
+            Assert-Equal "step 1 output" "" ([string]$steps[0].output)
+            Assert-Equal "step 2 output hash is the copied output's" (Get-FileSha (Join-Path $run.RunDir ([string]$steps[1].output.path))) $steps[1].output.sha256
+            Assert-Equal "step 2 output is proposal\raw.md" (Get-FileSha (Join-Path $run.RunDir "proposal\raw.md")) $steps[1].output.sha256
+            Assert-Equal "summary" "True||2|1" ("$($run.Manifest.escalation.enabled)|$($run.Manifest.escalation.disabledBy)|$($run.Manifest.escalation.steps)|$($run.Manifest.escalation.remoteSteps)")
+
+            # FR-714: the egress entry, with literal hashes of what the fake received.
+            Assert-Equal "egress entries" 1 @($run.Manifest.egress).Count
+            $entry = @($run.Manifest.egress)[0]
+            $names = @($entry.PSObject.Properties | ForEach-Object { $_.Name }) -join ","
+            Assert-Equal "egress keys" "stage,attempt,step,provider,providerType,endpointHost,model,sentAtUtc,systemSha256,promptSha256,bytes,parts,contextFiles,optInSha256,notCovered" $names
+            Assert-Equal "egress head" "develop-generate|1|2|claude-api|anthropic|api.anthropic.com|claude-test-model" ("$($entry.stage)|$($entry.attempt)|$($entry.step)|$($entry.provider)|$($entry.providerType)|$($entry.endpointHost)|$($entry.model)")
+            $request = $global:EscalationHttp.Requests.ToArray()[1]
+            $body = $request.BodyText | ConvertFrom-Json
+            $sentPrompt = [string]@($body.messages)[0].content
+            if ($sentPrompt -eq "") { $sentPrompt = [string](@(@($body.messages)[0].content)[0].text) }
+            Assert-Equal "systemSha256 is the hash of the sent system text" (Get-TextSha ([string]$body.system)) $entry.systemSha256
+            Assert-Equal "promptSha256 is the hash of the sent prompt" (Get-TextSha $sentPrompt) $entry.promptSha256
+            Assert-Equal "bytes" ($utf8NoBom.GetByteCount([string]$body.system) + $utf8NoBom.GetByteCount($sentPrompt)) $entry.bytes
+            Assert-Equal "optInSha256" $optInSha $entry.optInSha256
+            Assert-Equal "notCovered (HTTP type)" 0 @($entry.notCovered).Count
+            Assert-Equal "contextFiles (no context in this run)" 0 @($entry.contextFiles).Count
+            Assert-True "parts listed" (@($entry.parts).Count -ge 3)
+            foreach ($part in @($entry.parts)) { Assert-True "part $($part.name) has a hash" ([string]$part.sha256 -match '^[0-9a-f]{64}$') }
+            Assert-True "the task part is listed" (@(@($entry.parts) | Where-Object { $_.name -ceq "task" }).Count -eq 1)
+            Assert-Equal "header names only, the key in x-api-key" "x-api-key,anthropic-version" (@($request.HeaderNames.Split(",") | Where-Object { $_ -ne "" -and $_ -ne "content-type" }) -join ",")
+            $manifestText = [System.IO.File]::ReadAllText((Join-Path $run.RunDir "manifest.json"))
+            Assert-True "no content in the manifest (task text)" (-not $manifestText.Contains($task))
+            Assert-True "no key in the manifest" (-not $manifestText.Contains($key))
+            foreach ($file in [System.IO.Directory]::GetFiles($run.RunDir, "*", [System.IO.SearchOption]::AllDirectories)) {
+                Assert-True "no key in $file" (-not ([System.IO.File]::ReadAllText($file)).Contains($key))
+            }
+
+            # AC-706: trust and producedBy, the target unchanged, no verification.
+            $expected = "claude-api|anthropic|remote|claude-test-model|2"
+            foreach ($artifact in @($run.Manifest.artifacts)) {
+                Assert-Equal "$($artifact.role) trust" "untrusted-draft" $artifact.trust
+                Assert-Equal "$($artifact.role) producedBy" $expected ("$($artifact.producedBy.provider)|$($artifact.producedBy.providerType)|$($artifact.producedBy.location)|$($artifact.producedBy.model)|$($artifact.producedBy.step)")
+            }
+            $document = [System.IO.File]::ReadAllText((Join-Path $run.RunDir "proposal\proposal.json")) | ConvertFrom-Json
+            Assert-Equal "document" "untrusted-draft|$expected" ("$($document.trust)|$($document.producedBy.provider)|$($document.producedBy.providerType)|$($document.producedBy.location)|$($document.producedBy.model)|$($document.producedBy.step)")
+            Assert-Equal "verification" 0 @($run.Manifest.verification).Count
+            Assert-Equal "target unchanged outside .ai-harness" $stateBefore (Get-TargetState $target)
+
+            # FR-709: status -Json and the text line.
+            $status = Invoke-SuiteCli -Command "status" -Options ([ordered]@{ RunId = $runId; Json = $true })
+            $summary = ($status.Lines -join "`n") | ConvertFrom-Json
+            Assert-Equal "status -Json" "True|2|1|1" ("$($summary.escalation.enabled)|$($summary.escalation.steps)|$($summary.escalation.remoteSteps)|$($summary.egress)")
+            Assert-True "status -Json spend key" ($null -ne $summary.PSObject.Properties["spend"])
+            $text = Invoke-SuiteCli -Command "status" -Options ([ordered]@{ RunId = $runId })
+            Assert-True "text line" (@($text.Lines) -ccontains "escalation: 2 steps, 1 remote, n/a USD counted")
+        }
+        finally {
+            [Environment]::SetEnvironmentVariable($script:keyVariable, $savedKeys[$script:keyVariable])
+            $global:EscalationHttp.Anthropic = $null
+            Set-SuiteConfig (Get-SuiteConfigText)
+        }
+    }
+
+    Test-Escalation "AC-708 a remote step without the opt-in entry is not made: egress_not_allowed, exit 2, no request, no egress entry" {
+        Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "cloud" }')
+        [Environment]::SetEnvironmentVariable($script:keyVariable, ("fake-" + [guid]::NewGuid().ToString("N")))
+        try {
+            $optInPath = Join-Path $script:appData "ai-harness\remote-optin.json"
+            if (Test-Path -LiteralPath $optInPath) { Remove-Item -LiteralPath $optInPath -Force }
+            $global:EscalationHttp.Requests.Clear()
+            $run = Invoke-SuiteCli -Command "develop" -Options ([ordered]@{ TargetPath = (Get-ApprovedTarget); Name = "demo"; Task = "Implement."; RunId = (New-RunId "no-optin") })
+            Assert-Equal "exit" 2 $run.ExitCode
+            Assert-Equal "category" "egress_not_allowed" $run.Manifest.error.category
+            Assert-Equal "requests" 0 $global:EscalationHttp.Requests.Count
+            Assert-Equal "egress" 0 @($run.Manifest.egress).Count
+            $steps = @(Get-Steps $run.Manifest "develop-generate")
+            Assert-Equal "one skipped step" "1|skipped|False" ("$($steps.Count)|$($steps[0].outcome)|$($steps[0].egress)")
+            Assert-Equal "remote steps made" 0 $run.Manifest.escalation.remoteSteps
+        }
+        finally {
+            [Environment]::SetEnvironmentVariable($script:keyVariable, $savedKeys[$script:keyVariable])
+            Set-SuiteConfig (Get-SuiteConfigText)
+        }
+    }
+
+    Test-Escalation "AC-708 a legacy script called directly with a remote profile refuses it (egress_not_allowed), no request" {
+        Set-SuiteConfig (Get-SuiteConfigText)
+        [Environment]::SetEnvironmentVariable($script:keyVariable, ("fake-" + [guid]::NewGuid().ToString("N")))
+        try {
+            $global:EscalationHttp.Requests.Clear()
+            $output = Join-Path $tempRoot "legacy-out.md"
+            foreach ($case in @(
+                    @{ Script = "propose-change.ps1"; Arguments = @{ SpecFile = (Join-Path (Get-ApprovedTarget) ".ai-harness\specs\demo.md"); OutputFile = $output; Task = "Implement."; Profile = "cloud" } },
+                    @{ Script = "run-agent.ps1"; Arguments = @{ Agent = "spec"; Task = "Specify."; OutputFile = $output; Profile = "cloud" } })) {
+                $arguments = $case.Arguments
+                $global:LASTEXITCODE = $null
+                $lines = @(& (Join-Path $harnessRoot ("scripts\" + $case.Script)) @arguments 6>&1 | ForEach-Object { [string]$_ })
+                Assert-Equal "$($case.Script) exit" 1 $global:LASTEXITCODE
+                Assert-True "$($case.Script) category line" (@($lines) -ccontains "Category: egress_not_allowed")
+                Assert-True "$($case.Script) no output" (-not (Test-Path -LiteralPath $output))
+            }
+            Assert-Equal "requests" 0 $global:EscalationHttp.Requests.Count
+        }
+        finally { [Environment]::SetEnvironmentVariable($script:keyVariable, $savedKeys[$script:keyVariable]) }
+    }
+
+    Test-Escalation "every manifest of the suite validates against the schema" {
+        $bad = @()
+        foreach ($directory in [System.IO.Directory]::GetDirectories((Join-Path $harnessRoot "runs"))) {
+            $path = Join-Path $directory "manifest.json"
+            if (-not [System.IO.File]::Exists($path)) { continue }
+            $check = Test-HarnessManifest -Manifest ([System.IO.File]::ReadAllText($path) | ConvertFrom-Json)
+            if (-not $check.valid) { $bad += ([System.IO.Path]::GetFileName($directory) + ": " + (@($check.errors) -join ", ")) }
+        }
+        Assert-Equal "invalid manifests" "" ($bad -join " | ")
+    }
+}
+finally {
+    foreach ($variable in @($savedKeys.Keys)) { [Environment]::SetEnvironmentVariable($variable, $savedKeys[$variable]) }
+    Remove-Item -Path Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
+    Remove-Variable -Name EscalationHttp, EscalationMock, EscalationCalls, EscalationValidatorCalls -Scope Global -ErrorAction SilentlyContinue
+    Restore-EngineSuite
+}
+
+Write-EngineSuiteSummary
+if ($script:failed -eq 0 -and $script:passed -gt 0) { exit 0 }
+exit 1

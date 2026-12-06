@@ -48,6 +48,7 @@
 . (Join-Path $PSScriptRoot 'workflow.ps1')
 . (Join-Path $PSScriptRoot 'proposal.ps1')
 . (Join-Path $PSScriptRoot 'application.ps1')
+. (Join-Path $PSScriptRoot 'providers.ps1')
 
 $script:HarnessCliLibDirectory = $PSScriptRoot
 
@@ -1141,6 +1142,14 @@ function Invoke-HarnessCommandStages {
             [ordered]@{ name = $_.name; supported = $_.supported; agent = $_.agent; reason = $_.reason }
         })
     if ($Options.Contains('Json')) {
+        # Phase 7 (FR-716): per agent stage, its chain (the profile names; one name without a
+        # chain). A registry that does not load gives chain null; the exit code stays 0.
+        $registry = $null
+        try { $registry = Get-HarnessCliRegistry -HarnessRoot $Context.HarnessRoot } catch { $registry = $null }
+        foreach ($entry in $entries) {
+            if ($null -eq $entry.agent) { continue }
+            $entry.chain = Get-HarnessCliAgentChain -Registry $registry -Agent ([string]$entry.agent)
+        }
         Write-Output (ConvertTo-HarnessCliJson -Value ([ordered]@{ stages = $entries }))
     }
     else {
@@ -1152,6 +1161,107 @@ function Invoke-HarnessCommandStages {
         }
     }
     $Context.ExitCode = 0
+}
+
+# Phase 7 (FR-716): the chain of an agent: its chain list, else the one resolved profile;
+# $null when the registry did not load or the agent does not resolve.
+function Get-HarnessCliAgentChain {
+    param([AllowNull()]$Registry, [Parameter(Mandatory = $true)][string]$Agent)
+
+    if ($null -eq $Registry) { return $null }
+    $member = $null
+    if ($null -ne $Registry.agents) { $member = $Registry.agents.PSObject.Properties[$Agent] }
+    if ($null -ne $member -and $null -ne $member.Value -and $null -ne $member.Value.PSObject.Properties['chain'] -and $null -ne $member.Value.chain) {
+        return @($member.Value.chain | ForEach-Object { [string]$_ })
+    }
+    try { $execution = Resolve-HarnessExecution -Agent $Agent -Registry $Registry }
+    catch { return $null }
+    if ([string]::IsNullOrEmpty([string]$execution.parametersFrom)) { return @() }
+    return @([string]$execution.parametersFrom)
+}
+
+# Phase 7 (FR-701 item 6, FR-716): the providers of the registry for config and doctor:
+# name, type, location, endpoint, the credential variable's name and whether it is set
+# (never its value); for claude-cli the resolved command and whether it is a .exe (it is
+# not started).
+function Get-HarnessCliProviderList {
+    param([Parameter(Mandatory = $true)]$Registry)
+
+    $list = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -eq $Registry.PSObject.Properties['providers'] -or $null -eq $Registry.providers) { return @() }
+    foreach ($property in $Registry.providers.PSObject.Properties) {
+        $provider = $property.Value
+        $credential = Get-ProviderCredential -Provider $provider
+        $entry = [ordered]@{
+            name               = [string]$provider.name
+            type               = [string]$provider.type
+            location           = [string]$provider.location
+            endpoint           = $(if ($null -ne $provider.PSObject.Properties['endpoint']) { $provider.endpoint } else { $null })
+            credentialVariable = $credential.variable
+            credentialSet      = [bool]$credential.present
+        }
+        if ([string]$provider.type -ceq 'claude-cli') {
+            $commandName = $null
+            if ($null -ne $provider.PSObject.Properties['command']) { $commandName = [string]$provider.command }
+            $resolved = $null
+            if (-not [string]::IsNullOrWhiteSpace($commandName)) {
+                $found = @(Get-Command -Name $commandName -CommandType Application -ErrorAction SilentlyContinue)
+                if ($found.Count -gt 0) { $resolved = [string]$found[0].Source }
+            }
+            $entry.command = $resolved
+            $entry.isExe = ($null -ne $resolved -and $resolved.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase))
+        }
+        $list.Add($entry)
+    }
+    return @($list.ToArray())
+}
+
+# True when the registry names a provider besides the implicit ollama one, or an agent has
+# a chain: config and doctor then show the Phase 7 parts (an Ollama-only config prints
+# what it printed before, NFR-704).
+function Test-HarnessCliPhase7Config {
+    param([Parameter(Mandatory = $true)]$Registry)
+
+    if ($null -ne $Registry.PSObject.Properties['providers'] -and $null -ne $Registry.providers) {
+        if (@($Registry.providers.PSObject.Properties | Where-Object { $_.Name -cne 'ollama' }).Count -gt 0) { return $true }
+    }
+    if ($null -ne $Registry.agents) {
+        foreach ($agent in $Registry.agents.PSObject.Properties) {
+            if ($null -ne $agent.Value -and $null -ne $agent.Value.PSObject.Properties['chain'] -and $null -ne $agent.Value.chain) { return $true }
+        }
+    }
+    return $false
+}
+
+# FR-711: the spend section of the registry with its defaults.
+function Get-HarnessCliSpendLimits {
+    param([Parameter(Mandatory = $true)]$Registry)
+
+    $limits = [ordered]@{ perRunUsd = 2.00; perDayUsd = 10.00; perRunRemoteCalls = 10; perDayRemoteCalls = 40 }
+    if ($null -ne $Registry.PSObject.Properties['spend'] -and $null -ne $Registry.spend) {
+        foreach ($name in @('perRunUsd', 'perDayUsd', 'perRunRemoteCalls', 'perDayRemoteCalls')) {
+            if ($null -ne $Registry.spend.PSObject.Properties[$name] -and $null -ne $Registry.spend.$name) { $limits[$name] = $Registry.spend.$name }
+        }
+    }
+    return $limits
+}
+
+# FR-711 item 5: today's counted remote spend from the ledger (the sum of the settles and
+# of the reserves without a settle), read under the telemetry lock; $null when the ledger
+# cannot be read. Nothing is written (no folder is created).
+function Get-HarnessCliSpendToday {
+    param([Parameter(Mandatory = $true)][string]$HarnessRoot)
+
+    $counted = $null
+    $lock = Enter-HarnessTelemetryLock -LogDir (Join-Path $HarnessRoot 'logs')
+    try {
+        if ($lock.Acquired) {
+            $day = Read-ProviderSpendDay -Path (Get-ProviderSpendLedgerPath -HarnessRoot $HarnessRoot -NowUtc ([datetime]::UtcNow))
+            if ($day.ok) { $counted = [double]$day.countedUsd }
+        }
+    }
+    finally { Exit-HarnessTelemetryLock -State $lock }
+    return $counted
 }
 
 function Invoke-HarnessCommandConfig {
@@ -1189,11 +1299,15 @@ function Invoke-HarnessCommandConfig {
                 reservedOutputTokens = $execution.reservedOutputTokens
                 think                = $execution.think
                 warnings             = @($execution.warnings)
+                chain                = (Get-HarnessCliAgentChain -Registry $registry -Agent $agent)
             })
     }
 
+    # Phase 7 (FR-701 item 6, FR-716): the providers and the spend limits.
+    $providerList = @(Get-HarnessCliProviderList -Registry $registry)
+    $spendLimits = Get-HarnessCliSpendLimits -Registry $registry
     if ($Options.Contains('Json')) {
-        Write-Output (ConvertTo-HarnessCliJson -Value ([ordered]@{ agents = @($records.ToArray()); warnings = @($registry.warnings) }))
+        Write-Output (ConvertTo-HarnessCliJson -Value ([ordered]@{ agents = @($records.ToArray()); warnings = @($registry.warnings); providers = $providerList; spend = $spendLimits }))
     }
     else {
         foreach ($record in $records) {
@@ -1203,8 +1317,39 @@ function Invoke-HarnessCommandConfig {
                 $record.agent, $record.profile, $record.model, $record.modelSource, $record.parametersFrom, $record.contextWindow, $record.timeoutSec, $record.reservedOutputTokens, $record.think, $warningText)
         }
         foreach ($warning in @($registry.warnings)) { Write-Output ('registry warning: ' + $warning) }
+        if (Test-HarnessCliPhase7Config -Registry $registry) {
+            foreach ($record in $records) {
+                if ($null -ne $record.chain) { Write-Output ('chain: ' + $record.agent + ' | ' + (@($record.chain) -join ' -> ')) }
+            }
+            foreach ($provider in $providerList) { Write-Output (Format-HarnessCliProviderLine -Provider $provider) }
+            Write-Output (Format-HarnessCliSpendLimitsLine -Limits $spendLimits)
+        }
     }
     $Context.ExitCode = 0
+}
+
+# One text line per provider (config, doctor): never a credential value.
+function Format-HarnessCliProviderLine {
+    param([Parameter(Mandatory = $true)]$Provider)
+
+    $credentialText = 'no credential variable'
+    if (-not [string]::IsNullOrEmpty([string]$Provider.credentialVariable)) {
+        $credentialText = 'credential ' + [string]$Provider.credentialVariable + ': ' + $(if ($Provider.credentialSet) { 'set' } else { 'not set' })
+    }
+    $line = 'provider: ' + [string]$Provider.name + ' | type: ' + [string]$Provider.type + ' | location: ' + [string]$Provider.location + ' | endpoint: ' + [string]$Provider.endpoint + ' | ' + $credentialText
+    if ([string]$Provider.type -ceq 'claude-cli') {
+        $commandText = 'not found'
+        if ($null -ne $Provider.command) { $commandText = [string]$Provider.command + $(if ($Provider.isExe) { ' (.exe)' } else { ' (not a .exe)' }) }
+        $line = $line + ' | command: ' + $commandText
+    }
+    return (Format-HarnessCliText -Text $line)
+}
+
+function Format-HarnessCliSpendLimitsLine {
+    param([Parameter(Mandatory = $true)]$Limits)
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+    return ('spend: perRunUsd ' + ([double]$Limits.perRunUsd).ToString('0.00####', $invariant) + ' | perDayUsd ' + ([double]$Limits.perDayUsd).ToString('0.00####', $invariant) +
+        ' | perRunRemoteCalls ' + [string]$Limits.perRunRemoteCalls + ' | perDayRemoteCalls ' + [string]$Limits.perDayRemoteCalls)
 }
 
 # ---------------------------------------------------------------------------
@@ -1287,7 +1432,15 @@ function Invoke-HarnessCommandDoctor {
     $modelEntries = New-Object 'System.Collections.Generic.List[object]'
     $installedByModel = @{}
     $tagsReached = $false
+    # Phase 7 (FR-716): only the models of profiles on the implicit ollama provider are
+    # asked of this Ollama server; doctor never calls a remote model.
+    $ollamaModels = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($profileEntry in $registry.profiles.PSObject.Properties) {
+        $profileProvider = Get-HarnessProfileProvider -Registry $registry -Profile $profileEntry.Value
+        if ($null -ne $profileProvider -and [string]$profileProvider.name -ceq 'ollama' -and -not [string]::IsNullOrWhiteSpace([string]$profileEntry.Value.model)) { [void]$ollamaModels.Add([string]$profileEntry.Value.model) }
+    }
     foreach ($model in @(Get-HarnessRegistryModels -Registry $registry)) {
+        if (-not $ollamaModels.Contains($model)) { continue }
         $execution = [pscustomobject]@{ agent = $null; profile = ''; model = $model; modelSource = 'registry'; timeoutSec = $registry.defaults.timeoutSec }
         $check = Test-OllamaModel -Execution $execution -Registry $registry
         if ($null -eq $check.category) { $tagsReached = $true; $installed = $true }
@@ -1313,6 +1466,9 @@ function Invoke-HarnessCommandDoctor {
             $execution = $null
             try { $execution = Resolve-HarnessExecution -Agent $agent -Registry $registry }
             catch { Write-HarnessCliError -Token 'registry_invalid' -Text (Get-HarnessCliTokenText -Message $_.Exception.Message -Token 'registry_invalid'); $Context.ExitCode = 2; return }
+            # -LoadCheck stays ollama-only (FR-716).
+            $loadProvider = Get-HarnessCliProfileProvider -Registry $registry -ProfileName ([string]$execution.parametersFrom)
+            if ($null -ne $loadProvider -and [string]$loadProvider.name -cne 'ollama') { continue }
             $key = ([string]$execution.model).ToLowerInvariant() + '|' + (ConvertTo-Json -InputObject $execution.options -Compress -Depth 10)
             if ($seen.ContainsKey($key)) { $seen[$key].agents += $agent; continue }
             $seen[$key] = @{ execution = $execution; agents = @($agent); order = $seen.Count }
@@ -1339,6 +1495,29 @@ function Invoke-HarnessCommandDoctor {
     $ps = Get-HarnessOllamaPs
     if ($null -ne $ps) { $ps = @($ps) }
 
+    # Phase 7 (FR-716), only for a config with providers or chains: the providers, the
+    # opt-in file (location, parses, entry count; no target named), today's counted remote
+    # spend against perDayUsd, and price_table_stale.
+    $phase7 = Test-HarnessCliPhase7Config -Registry $registry
+    $providerList = @()
+    $optInSummary = $null
+    $spendToday = $null
+    if ($phase7) {
+        $providerList = @(Get-HarnessCliProviderList -Registry $registry)
+        $optInSummary = Get-ProviderOptInSummary -ApplicationDataRoot $null
+        $limits = Get-HarnessCliSpendLimits -Registry $registry
+        $spendToday = [ordered]@{
+            dateUtc    = [datetime]::UtcNow.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+            countedUsd = (Get-HarnessCliSpendToday -HarnessRoot $root)
+            perDayUsd  = [double]$limits.perDayUsd
+        }
+        $priceTable = Read-ProviderPriceTable -HarnessRoot $root
+        if (Test-ProviderPriceTableStale -Table $priceTable -NowUtc ([datetime]::UtcNow)) {
+            $retrievedText = ([datetime]$priceTable.retrieved).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+            $findings.Add([ordered]@{ code = 'price_table_stale'; severity = 'info'; model = $null; message = ('The price table .ai\usage-report.json was retrieved on ' + $retrievedText + ', more than 30 days ago.'); hint = 'Update prices.retrieved and the prices in .ai/usage-report.json.' })
+        }
+    }
+
     $exitCode = 0
     foreach ($finding in $findings) { if ($finding.severity -ceq 'error') { $exitCode = 1 } }
 
@@ -1350,6 +1529,11 @@ function Invoke-HarnessCommandDoctor {
             vramFreeMiB  = $vram
             findings     = @($findings.ToArray())
             exitCode     = $exitCode
+        }
+        if ($phase7) {
+            $report.providers = $providerList
+            $report.optIn = $optInSummary
+            $report.spendToday = $spendToday
         }
         Write-Output (ConvertTo-HarnessCliJson -Value $report)
     }
@@ -1370,6 +1554,17 @@ function Invoke-HarnessCommandDoctor {
         else {
             Write-Output 'ollama ps:'
             foreach ($line in $ps) { Write-Output ('  ' + $line) }
+        }
+        if ($phase7) {
+            foreach ($provider in $providerList) { Write-Output (Format-HarnessCliProviderLine -Provider $provider) }
+            $optInText = 'missing'
+            if ($optInSummary.exists -and $optInSummary.parses) { $optInText = 'parses, ' + [string]$optInSummary.entries + ' entr' + $(if ([int]$optInSummary.entries -eq 1) { 'y' } else { 'ies' }) }
+            elseif ($optInSummary.exists) { $optInText = 'does not parse' }
+            Write-Output (Format-HarnessCliText -Text ('Opt-in file: ' + [string]$optInSummary.path + ': ' + $optInText))
+            $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+            $countedText = 'unreadable'
+            if ($null -ne $spendToday.countedUsd) { $countedText = ([double]$spendToday.countedUsd).ToString('0.00####', $invariant) + ' USD' }
+            Write-Output ('Spend today (' + $spendToday.dateUtc + ' UTC): ' + $countedText + ' of perDayUsd ' + ([double]$spendToday.perDayUsd).ToString('0.00####', $invariant) + ' USD')
         }
         foreach ($finding in $findings) { Write-Output ('Finding (' + $finding.severity + '): ' + $finding.code + ': ' + (Format-HarnessCliText -Text $finding.message)) }
         Write-Output ('Result: ' + $(if ($exitCode -eq 0) { 'OK' } else { 'FAIL' }) + ' (exit ' + [string]$exitCode + ')')
@@ -1694,6 +1889,17 @@ function Initialize-HarnessCliEscalation {
     $Run.StepDocuments = @{}
     $Run.Manifest.escalation = $plan.Summary
     $Run.Manifest.egress = @()
+    # Package C (FR-709, FR-711): the run's spend summary; the children read countedUsd and
+    # remoteSteps before each step.
+    $limits = Get-HarnessCliSpendLimits -Registry $Registry
+    $Run.Manifest.spend = [ordered]@{
+        countedUsd           = 0
+        reportedUsd          = $null
+        remoteSteps          = 0
+        perRunUsd            = [double]$limits.perRunUsd
+        perDayUsd            = [double]$limits.perDayUsd
+        dayCountedUsdAtStart = (Get-HarnessCliSpendToday -HarnessRoot $Run.Root)
+    }
     if ($plan.Warn) {
         $Run.Warnings = @(@($Run.Warnings) + 'escalation_disabled_by_override')
         Write-Host 'WARNING: escalation_disabled_by_override'
@@ -1813,8 +2019,20 @@ function Invoke-HarnessCliStepEvent {
     $httpAttempts = & $read 'httpAttempts'
     if ($null -eq $httpAttempts) { $httpAttempts = 0; if ($null -ne $fields -and $null -ne $fields.engineAttempts) { $httpAttempts = $fields.engineAttempts } }
     $remote = ($location -cne 'local')
+    # Package C (FR-709, FR-711): the cost fields come from the step result's spend.
+    $spendResult = & $read 'spend'
+    $costUsd = $null
+    $costSource = 'none'
     $countedUsd = 0
-    if ($remote) { $countedUsd = $null }
+    if ($remote) { $countedUsd = $null } else { $costUsd = 0 }
+    if ($null -ne $spendResult) {
+        if ($null -ne $spendResult.PSObject.Properties['costUsd']) { $costUsd = $spendResult.costUsd }
+        if ($null -ne $spendResult.PSObject.Properties['costSource'] -and -not [string]::IsNullOrEmpty([string]$spendResult.costSource)) { $costSource = [string]$spendResult.costSource }
+        if ($null -ne $spendResult.PSObject.Properties['countedUsd'] -and $null -ne $spendResult.countedUsd) { $countedUsd = [double]$spendResult.countedUsd }
+    }
+    $resultWarnings = & $read 'warnings'
+    $spendCodes = @(@($resultWarnings) | Where-Object { @('price_table_stale', 'price_tier_not_modeled', 'spend_overrun') -ccontains [string]$_ } | ForEach-Object { [string]$_ })
+    if ($spendCodes.Count -gt 0) { Add-HarnessCliStageWarning -Stage $stage -Codes $spendCodes }
     $step = [ordered]@{
         step           = $number
         profile        = $profileName
@@ -1832,8 +2050,8 @@ function Invoke-HarnessCliStepEvent {
         httpAttempts   = [int]$httpAttempts
         tokensIn       = (& $read 'tokensIn')
         tokensOut      = (& $read 'tokensOut')
-        costUsd        = $null
-        costSource     = 'none'
+        costUsd        = $costUsd
+        costSource     = $costSource
         countedUsd     = $countedUsd
         egress         = $egressMade
         output         = $output
@@ -1841,6 +2059,17 @@ function Invoke-HarnessCliStepEvent {
     $stage.escalation.steps = @(@($stage.escalation.steps) + $step)
     $Run.Manifest.escalation.steps = [int]$Run.Manifest.escalation.steps + 1
     if ($remote -and ([string]$Data.outcome) -cne 'skipped') { $Run.Manifest.escalation.remoteSteps = [int]$Run.Manifest.escalation.remoteSteps + 1 }
+    if ($null -ne $Run.Manifest.spend) {
+        $spendSummary = $Run.Manifest.spend
+        if ($null -ne $countedUsd) { $spendSummary.countedUsd = [double]([decimal]$spendSummary.countedUsd + [decimal]$countedUsd) }
+        if ($null -ne $spendResult -and $null -ne $spendResult.PSObject.Properties['reportedUsd'] -and $null -ne $spendResult.reportedUsd) {
+            $before = [decimal]0
+            if ($null -ne $spendSummary.reportedUsd) { $before = [decimal]$spendSummary.reportedUsd }
+            $spendSummary.reportedUsd = [double]($before + [decimal]$spendResult.reportedUsd)
+        }
+        # The call limits count steps (D-714): a remote step whose first attempt was made.
+        if ($remote -and $null -ne $spendResult -and $null -ne $spendResult.PSObject.Properties['attempts'] -and [int]$spendResult.attempts -gt 0) { $spendSummary.remoteSteps = [int]$spendSummary.remoteSteps + 1 }
+    }
     Save-HarnessCliRun -Run $Run
 }
 
@@ -2375,12 +2604,23 @@ function Complete-HarnessCliWorkflowOutcome {
             if ($null -ne $fields -and $null -ne $fields.errorText) { $message = $fields.errorText }
         }
     }
-    if (([string]$result.outcome) -cne 'needs_input') { $message = $message + (Get-HarnessCliStepsTriedText -Run $Run) }
+    $exitCode = [int]$result.cliExitCode
+    $spendStop = ($category -ceq 'spend_limit_exceeded' -and ([string]$result.outcome) -cne 'needs_input')
+    if ($spendStop) {
+        # FR-711 item 6 (D-710): exit 5; the message is the stop of the last step's result.
+        $exitCode = 5
+        $last = $Run.StepResult
+        if ($null -ne $last -and $null -ne $last.PSObject.Properties['spend'] -and $null -ne $last.spend -and $null -ne $last.spend.stop -and
+            -not [string]::IsNullOrEmpty([string]$last.spend.stop.message)) {
+            $message = [string]$last.spend.stop.message
+        }
+    }
+    elseif (([string]$result.outcome) -cne 'needs_input') { $message = $message + (Get-HarnessCliStepsTriedText -Run $Run) }
     $runError = New-HarnessCliError -Category $category -Message $message -EngineCategory $engine -HttpStatus $http
     if ($null -ne $decider -and ([string]$decider.status) -ceq 'failed') { $decider.error = $runError }
     $status = 'failed'
     if (([string]$result.outcome) -ceq 'needs_input') { $status = 'needs_input' }
-    Complete-HarnessCliSpecifyRun -Run $Run -Status $status -ExitCode ([int]$result.cliExitCode) -RunError $runError
+    Complete-HarnessCliSpecifyRun -Run $Run -Status $status -ExitCode $exitCode -RunError $runError
 }
 
 function Invoke-HarnessCommandSpecify {

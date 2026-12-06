@@ -68,7 +68,8 @@ function Get-SuiteConfigText {
         [string]$SpecAgent = '{ "profile": "p1", "chain": ["p1", "p2"] }',
         [string]$ReviewerAgent = '{ "profile": "p1" }',
         [string]$ReviserAgent = '{ "profile": "p1", "chain": ["p1", "p2"] }',
-        [string]$DeveloperAgent = '{ "profile": "p1", "chain": ["p1", "p2"] }'
+        [string]$DeveloperAgent = '{ "profile": "p1", "chain": ["p1", "p2"] }',
+        [string]$Spend = '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }'
     )
     return @"
 {
@@ -91,7 +92,7 @@ function Get-SuiteConfigText {
     "spec-reviser": $ReviserAgent,
     "developer": $DeveloperAgent
   },
-  "spend": { "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }
+  "spend": $Spend
 }
 "@
 }
@@ -771,7 +772,8 @@ try {
             $steps = @(Get-Steps $run.Manifest "develop-generate")
             Assert-Equal "step 1" "p1|ollama|ollama|local|test-model-one|failed|load_error|model_not_installed|False" ("$($steps[0].profile)|$($steps[0].provider)|$($steps[0].providerType)|$($steps[0].location)|$($steps[0].model)|$($steps[0].outcome)|$($steps[0].trigger)|$($steps[0].engineCategory)|$($steps[0].egress)")
             Assert-Equal "step 2" "cloud|claude-api|anthropic|remote|claude-test-model|succeeded||True" ("$($steps[1].profile)|$($steps[1].provider)|$($steps[1].providerType)|$($steps[1].location)|$($steps[1].model)|$($steps[1].outcome)|$($steps[1].trigger)|$($steps[1].egress)")
-            Assert-Equal "step 2 tokens and cost" "120|40||none|" ("$($steps[1].tokensIn)|$($steps[1].tokensOut)|$($steps[1].costUsd)|$($steps[1].costSource)|$($steps[1].countedUsd)")
+            # Package C (FR-711): 120 x 1 + 40 x 5 USD per million tokens = 0.00032 USD.
+            Assert-Equal "step 2 tokens and cost" "120|40|0.00032|price-table|0.00032" ("$($steps[1].tokensIn)|$($steps[1].tokensOut)|$($steps[1].costUsd)|$($steps[1].costSource)|$($steps[1].countedUsd)")
             Assert-Equal "step 1 output" "" ([string]$steps[0].output)
             Assert-Equal "step 2 output hash is the copied output's" (Get-FileSha (Join-Path $run.RunDir ([string]$steps[1].output.path))) $steps[1].output.sha256
             Assert-Equal "step 2 output is proposal\raw.md" (Get-FileSha (Join-Path $run.RunDir "proposal\raw.md")) $steps[1].output.sha256
@@ -820,8 +822,9 @@ try {
             $summary = ($status.Lines -join "`n") | ConvertFrom-Json
             Assert-Equal "status -Json" "True|2|1|1" ("$($summary.escalation.enabled)|$($summary.escalation.steps)|$($summary.escalation.remoteSteps)|$($summary.egress)")
             Assert-True "status -Json spend key" ($null -ne $summary.PSObject.Properties["spend"])
+            Assert-Equal "status -Json spend" "0.00032||1|1|5" ("$($summary.spend.countedUsd)|$($summary.spend.reportedUsd)|$($summary.spend.remoteSteps)|$($summary.spend.perRunUsd)|$($summary.spend.perDayUsd)")
             $text = Invoke-SuiteCli -Command "status" -Options ([ordered]@{ RunId = $runId })
-            Assert-True "text line" (@($text.Lines) -ccontains "escalation: 2 steps, 1 remote, n/a USD counted")
+            Assert-True "text line" (@($text.Lines) -ccontains "escalation: 2 steps, 1 remote, 0.00032 USD counted")
         }
         finally {
             [Environment]::SetEnvironmentVariable($script:keyVariable, $savedKeys[$script:keyVariable])
@@ -871,6 +874,216 @@ try {
             Assert-Equal "requests" 0 $global:EscalationHttp.Requests.Count
         }
         finally { [Environment]::SetEnvironmentVariable($script:keyVariable, $savedKeys[$script:keyVariable]) }
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-709 and AC-712 (package C) through the CLI with the real propose-change.ps1:
+    # exit 5 and the ERROR line, the day from the ledger, price_missing, the fail-closed
+    # ledger, a stop in the middle of a chain, the run total across steps. Literal prices:
+    # claude-test-model 0 USD input and 5 USD output per million tokens with 8192 reserved
+    # output tokens (0.04096 USD per attempt); oa-test-model 0 and 2 with 4096 (0.008192).
+    # -----------------------------------------------------------------------
+
+    $script:spendModels = '{ "match": "claude-test-model", "input": 0, "output": 5 }, { "match": "oa-test-model", "input": 0, "output": 2 }'
+
+    function Write-SuiteOptIn {
+        param([string]$Target, [string[]]$Providers = @("claude-api", "remote-oa"))
+        $path = Get-ProviderOptInPath -ApplicationDataRoot $null
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($path))
+        $document = [ordered]@{ schemaVersion = 1; targets = @([ordered]@{ root = $Target; providers = @($Providers); parts = @("template", "project-instructions", "agent-contract", "agent-role", "approved-specification", "repository-context", "task"); approvedBy = "Owner Test"; approvedAtUtc = "2026-12-01T10:00:00Z"; expiresAtUtc = "2099-01-01T00:00:00Z" }) }
+        [System.IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $document -Depth 6), $utf8NoBom)
+    }
+
+    function Write-SuiteLedger {
+        param([string[]]$Lines)
+        $folder = Join-Path $harnessRoot "logs\remote-spend"
+        [void][System.IO.Directory]::CreateDirectory($folder)
+        $path = Join-Path $folder ([datetime]::UtcNow.ToString("yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture) + ".jsonl")
+        [System.IO.File]::WriteAllText($path, (($Lines -join "`n") + "`n"), $utf8NoBom)
+    }
+
+    # One develop run with the real children and the spend fixture. -Spend is the config's
+    # spend section; -Anthropic the fake's answer ($null: the fake throws, a provider error).
+    function Invoke-SpendDevelop {
+        param([string]$Label, [string]$Developer = '{ "profile": "cloud" }', [string]$Spend, [string]$Models = $script:spendModels, [switch]$KeepLedger, $Anthropic = "ok")
+        Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent $Developer -Spend $Spend)
+        Set-SuitePriceTable -Models $Models
+        if (-not $KeepLedger) { Clear-SuiteLedger }
+        $target = Get-ApprovedTarget
+        Write-SuiteOptIn -Target $target
+        $global:EscalationHttp.Requests.Clear()
+        $global:EscalationHttp.Tags = @("some-other-model")
+        $global:EscalationHttp.Anthropic = $null
+        if ($Anthropic -ceq "ok") {
+            $answer = [ordered]@{ id = "msg_1"; type = "message"; role = "assistant"; content = @([ordered]@{ type = "text"; text = $fixture["valid-create.md"] }); stop_reason = "end_turn"; usage = [ordered]@{ input_tokens = 120; output_tokens = 40 } }
+            $global:EscalationHttp.Anthropic = ConvertTo-Json -InputObject $answer -Depth 6
+        }
+        return (Invoke-SuiteCli -Command "develop" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Task = "Implement the slug helper."; RunId = (New-RunId $Label) }))
+    }
+
+    function Get-AnthropicRequests {
+        return @($global:EscalationHttp.Requests.ToArray() | Where-Object { $_.Uri -ceq "https://api.anthropic.com/v1/messages" }).Count
+    }
+
+    # The CLI's protocol ERROR line; a stage script's own console line ("ERROR: Agent
+    # execution failed.", an Ollama message) is not one.
+    function Get-ProtocolErrorLine {
+        param($Run)
+        return [string](@($Run.Lines | Where-Object { $_ -cmatch '\AERROR: [a-z_]+: ' }) | Select-Object -First 1)
+    }
+
+    function Assert-SpendStop {
+        param($Run, [string]$Line)
+        Assert-Equal "exit ($(Get-ProtocolErrorLine $Run))" 5 $Run.ExitCode
+        Assert-Equal "ERROR line" $Line (Get-ProtocolErrorLine $Run)
+        Assert-True "MANIFEST: last" ([string]$Run.Lines[-1]).StartsWith("MANIFEST: ", [System.StringComparison]::Ordinal)
+        Assert-Equal "manifest" "failed|5|spend_limit_exceeded" ("$($Run.Manifest.status)|$($Run.Manifest.exitCode)|$($Run.Manifest.error.category)")
+        $check = Test-HarnessManifest -Manifest $Run.Manifest
+        Assert-True "the manifest validates ($(@($check.errors) -join ', '))" $check.valid
+    }
+
+    $savedSpendKeys = @{ $script:keyVariable = [Environment]::GetEnvironmentVariable($script:keyVariable); $script:oaKeyVariable = [Environment]::GetEnvironmentVariable($script:oaKeyVariable) }
+    [Environment]::SetEnvironmentVariable($script:keyVariable, ("fake-" + [guid]::NewGuid().ToString("N")))
+    [Environment]::SetEnvironmentVariable($script:oaKeyVariable, ("fake-" + [guid]::NewGuid().ToString("N")))
+    try {
+        Test-Escalation "AC-709 CLI: an estimate that passes perRunUsd by 0.01 USD is not made: exit 5, the ERROR line names run, MANIFEST last, no request" {
+            $run = Invoke-SpendDevelop -Label "spend-run" -Spend '{ "perRunUsd": 0.03096, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }'
+            Assert-SpendStop $run "ERROR: spend_limit_exceeded: run spend limit 0.03096 USD; counted 0.00 USD; next attempt needs about 0.04096 USD"
+            Assert-Equal "anthropic requests" 0 (Get-AnthropicRequests)
+            $steps = @(Get-Steps $run.Manifest "develop-generate")
+            Assert-Equal "one skipped step" "1|skipped|spend_limit_exceeded|0|none|False" ("$($steps.Count)|$($steps[0].outcome)|$($steps[0].engineCategory)|$($steps[0].countedUsd)|$($steps[0].costSource)|$($steps[0].egress)")
+            Assert-Equal "run spend" "0||0|0.03096|5" ("$($run.Manifest.spend.countedUsd)|$($run.Manifest.spend.reportedUsd)|$($run.Manifest.spend.remoteSteps)|$($run.Manifest.spend.perRunUsd)|$($run.Manifest.spend.perDayUsd)")
+            Assert-Equal "egress" 0 @($run.Manifest.egress).Count
+        }
+
+        Test-Escalation "AC-709 CLI: an attempt exactly at perRunUsd is made: exit 0, the step's cost from the price table, the run spend summary" {
+            $run = Invoke-SpendDevelop -Label "spend-exact" -Spend '{ "perRunUsd": 0.04096, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }'
+            Assert-Equal "exit ($(Get-ErrorLine $run))" 0 $run.ExitCode
+            Assert-Equal "anthropic requests" 1 (Get-AnthropicRequests)
+            $steps = @(Get-Steps $run.Manifest "develop-generate")
+            # 40 output tokens x 5 USD per million.
+            Assert-Equal "step cost" "0.0002|price-table|0.0002" ("$($steps[0].costUsd)|$($steps[0].costSource)|$($steps[0].countedUsd)")
+            Assert-Equal "run spend" "0.0002|1|0" ("$($run.Manifest.spend.countedUsd)|$($run.Manifest.spend.remoteSteps)|$($run.Manifest.spend.dayCountedUsdAtStart)")
+        }
+
+        Test-Escalation "AC-709 CLI: the day from today's ledger: exit 5 naming day; dayCountedUsdAtStart is the ledger's total" {
+            Clear-SuiteLedger
+            Write-SuiteLedger -Lines @('{"kind":"settle","runId":"earlier","stage":"develop-generate","attempt":1,"step":1,"httpAttempt":1,"countedUsd":4.97,"reportedUsd":null,"costSource":"price-table","atUtc":"2026-12-06T00:00:00.000Z"}')
+            $run = Invoke-SpendDevelop -Label "spend-day" -Spend '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }' -KeepLedger
+            Assert-SpendStop $run "ERROR: spend_limit_exceeded: day spend limit 5.00 USD; counted 4.97 USD; next attempt needs about 0.04096 USD"
+            Assert-Equal "dayCountedUsdAtStart" "4.97" "$($run.Manifest.spend.dayCountedUsdAtStart)"
+            Assert-Equal "anthropic requests" 0 (Get-AnthropicRequests)
+            Clear-SuiteLedger
+        }
+
+        Test-Escalation "AC-709 CLI: a remote model without a price: exit 5 with price_missing, no request" {
+            $run = Invoke-SpendDevelop -Label "spend-price" -Spend '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }' -Models '{ "match": "oa-test-model", "input": 0, "output": 2 }'
+            Assert-SpendStop $run "ERROR: spend_limit_exceeded: price_missing: the model claude-test-model has no price in .ai\usage-report.json"
+            Assert-Equal "anthropic requests" 0 (Get-AnthropicRequests)
+        }
+
+        Test-Escalation "AC-709 CLI fail-closed: a ledger folder that cannot be written makes no request and exits 5 (ledger_unwritable)" {
+            Clear-SuiteLedger
+            $folder = Join-Path $harnessRoot "logs\remote-spend"
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $harnessRoot "logs"))
+            [System.IO.File]::WriteAllText($folder, "not a folder", $utf8NoBom)
+            try {
+                $run = Invoke-SpendDevelop -Label "spend-ledger" -Spend '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }' -KeepLedger
+                Assert-Equal "exit" 5 $run.ExitCode
+                Assert-True "ERROR line ($(Get-ProtocolErrorLine $run))" (Get-ProtocolErrorLine $run).StartsWith("ERROR: spend_limit_exceeded: ledger_", [System.StringComparison]::Ordinal)
+                Assert-Equal "anthropic requests" 0 (Get-AnthropicRequests)
+                Assert-Equal "dayCountedUsdAtStart (no ledger file exists, so nothing is counted today)" "0" "$($run.Manifest.spend.dayCountedUsdAtStart)"
+            }
+            finally { Remove-Item -LiteralPath $folder -Force }
+        }
+
+        Test-Escalation "AC-709 CLI: the spend runs out in the middle of a chain: the local step is recorded, the remote step is not made, exit 5" {
+            $run = Invoke-SpendDevelop -Label "spend-chain" -Developer '{ "profile": "p1", "chain": ["p1", "cloud"] }' -Spend '{ "perRunUsd": 0.01, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }'
+            Assert-SpendStop $run "ERROR: spend_limit_exceeded: run spend limit 0.01 USD; counted 0.00 USD; next attempt needs about 0.04096 USD"
+            $steps = @(Get-Steps $run.Manifest "develop-generate")
+            Assert-Equal "steps" "p1:failed:load_error:0|cloud:skipped::0" (($steps | ForEach-Object { "$($_.profile):$($_.outcome):$($_.trigger):$($_.countedUsd)" }) -join "|")
+            Assert-Equal "anthropic requests" 0 (Get-AnthropicRequests)
+        }
+
+        Test-Escalation "AC-709 CLI: the run total crosses steps: a failed anthropic attempt counts at its estimate (0.04096), so the next remote step (0.008192) passes perRunUsd 0.045" {
+            $run = Invoke-SpendDevelop -Label "spend-cross" -Developer '{ "profile": "cloud", "chain": ["cloud", "oa"] }' -Spend '{ "perRunUsd": 0.045, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }' -Anthropic $null
+            Assert-SpendStop $run "ERROR: spend_limit_exceeded: run spend limit 0.045 USD; counted 0.04096 USD; next attempt needs about 0.008192 USD"
+            $steps = @(Get-Steps $run.Manifest "develop-generate")
+            Assert-Equal "steps" "cloud:failed:0.04096:none|oa:skipped:0:none" (($steps | ForEach-Object { "$($_.profile):$($_.outcome):$($_.countedUsd):$($_.costSource)" }) -join "|")
+            Assert-Equal "run spend" "0.04096|1" ("$($run.Manifest.spend.countedUsd)|$($run.Manifest.spend.remoteSteps)")
+            Assert-Equal "anthropic requests" 1 (Get-AnthropicRequests)
+            $global:EscalationHttp.Violations = 0
+        }
+
+        Test-Escalation "AC-712 stages -Json shows chain per agent stage; config -Json and text show providers, chains and spend without a credential value" {
+            Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "p1", "chain": ["p1", "cloud"] }')
+            $key = [Environment]::GetEnvironmentVariable($script:keyVariable)
+            $stagesRun = Invoke-SuiteCli -Command "stages" -Options ([ordered]@{ Json = $true })
+            Assert-Equal "stages exit" 0 $stagesRun.ExitCode
+            $stages = (($stagesRun.Lines -join "`n") | ConvertFrom-Json).stages
+            Assert-Equal "chains" "specify=p1,p2|review=p1|revise=p1,p2|develop=p1,cloud" ((@($stages | Where-Object { $null -ne $_.agent }) | ForEach-Object { "$($_.name)=$(@($_.chain) -join ',')" }) -join "|")
+            Assert-Equal "no chain key without an agent" 0 @($stages | Where-Object { $null -eq $_.agent -and $null -ne $_.PSObject.Properties["chain"] }).Count
+
+            $configRun = Invoke-SuiteCli -Command "config" -Options ([ordered]@{ Json = $true })
+            Assert-Equal "config exit" 0 $configRun.ExitCode
+            $configText = $configRun.Lines -join "`n"
+            Assert-True "no key value in config -Json" (-not $configText.Contains($key))
+            $document = $configText | ConvertFrom-Json
+            Assert-Equal "providers" "ollama:ollama:local,claude-api:anthropic:remote,remote-oa:openai-compatible:remote" ((@($document.providers) | ForEach-Object { "$($_.name):$($_.type):$($_.location)" }) -join ",")
+            $claude = @($document.providers | Where-Object { $_.name -ceq "claude-api" })[0]
+            Assert-Equal "credential name and flag" "$($script:keyVariable)|True|https://api.anthropic.com" ("$($claude.credentialVariable)|$($claude.credentialSet)|$($claude.endpoint)")
+            Assert-Equal "spend" "1|5|4|20" ("$($document.spend.perRunUsd)|$($document.spend.perDayUsd)|$($document.spend.perRunRemoteCalls)|$($document.spend.perDayRemoteCalls)")
+            Assert-Equal "developer chain" "p1,cloud" (@(@($document.agents | Where-Object { $_.agent -ceq "developer" })[0].chain) -join ",")
+
+            $textRun = Invoke-SuiteCli -Command "config" -Options ([ordered]@{})
+            Assert-True "no key value in config" (-not (($textRun.Lines -join "`n").Contains($key)))
+            Assert-True "provider line" (@($textRun.Lines) -ccontains "provider: claude-api | type: anthropic | location: remote | endpoint: https://api.anthropic.com | credential $($script:keyVariable): set")
+            Assert-True "spend line" (@($textRun.Lines) -ccontains "spend: perRunUsd 1.00 | perDayUsd 5.00 | perRunRemoteCalls 4 | perDayRemoteCalls 20")
+            Assert-True "chain line" (@($textRun.Lines) -ccontains "chain: developer | p1 -> cloud")
+        }
+
+        Test-Escalation "AC-712 doctor shows the providers, the opt-in location, whether it parses and its entry count, today's spend and price_table_stale; never a key value, no remote request" {
+            Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "p1", "chain": ["p1", "cloud"] }')
+            $day = [datetime]::UtcNow.Date
+            Set-SuitePriceTable -Retrieved ($day.AddDays(-31).ToString("yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture))
+            Clear-SuiteLedger
+            Write-SuiteLedger -Lines @('{"kind":"settle","runId":"earlier","stage":"develop-generate","attempt":1,"step":1,"httpAttempt":1,"countedUsd":0.25,"reportedUsd":null,"costSource":"price-table","atUtc":"2026-12-06T00:00:00.000Z"}')
+            Write-SuiteOptIn -Target (Get-ApprovedTarget)
+            $key = [Environment]::GetEnvironmentVariable($script:keyVariable)
+            $global:EscalationHttp.Requests.Clear()
+            $global:EscalationHttp.Tags = @("test-model-one", "test-model-two")
+            $savedPath = $env:Path
+            $emptyBin = Join-Path $tempRoot "empty-bin"
+            [void][System.IO.Directory]::CreateDirectory($emptyBin)
+            try {
+                $env:Path = $emptyBin
+                $json = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{ Json = $true })
+                $text = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{})
+            }
+            finally { $env:Path = $savedPath; $global:EscalationHttp.Violations = 0 }
+            Assert-Equal "exit" 0 $json.ExitCode
+            $jsonText = $json.Lines -join "`n"
+            Assert-True "no key value in doctor -Json" (-not $jsonText.Contains($key))
+            Assert-True "no key value in doctor" (-not (($text.Lines -join "`n").Contains($key)))
+            $document = $jsonText | ConvertFrom-Json
+            Assert-Equal "models asked of Ollama (the ollama profiles only)" "test-model-one,test-model-two" ((@($document.models) | ForEach-Object { $_.model }) -join ",")
+            Assert-Equal "providers" "ollama,claude-api,remote-oa" ((@($document.providers) | ForEach-Object { $_.name }) -join ",")
+            Assert-Equal "opt-in" "$(Get-ProviderOptInPath -ApplicationDataRoot $null)|True|True|1" ("$($document.optIn.path)|$($document.optIn.exists)|$($document.optIn.parses)|$($document.optIn.entries)")
+            Assert-Equal "spend today" "0.25|5" ("$($document.spendToday.countedUsd)|$($document.spendToday.perDayUsd)")
+            Assert-Equal "price_table_stale finding" 1 @($document.findings | Where-Object { $_.code -ceq "price_table_stale" }).Count
+            Assert-Equal "no remote request" 0 @($global:EscalationHttp.Requests.ToArray() | Where-Object { -not $_.Uri.StartsWith("http://127.0.0.1:9/", [System.StringComparison]::Ordinal) }).Count
+            Assert-True "text: spend line" (@($text.Lines | Where-Object { $_.StartsWith("Spend today (", [System.StringComparison]::Ordinal) -and $_.EndsWith("UTC): 0.25 USD of perDayUsd 5.00 USD", [System.StringComparison]::Ordinal) }).Count -eq 1)
+            Assert-True "text: opt-in line" (@($text.Lines | Where-Object { $_.StartsWith("Opt-in file: ", [System.StringComparison]::Ordinal) -and $_.EndsWith(": parses, 1 entry", [System.StringComparison]::Ordinal) }).Count -eq 1)
+            Set-SuitePriceTable
+            Clear-SuiteLedger
+        }
+    }
+    finally {
+        foreach ($variable in @($savedSpendKeys.Keys)) { [Environment]::SetEnvironmentVariable($variable, $savedSpendKeys[$variable]) }
+        $global:EscalationHttp.Anthropic = $null
+        Set-SuiteConfig (Get-SuiteConfigText)
+        Set-SuitePriceTable
+        Clear-SuiteLedger
     }
 
     Test-Escalation "every manifest of the suite validates against the schema" {

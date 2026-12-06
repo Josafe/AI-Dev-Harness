@@ -479,7 +479,8 @@ try {
         param(
             [string]$Profile, [object[]]$Answers = @(), $Registry = $null, [object[]]$Parts = (Get-PartList),
             [string]$Target = $script:p7Target, [string]$AppData = $script:p7AppData, [switch]$NoTransport, [switch]$NoTarget,
-            $Execution = $null, [scriptblock]$ResponseCheck = $null, [switch]$Telemetry, [switch]$KeepLedger
+            $Execution = $null, [scriptblock]$ResponseCheck = $null, [switch]$Telemetry, [switch]$KeepLedger,
+            [scriptblock]$Transport = $null, [string]$TelemetryAt = $null
         )
         Reset-ProviderFake -Answers $Answers -Canary $script:canary
         if (-not $KeepLedger -and (Test-Path -LiteralPath $script:ledgerFolder)) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
@@ -490,10 +491,12 @@ try {
             Agent = "developer"; Sleep = $script:ProviderFakeSleep; OnRetry = $script:ProviderFakeOnRetry
             HarnessRoot = $harnessRoot; ApplicationDataRoot = $AppData
         }
-        if (-not $NoTransport) { $arguments.Transport = $script:ProviderFakeTransport }
+        if ($null -ne $Transport) { $arguments.Transport = $Transport }
+        elseif (-not $NoTransport) { $arguments.Transport = $script:ProviderFakeTransport }
         if (-not $NoTarget) { $arguments.TargetRoot = $Target }
         if ($null -ne $ResponseCheck) { $arguments.ResponseCheck = $ResponseCheck }
         if ($Telemetry) { $arguments.TelemetryRoot = $script:p7Logs }
+        if (-not [string]::IsNullOrEmpty($TelemetryAt)) { $arguments.TelemetryRoot = $TelemetryAt }
         return (Invoke-AgentModel @arguments)
     }
 
@@ -922,6 +925,261 @@ try {
         Assert-True "a parent never matches a child" (-not (Test-ProviderRootMatch -Left "C:\t" -Right "C:\t\sub"))
         Assert-True "blank never matches" (-not (Test-ProviderRootMatch -Left "" -Right "C:\t"))
     }
+
+    # -----------------------------------------------------------------------
+    # AC-709 (package C): the spend stop and the ledger, in process. Literal prices: the
+    # remote profile's model gpt-test costs 0 USD input and 10 USD output per million
+    # tokens and reserves 10000 output tokens, so one attempt is estimated at exactly
+    # 0.10 USD. The ledger is the temp harness's logs\remote-spend\<UTC day>.jsonl.
+    # -----------------------------------------------------------------------
+
+    $script:spendModels = '{ "match": "gpt-test", "input": 0, "output": 10 }, { "match": "claude-sonnet-5-5", "input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5 }'
+
+    function Set-PriceTable {
+        param([string]$Models = $script:spendModels, [string]$Retrieved = $script:priceTableToday)
+        [System.IO.File]::WriteAllText($script:priceTablePath, ('{ "prices": { "retrieved": "' + $Retrieved + '", "currency": "USD", "models": [ ' + $Models + ' ] } }'), $utf8NoBom)
+    }
+
+    function Get-SpendRegistry {
+        param([double]$PerRunUsd = 1.0, [double]$PerDayUsd = 5.0, [int]$PerRunCalls = 4, [int]$PerDayCalls = 20, [string]$Model = "gpt-test")
+        return (Get-ProviderRegistry -Edit {
+                param($c)
+                $c.profiles.remote.reservedOutputTokens = 10000
+                $c.profiles.remote.model = $Model
+                $c.spend = [pscustomobject]@{ perRunUsd = $PerRunUsd; perDayUsd = $PerDayUsd; perRunRemoteCalls = $PerRunCalls; perDayRemoteCalls = $PerDayCalls }
+            }.GetNewClosure())
+    }
+
+    function Get-LedgerDayPath {
+        param([int]$DaysAgo = 0)
+        return (Join-Path $script:ledgerFolder ([datetime]::UtcNow.AddDays(-$DaysAgo).ToString("yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture) + ".jsonl"))
+    }
+
+    function Write-LedgerLines {
+        param([string[]]$Lines, [int]$DaysAgo = 0)
+        [void][System.IO.Directory]::CreateDirectory($script:ledgerFolder)
+        [System.IO.File]::WriteAllText((Get-LedgerDayPath -DaysAgo $DaysAgo), (($Lines -join "`n") + "`n"), $utf8NoBom)
+    }
+
+    function Get-LedgerRecords {
+        $path = Get-LedgerDayPath
+        if (-not (Test-Path -LiteralPath $path)) { return @() }
+        return @([System.IO.File]::ReadAllLines($path) | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $_ | ConvertFrom-Json })
+    }
+
+    function New-SettleLine {
+        param([string]$RunId, [int]$Step = 1, [int]$HttpAttempt = 1, [double]$Usd)
+        return ('{"kind":"settle","runId":"' + $RunId + '","stage":"develop-generate","attempt":1,"step":' + $Step + ',"httpAttempt":' + $HttpAttempt + ',"countedUsd":' + $Usd.ToString([System.Globalization.CultureInfo]::InvariantCulture) + ',"reportedUsd":null,"costSource":"price-table","atUtc":"2026-12-06T00:00:00.000Z"}')
+    }
+
+    function New-ReserveLine {
+        param([string]$RunId, [int]$Step = 1, [int]$HttpAttempt = 1, [double]$Usd)
+        return ('{"schemaVersion":1,"kind":"reserve","runId":"' + $RunId + '","stage":"develop-generate","attempt":1,"step":' + $Step + ',"httpAttempt":' + $HttpAttempt + ',"provider":"remote-oa","model":"gpt-test","estimateUsd":' + $Usd.ToString([System.Globalization.CultureInfo]::InvariantCulture) + ',"atUtc":"2026-12-06T00:00:00.000Z"}')
+    }
+
+    Set-PriceTable
+
+    Test-Provider "AC-709 an attempt exactly at perRunUsd is made: one request, one reserve and one settle; countedUsd is the price-table cost" {
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunUsd 0.10) -Answers @(@{ Status = 200; Json = $openAiOk })
+        Assert-Equal "status ($($result.error.detail))" "ok" $result.status
+        Assert-Equal "requests" 1 $script:ProviderFake.Requests.Count
+        $records = @(Get-LedgerRecords)
+        Assert-Equal "ledger kinds" "reserve,settle" (($records | ForEach-Object { $_.kind }) -join ",")
+        Assert-Equal "reserve" "1|1|remote-oa|gpt-test|0.1" ("$($records[0].schemaVersion)|$($records[0].httpAttempt)|$($records[0].provider)|$($records[0].model)|$($records[0].estimateUsd)")
+        Assert-Equal "reserve keys" "schemaVersion,kind,runId,stage,attempt,step,httpAttempt,provider,model,estimateUsd,atUtc" (@($records[0].PSObject.Properties | ForEach-Object { $_.Name }) -join ",")
+        Assert-Equal "settle keys" "kind,runId,stage,attempt,step,httpAttempt,countedUsd,reportedUsd,costSource,atUtc" (@($records[1].PSObject.Properties | ForEach-Object { $_.Name }) -join ",")
+        # 3 completion tokens x 10 USD per million.
+        Assert-Equal "settle" "0.00003|price-table|" ("$($records[1].countedUsd)|$($records[1].costSource)|$($records[1].reportedUsd)")
+        Assert-Equal "meta spend" "3E-05|3E-05|price-table|1|" ("$($result.meta.spend.countedUsd)|$($result.meta.spend.costUsd)|$($result.meta.spend.costSource)|$($result.meta.spend.attempts)|$($result.meta.spend.stop)")
+    }
+
+    Test-Provider "AC-709 an attempt whose estimate passes perRunUsd by 0.01 USD is not made: spend_limit_exceeded naming run, no request, nothing in the ledger" {
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunUsd 0.09) -Answers @(@{ Status = 200; Json = $openAiOk })
+        Assert-Equal "category" "spend_limit_exceeded" $result.error.category
+        Assert-Equal "detail" "run spend limit 0.09 USD; counted 0.00 USD; next attempt needs about 0.10 USD" $result.error.detail
+        Assert-Equal "requests" 0 $script:ProviderFake.Requests.Count
+        Assert-Equal "ledger records" 0 @(Get-LedgerRecords).Count
+        Assert-Equal "model called" "False|0" ("$($result.meta.modelCalled)|$($result.meta.attempts)")
+        Assert-Equal "stop" "run|" ("$($result.meta.spend.stop.kind)|$($result.meta.spend.stop.detail)")
+    }
+
+    Test-Provider "AC-709 the run total includes the run's earlier steps (the step context): 0.95 counted + 0.10 > 1.00 is refused; 4 earlier remote steps reach perRunRemoteCalls 4" {
+        try {
+            $script:ProviderStepSpend = [pscustomobject]@{ Context = [pscustomobject]@{ runId = "ctx-run"; stage = "develop-generate"; attempt = 1; step = 2 }; PriorUsd = [decimal]0.95; PriorSteps = 1 }
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunUsd 1.0) -Answers @(@{ Status = 200; Json = $openAiOk })
+            Assert-Equal "detail" "run spend limit 1.00 USD; counted 0.95 USD; next attempt needs about 0.10 USD" $result.error.detail
+            $script:ProviderStepSpend = [pscustomobject]@{ Context = [pscustomobject]@{ runId = "ctx-run"; stage = "develop-generate"; attempt = 1; step = 2 }; PriorUsd = [decimal]0; PriorSteps = 4 }
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunCalls 4) -Answers @(@{ Status = 200; Json = $openAiOk })
+            Assert-Equal "call limit" "spend_limit_exceeded|run remote call limit 4 steps; counted 4 steps" ("$($result.error.category)|$($result.error.detail)")
+            Assert-Equal "requests" 0 $script:ProviderFake.Requests.Count
+            $script:ProviderStepSpend = [pscustomobject]@{ Context = [pscustomobject]@{ runId = "ctx-run"; stage = "develop-generate"; attempt = 1; step = 2 }; PriorUsd = [decimal]0; PriorSteps = 3 }
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunCalls 4) -Answers @(@{ Status = 200; Json = $openAiOk })
+            Assert-Equal "3 earlier steps: made" "ok" $result.status
+            $reserve = @(Get-LedgerRecords)[0]
+            Assert-Equal "reserve key from the context" "ctx-run|develop-generate|1|2" ("$($reserve.runId)|$($reserve.stage)|$($reserve.attempt)|$($reserve.step)")
+        }
+        finally { $script:ProviderStepSpend = $null }
+    }
+
+    Test-Provider "AC-709 the day: only today's ledger file counts (yesterday's is not read); a settle of 4.95 refuses, 4.90 plus 0.10 is exactly perDayUsd 5.00 and is made" {
+        Write-LedgerLines -DaysAgo 1 -Lines @((New-SettleLine -RunId "yesterday" -Usd 100))
+        Write-LedgerLines -Lines @((New-ReserveLine -RunId "today" -Usd 0.5), (New-SettleLine -RunId "today" -Usd 4.95))
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk }) -KeepLedger
+        Assert-Equal "day stop" "spend_limit_exceeded|day spend limit 5.00 USD; counted 4.95 USD; next attempt needs about 0.10 USD" ("$($result.error.category)|$($result.error.detail)")
+        Assert-Equal "requests" 0 $script:ProviderFake.Requests.Count
+        Write-LedgerLines -Lines @((New-ReserveLine -RunId "today" -Usd 0.5), (New-SettleLine -RunId "today" -Usd 4.9))
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk }) -KeepLedger
+        Assert-Equal "at the day limit, yesterday's 100 USD not counted ($($result.error.detail))" "ok" $result.status
+        Assert-Equal "today's file got the reserve and the settle" 4 @(Get-LedgerRecords).Count
+        if (Test-Path -LiteralPath $script:ledgerFolder) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
+    }
+
+    Test-Provider "AC-709 a reserve without a settle counts at its estimate; with its settle the settle counts" {
+        Write-LedgerLines -Lines @((New-ReserveLine -RunId "crashed" -Usd 4.95))
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk }) -KeepLedger
+        Assert-Equal "unsettled reserve" "day spend limit 5.00 USD; counted 4.95 USD; next attempt needs about 0.10 USD" $result.error.detail
+        Write-LedgerLines -Lines @((New-ReserveLine -RunId "settled" -Usd 4.95), (New-SettleLine -RunId "settled" -Usd 0.01))
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk }) -KeepLedger
+        Assert-Equal "settled reserve ($($result.error.detail))" "ok" $result.status
+        if (Test-Path -LiteralPath $script:ledgerFolder) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
+    }
+
+    Test-Provider "AC-709 the call limits count steps: two steps in today's ledger reach perDayRemoteCalls 2; two HTTP attempts of one step do not; a retried 429 is one step and two amounts" {
+        Write-LedgerLines -Lines @((New-ReserveLine -RunId "a" -Usd 0.01), (New-ReserveLine -RunId "b" -Usd 0.01))
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerDayCalls 2) -Answers @(@{ Status = 200; Json = $openAiOk }) -KeepLedger
+        Assert-Equal "two steps" "spend_limit_exceeded|day remote call limit 2 steps; counted 2 steps" ("$($result.error.category)|$($result.error.detail)")
+        Write-LedgerLines -Lines @((New-ReserveLine -RunId "a" -HttpAttempt 1 -Usd 0.01), (New-ReserveLine -RunId "a" -HttpAttempt 2 -Usd 0.01))
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerDayCalls 2) -Answers @(@{ Status = 200; Json = $openAiOk }) -KeepLedger
+        Assert-Equal "one step with two attempts ($($result.error.detail))" "ok" $result.status
+
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 429; Json = '{}'; Headers = @{ "retry-after" = "0" } }, @{ Status = 200; Json = $openAiOk })
+        Assert-Equal "429 then ok ($($result.error.detail))" "ok|2" ("$($result.status)|$($script:ProviderFake.Requests.Count)")
+        $records = @(Get-LedgerRecords)
+        Assert-Equal "ledger" "reserve:1,settle:1:estimate:0.1,reserve:2,settle:2:price-table:0.00003" (($records | ForEach-Object { if ($_.kind -ceq "reserve") { "reserve:$($_.httpAttempt)" } else { "settle:$($_.httpAttempt):$($_.costSource):$($_.countedUsd)" } }) -join ",")
+        Assert-Equal "one step" 1 @($records | ForEach-Object { "$($_.runId)|$($_.stage)|$($_.attempt)|$($_.step)" } | Select-Object -Unique).Count
+        Assert-Equal "counted twice in USD" "0.10003|2" ("$($result.meta.spend.countedUsd)|$($result.meta.spend.attempts)")
+    }
+
+    Test-Provider "AC-709 a remote model without a price is not called: spend_limit_exceeded, price_missing, no request, no ledger" {
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -Model "gpt-unpriced") -Answers @(@{ Status = 200; Json = $openAiOk })
+        Assert-Equal "category" "spend_limit_exceeded" $result.error.category
+        Assert-Equal "detail" "price_missing: the model gpt-unpriced has no price in .ai\usage-report.json" $result.error.detail
+        Assert-Equal "stop detail" "price_missing" $result.meta.spend.stop.detail
+        Assert-Equal "requests" 0 $script:ProviderFake.Requests.Count
+        Assert-True "no ledger" (-not (Test-Path -LiteralPath $script:ledgerFolder))
+    }
+
+    Test-Provider "AC-709 local steps never stop on spend: limits 0 and no price, the local step is made, cost 0, no ledger" {
+        $registry = Get-SpendRegistry -PerRunUsd 0 -PerDayUsd 0 -PerRunCalls 0 -PerDayCalls 0
+        $result = Invoke-ProviderCall -Profile "local-oa" -Registry $registry -Answers @(@{ Status = 200; Json = $openAiOk })
+        Assert-Equal "status ($($result.error.detail))" "ok" $result.status
+        Assert-Equal "spend" "0|0|none|0" ("$($result.meta.spend.countedUsd)|$($result.meta.spend.costUsd)|$($result.meta.spend.costSource)|$($result.meta.spend.attempts)")
+        Assert-True "no ledger" (-not (Test-Path -LiteralPath $script:ledgerFolder))
+    }
+
+    Test-Provider "AC-709 fail-closed: a ledger folder that cannot be written makes no request (ledger_unwritable)" {
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($script:ledgerFolder))
+        [System.IO.File]::WriteAllText($script:ledgerFolder, "not a folder", $utf8NoBom)
+        try {
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk }) -KeepLedger
+            Assert-Equal "category" "spend_limit_exceeded" $result.error.category
+            Assert-True "detail ($($result.error.detail))" ([string]$result.error.detail).StartsWith("ledger_unwritable:", [System.StringComparison]::Ordinal)
+            Assert-Equal "requests" 0 $script:ProviderFake.Requests.Count
+        }
+        finally { Remove-Item -LiteralPath $script:ledgerFolder -Force }
+    }
+
+    Test-Provider "AC-709 fail-closed: a settle that cannot be written stops the step (spend_limit_exceeded, ledger_unwritable) and the step loop makes no next step; the reservation stays counted" {
+        $breaking = {
+            param([hashtable]$Request)
+            $record = & $script:ProviderFakeTransport -Request $Request
+            Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force
+            [System.IO.File]::WriteAllText($script:ledgerFolder, "not a folder", $utf8NoBom)
+            return $record
+        }
+        try {
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk }) -Transport $breaking
+            Assert-Equal "requests" 1 $script:ProviderFake.Requests.Count
+            Assert-Equal "category" "spend_limit_exceeded" $result.error.category
+            Assert-True "detail ($($result.error.detail))" ([string]$result.error.detail).StartsWith("ledger_unwritable:", [System.StringComparison]::Ordinal)
+            Assert-Equal "no text kept" "" $result.text
+            Assert-Equal "counted at the estimate" "0.1|ledger_unwritable" ("$($result.meta.spend.countedUsd)|$($result.meta.spend.stop.detail)")
+            $decision = Get-HarnessStepDecision -StepResult ([pscustomobject]@{ status = "error"; engineCategory = $result.error.category }) -ExitCode 1 -OutputOk $false -Check $null
+            Assert-Equal "the step loop stops" "skipped|False" ("$($decision.outcome)|$($decision.next)")
+        }
+        finally { if (Test-Path -LiteralPath $script:ledgerFolder) { Remove-Item -LiteralPath $script:ledgerFolder -Force } }
+    }
+
+    Test-Provider "AC-709 with telemetry unwritable and the ledger fine, the limits still hold" {
+        $badTelemetry = Join-Path $tempRoot "p7-telemetry-broken"
+        [void][System.IO.Directory]::CreateDirectory($badTelemetry)
+        [System.IO.File]::WriteAllText((Join-Path $badTelemetry "logs"), "not a folder", $utf8NoBom)
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunUsd 0.09) -Answers @(@{ Status = 200; Json = $openAiOk }) -TelemetryAt $badTelemetry
+        Assert-Equal "refused" "spend_limit_exceeded|0" ("$($result.error.category)|$($script:ProviderFake.Requests.Count)")
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunUsd 0.10) -Answers @(@{ Status = 200; Json = $openAiOk }) -TelemetryAt $badTelemetry
+        Assert-Equal "made ($($result.error.detail))" "ok|1" ("$($result.status)|$($script:ProviderFake.Requests.Count)")
+        Assert-Equal "ledger" "reserve,settle" ((@(Get-LedgerRecords) | ForEach-Object { $_.kind }) -join ",")
+    }
+
+    Test-Provider "AC-709 warnings: price_table_stale with retrieved 31 days before the run date and not with 30; price_tier_not_modeled when modeledUpToTokens is below the estimated input tokens (6)" {
+        try {
+            $day = [datetime]::UtcNow.Date
+            Set-PriceTable -Retrieved ($day.AddDays(-31).ToString("yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture))
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk })
+            Assert-True "31 days: stale ($(@($result.meta.warnings) -join ','))" (@($result.meta.warnings) -ccontains "price_table_stale")
+            Set-PriceTable -Retrieved ($day.AddDays(-30).ToString("yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture))
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk })
+            Assert-True "30 days: not stale" (-not (@($result.meta.warnings) -ccontains "price_table_stale"))
+            Set-PriceTable -Models '{ "match": "gpt-test", "input": 0, "output": 10, "modeledUpToTokens": 5 }'
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk })
+            Assert-True "modeledUpToTokens 5 < 6" (@($result.meta.warnings) -ccontains "price_tier_not_modeled")
+            Set-PriceTable -Models '{ "match": "gpt-test", "input": 0, "output": 10, "modeledUpToTokens": 6 }'
+            $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $openAiOk })
+            Assert-True "modeledUpToTokens 6 = 6" (-not (@($result.meta.warnings) -ccontains "price_tier_not_modeled"))
+        }
+        finally { Set-PriceTable }
+    }
+
+    Test-Provider "AC-709 spend_overrun: a response that costs more than its estimate passes the limit after the settle" {
+        $costly = '{"id":"c2","choices":[{"index":0,"message":{"role":"assistant","content":"LONG"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":20000}}'
+        $result = Invoke-ProviderCall -Profile "remote" -Registry (Get-SpendRegistry -PerRunUsd 0.10) -Answers @(@{ Status = 200; Json = $costly })
+        Assert-Equal "status" "ok" $result.status
+        Assert-Equal "counted" "0.2" "$($result.meta.spend.countedUsd)"
+        Assert-True "spend_overrun" (@($result.meta.warnings) -ccontains "spend_overrun")
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-710 (package C): the telemetry record of each HTTP type: schema_version 3, the
+    # appended fields with literal values, the existing fields in their order; the CSV
+    # row in model-calls.v3.csv only.
+    # -----------------------------------------------------------------------
+
+    Test-Provider "AC-710 telemetry per type: local openai-compatible, remote openai-compatible and anthropic records carry the FR-712 fields with literal values" {
+        if (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs")) { Remove-Item -LiteralPath (Join-Path $script:p7Logs "logs") -Recurse -Force }
+        $rows = @(
+            @{ Profile = "local-oa"; Answer = $openAiOk; Expected = "lmstudio|openai-compatible|local|11|3|||2|0|none||False" },
+            @{ Profile = "remote"; Answer = $openAiOk; Expected = "remote-oa|openai-compatible|remote|11|3|||2|3E-05|price-table||True" },
+            # 12 x 2 + 4 x 10 + 5 x 0.1 + 6 x 2.5 = 79.5 USD per million tokens.
+            @{ Profile = "cloud"; Answer = $anthropicOk; Expected = "claude-api|anthropic|remote|12|4|5|6||7.95E-05|price-table||True" }
+        )
+        foreach ($row in $rows) {
+            $result = Invoke-ProviderCall -Profile $row.Profile -Registry (Get-SpendRegistry) -Answers @(@{ Status = 200; Json = $row.Answer }) -Telemetry
+            Assert-Equal "$($row.Profile) status ($($result.error.detail))" "ok" $result.status
+            $record = @([System.IO.File]::ReadAllLines((Join-Path $script:p7Logs "logs\model-calls.jsonl")) | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $_ | ConvertFrom-Json })[-1]
+            Assert-Equal "$($row.Profile) schema_version" "3" "$($record.schema_version)"
+            Assert-Equal "$($row.Profile) appended fields" $row.Expected ("$($record.provider)|$($record.provider_type)|$($record.location)|$($record.input_tokens)|$($record.output_tokens)|$($record.cache_read_tokens)|$($record.cache_write_tokens)|$($record.reasoning_tokens)|$($record.cost_usd)|$($record.cost_source)|$($record.escalation_step)|$($record.egress)")
+            $names = @($record.PSObject.Properties | ForEach-Object { $_.Name })
+            Assert-Equal "$($row.Profile) the last 13 keys" "warnings,provider,provider_type,location,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_usd,cost_source,escalation_step,egress" (($names | Select-Object -Last 13) -join ",")
+            Assert-Equal "$($row.Profile) the first keys" "timestamp_utc,run_id,agent,model,status" (($names | Select-Object -First 5) -join ",")
+        }
+        Assert-True "v3 CSV" (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs\model-calls.v3.csv"))
+        Assert-Equal "v3 CSV rows" 3 (@([System.IO.File]::ReadAllLines((Join-Path $script:p7Logs "logs\model-calls.v3.csv"))).Count - 1)
+        Assert-True "no v2 CSV" (-not (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs\model-calls.v2.csv")))
+        Assert-True "no v1 CSV" (-not (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs\model-calls.csv")))
+    }
+
+    Set-PriceTable -Models '{ "match": "claude-sonnet-5-5", "input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5 }, { "match": "gpt-test", "input": 1, "output": 4 }'
+    if (Test-Path -LiteralPath $script:ledgerFolder) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
 
     # -----------------------------------------------------------------------
     # NFR-703 / FR-702 static: providers.ps1 runs nothing a provider returns

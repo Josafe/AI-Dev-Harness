@@ -154,6 +154,31 @@ function Get-ProviderOptInPath {
     return (Join-Path (Join-Path $base 'ai-harness') 'remote-optin.json')
 }
 
+# Package C (FR-716): what doctor shows of the opt-in file, without naming a target: its
+# location, whether it exists, whether it parses (schemaVersion 1 and a targets array) and
+# its entry count. The file is read, never written.
+function Get-ProviderOptInSummary {
+    param([AllowNull()][string]$ApplicationDataRoot)
+
+    $path = Get-ProviderOptInPath -ApplicationDataRoot $ApplicationDataRoot
+    $summary = [ordered]@{ path = $path; exists = $false; parses = $false; entries = $null }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return [pscustomobject]$summary }
+    $summary.exists = $true
+    try {
+        $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString([System.IO.File]::ReadAllBytes($path))
+        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+        $document = $text | ConvertFrom-Json
+        if ($document -is [System.Management.Automation.PSCustomObject] -and $null -ne $document.PSObject.Properties['schemaVersion'] -and
+            ($document.schemaVersion -is [int] -or $document.schemaVersion -is [long]) -and $document.schemaVersion -eq 1 -and
+            $null -ne $document.PSObject.Properties['targets'] -and $document.targets -is [System.Array]) {
+            $summary.parses = $true
+            $summary.entries = @($document.targets).Count
+        }
+    }
+    catch { $summary.parses = $false }
+    return [pscustomobject]$summary
+}
+
 # The prompt part names that hold text: every part with more than 0 characters. $null when
 # the parts are unknown (the caller fails closed).
 function Get-ProviderPromptPartNames {

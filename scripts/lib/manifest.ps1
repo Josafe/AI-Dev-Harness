@@ -512,7 +512,14 @@ function Test-HarnessManifestInvariants {
 
     $terminal = (($status -cne 'queued') -and ($status -cne 'running'))
     if ($terminal) {
-        if ($null -eq $exitCode -or [decimal]$exitCode -lt 0 -or [decimal]$exitCode -gt 4) { $Errors.Add('$.exitCode: invariant_terminal_exit_code') }
+        # Phase 7 (FR-711 item 6, D-710): exit 5 only for a failed run whose category is
+        # spend_limit_exceeded; every other run keeps 0 to 4.
+        $spendStop = $false
+        if ($status -ceq 'failed' -and $null -ne $exitCode -and [decimal]$exitCode -eq 5 -and $null -ne $error_) {
+            $stopCategory = $null; [void](Get-HarnessManifestMember -Object $error_ -Name 'category' -Value ([ref]$stopCategory))
+            $spendStop = ([string]$stopCategory -ceq 'spend_limit_exceeded')
+        }
+        if (-not $spendStop -and ($null -eq $exitCode -or [decimal]$exitCode -lt 0 -or [decimal]$exitCode -gt 4)) { $Errors.Add('$.exitCode: invariant_terminal_exit_code') }
         if ($null -eq $endedAt) { $Errors.Add('$.endedAtUtc: invariant_terminal_ended_at') }
     }
     if ($status -ceq 'succeeded') {

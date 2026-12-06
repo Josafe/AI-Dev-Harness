@@ -683,6 +683,11 @@ The owner's words, in reply to the table of recommendations: "Accept all". D-701
   - the registry error codes.
 - **D-719** (package A, Q2 and Q4) the `cli.ps1` category map rows and the `run-manifest.schema.json` enums for the FR-719 names stay in package A. The `PreToolUse` refusal of `remote-optin` keeps its six Bash spellings, and package E re-checks the hook filter's case sensitivity.
 
+2026-12-06, package B open questions; the owner's words: "Ja esta preparat, podem proseguir!" (accepting the two recommendations).
+
+- **D-720** (package B, Q1) the static parameter pins of AC-216, AC-302 and FR-506 (`test-engine-callsites-*.ps1`, `test-harness-workflow.ps1`, `test-propose-change.ps1`) may gain `-ResultFile`, `HarnessRoot` and `TargetRoot`, as implied by FR-708 and FR-713 item 4.
+- **D-721** (package B, Q2) suites may redirect the opt-in base folder by a one-line patch of a temporary copy of `lib\providers.ps1` (asserting exactly one match); the tracked file and FR-713's single opt-in location are unchanged; no test-only parameter is added.
+
 ## Open Questions
 
 None for the owner. Every question of Revision 0 is closed:

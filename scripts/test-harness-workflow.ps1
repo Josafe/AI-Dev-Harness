@@ -407,6 +407,8 @@ Invoke-Case -Name "AC-302 parameters of the eight legacy scripts equal phase2-ca
         $expected = @($fixture.scripts.$scriptName | ForEach-Object { "$($_.name)|$($_.type)|$($_.mandatory.ToString().ToLowerInvariant())" })
         if ($scriptName -eq "specify.ps1") { $expected += "Profile|string|false" }
         if ($scriptName -eq "review-spec.ps1" -or $scriptName -eq "revise-spec.ps1") { $expected += "ContextFile|string|false" }
+        # Phase 7 package B (FR-708, NFR-704): the new optional -ResultFile of the agent scripts.
+        if (@("run-agent.ps1", "review-spec.ps1", "revise-spec.ps1") -contains $scriptName) { $expected += "ResultFile|string|false" }
         $actual = @(Get-ScriptParameterLines -Text ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $scriptName))))
         $problems += @(Compare-Lines -What $scriptName -Actual $actual -Expected $expected)
     }

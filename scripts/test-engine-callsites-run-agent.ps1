@@ -421,7 +421,7 @@ try {
         $callNames = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and [string]$n.GetCommandName() -ceq "Invoke-AgentModel" }, $true))
         Assert-Equal "Invoke-AgentModel calls" 1 $callNames.Count
         $parametersPassed = @($callNames[0].CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] } | ForEach-Object { $_.ParameterName } | Sort-Object)
-        Assert-Equal "parameters passed to Invoke-AgentModel" "Agent,Execution,OnRetry,Parts,Prompt,Registry,System,TelemetryRoot" ($parametersPassed -join ",")
+        Assert-Equal "parameters passed to Invoke-AgentModel" "Agent,Execution,HarnessRoot,OnRetry,Parts,Prompt,Registry,System,TargetRoot,TelemetryRoot" ($parametersPassed -join ",")
     }
     Test-Case "AC-216 the parameter block of run-agent.ps1 equals the baseline list (names, types, mandatory flags, ValidateSet)" {
         $tokens = $null; $errors = $null
@@ -434,7 +434,8 @@ try {
                 "$($_.Name.VariablePath.UserPath):${typeName}:parameter=${mandatory}:other=${validate}:default=$($null -ne $_.DefaultValue)"
             })
         $baseline = @("Agent:string:parameter=0:other=0:default=False", "Task:string:parameter=0:other=0:default=False", "Model:string:parameter=0:other=0:default=False",
-            "OutputFile:string:parameter=0:other=0:default=False", "ContextFile:string:parameter=0:other=0:default=False", "Profile:string:parameter=0:other=0:default=False")
+            "OutputFile:string:parameter=0:other=0:default=False", "ContextFile:string:parameter=0:other=0:default=False", "Profile:string:parameter=0:other=0:default=False",
+            "ResultFile:string:parameter=0:other=0:default=False")
         Assert-Equal "parameters" ($baseline -join "|") ($actual -join "|")
     }
 

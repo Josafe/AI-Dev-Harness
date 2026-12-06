@@ -623,7 +623,7 @@ function Assert-OneRecord {
     Assert-Equal "telemetry status" $Status $record.status
     Assert-Equal "telemetry error_category" $Category $record.error_category
     Assert-Equal "telemetry model_called" $ModelCalled $record.model_called
-    Assert-Equal "telemetry schema_version" 2 $record.schema_version
+    Assert-Equal "telemetry schema_version" 3 $record.schema_version
 }
 
 function Assert-NoRequestNoRecord {

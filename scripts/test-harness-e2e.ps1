@@ -610,7 +610,7 @@ exit ([int]$result.exitCode)
         Assert-True "only a foreign record: telemetry_record_missing" (@($alone.warnings) -ccontains "telemetry_record_missing")
     }
 
-    Test-Case "AC-310 a JSONL with a leading BOM is read; the first line of model-calls.csv is the frozen 31-column header" {
+    Test-Case "AC-310 a JSONL with a leading BOM is read; the first line of model-calls.v3.csv is the 43-column header (31 frozen columns, then the 12 FR-712 columns)" {
         if (Test-Path -LiteralPath $harnessLogs) { Remove-Item -LiteralPath $harnessLogs -Recurse -Force }
         $run = Invoke-Specify -Scenario "reviewer=pass" -Telemetry @{ runner1 = @(@{ callId = "after-bom" }) }
         Assert-Protocol $run 0
@@ -620,8 +620,10 @@ exit ([int]$result.exitCode)
         $columns = @("timestamp_utc", "run_id", "agent", "model", "status", "started_at_utc", "duration_ms", "total_duration_ns",
             "load_duration_ns", "prompt_eval_count", "prompt_eval_duration_ns", "eval_count", "eval_duration_ns", "error",
             "schema_version", "call_id", "profile", "model_source", "transport", "model_called", "attempts", "error_category",
-            "http_status", "done_reason", "thinking_chars", "think_sent", "timeout_sec", "context_window", "prompt_chars", "est_prompt_tokens", "warnings")
-        $header = @([System.IO.File]::ReadAllLines((Join-Path $harnessLogs "model-calls.csv")))[0].TrimStart([char]0xFEFF)
+            "http_status", "done_reason", "thinking_chars", "think_sent", "timeout_sec", "context_window", "prompt_chars", "est_prompt_tokens", "warnings",
+            "provider", "provider_type", "location", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+            "reasoning_tokens", "cost_usd", "cost_source", "escalation_step", "egress")
+        $header = @([System.IO.File]::ReadAllLines((Join-Path $harnessLogs "model-calls.v3.csv")))[0].TrimStart([char]0xFEFF)
         Assert-Equal "CSV header" ('"' + ($columns -join '","') + '"') $header
     }
 
@@ -918,7 +920,7 @@ exit ([int]$result.exitCode)
             if ($file.FullName -ceq (Join-Path $runPath "inputs\task.md")) { continue }
             Assert-True "no marker in $($file.Name)" (-not [System.IO.File]::ReadAllText($file.FullName).Contains($marker))
         }
-        foreach ($log in @("model-calls.jsonl", "model-calls.csv")) {
+        foreach ($log in @("model-calls.jsonl", "model-calls.v3.csv")) {
             $path = Join-Path $harnessLogs $log
             Assert-True "$log exists" (Test-Path -LiteralPath $path)
             Assert-True "no marker in $log" (-not [System.IO.File]::ReadAllText($path).Contains($marker))

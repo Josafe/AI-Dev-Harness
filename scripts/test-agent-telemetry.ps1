@@ -374,7 +374,7 @@ function Invoke-Case {
         $telemetry = @([System.IO.File]::ReadAllLines($jsonl) | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $_ | ConvertFrom-Json })
     }
     $csvHeader = $null
-    $csv = Join-Path $harnessLogs "model-calls.csv"
+    $csv = Join-Path $harnessLogs "model-calls.v3.csv"
     if (Test-Path -LiteralPath $csv -PathType Leaf) {
         $csvHeader = @([System.IO.File]::ReadAllLines($csv))[0]
     }
@@ -491,7 +491,7 @@ try {
     $referenceRoot = Join-Path $tempRoot "csv-reference"
     Write-HarnessModelTelemetry -Root $referenceRoot -Agent "reference" -Model "reference" `
         -StartedAt ([datetime]::UtcNow) -Status "success"
-    $referenceHeader = @([System.IO.File]::ReadAllLines((Join-Path $referenceRoot "logs\model-calls.csv")))[0]
+    $referenceHeader = @([System.IO.File]::ReadAllLines((Join-Path $referenceRoot "logs\model-calls.v3.csv")))[0]
 
     # AC-012: a successful reviewer call is logged.
     $run = Invoke-Case -Name "ac012-reviewer-success" -Agent "reviewer" -EvalCount 10
@@ -502,7 +502,7 @@ try {
     $problems += @(Get-TelemetryProblems $run "spec-reviewer" "success")
     if ($run.Telemetry.Count -eq 1 -and [string]$run.Telemetry[0].eval_count -cne "10") { $problems += "telemetry eval_count: expected 10, got $($run.Telemetry[0].eval_count)" }
     if ($run.CsvHeader -cne $referenceHeader) { $problems += "CSV header differs from the current Write-HarnessModelTelemetry header" }
-    if (@($referenceHeader -split ",").Count -ne 31) { $problems += "reference CSV header does not have 31 columns" }
+    if (@($referenceHeader -split ",").Count -ne 43) { $problems += "reference CSV header does not have 43 columns" }
     if (@(Get-GenerateCalls $run).Count -ne 1) { $problems += "expected one /api/generate call" }
     Write-Result -Name "AC-012 successful reviewer call writes one success record" -Problems $problems -Run $run
     Write-PromptHashes $run "spec-reviewer"

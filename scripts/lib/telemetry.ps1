@@ -38,7 +38,8 @@
 
 # The provider and the escalation step of the calls of one step (FR-712): a hashtable
 # { Provider, ProviderType, Location, EscalationStep } that Initialize-AgentStep
-# (lib\providers.ps1) sets in the child script; $null outside a step.
+# (lib\providers.ps1) sets in the child script, plus CostUsd and CostSource that the
+# spend meter of a remote Ollama server adds after its settle; $null outside a step.
 $script:HarnessTelemetryCallContext = $null
 
 # ---------------------------------------------------------------------------
@@ -329,9 +330,9 @@ function Write-HarnessModelTelemetry {
         if ($providerTypeValue -ceq 'ollama' -and $null -eq $inputValue) { $inputValue = $Response.prompt_eval_count }
         if ($providerTypeValue -ceq 'ollama' -and $null -eq $outputValue) { $outputValue = $Response.eval_count }
         $costValue = $CostUsd
+        if ($null -eq $costValue -and $null -ne $context -and $null -ne $context['CostUsd']) { $costValue = [double]$context['CostUsd'] }
         if ($null -eq $costValue -and $locationValue -ceq 'local') { $costValue = 0 }
-        $costSourceValue = $CostSource
-        if ($costSourceValue.Length -eq 0) { $costSourceValue = 'none' }
+        $costSourceValue = & $fromContext $CostSource 'CostSource' 'none'
         $stepValue = $EscalationStep
         if ($null -eq $stepValue -and $null -ne $context -and $null -ne $context['EscalationStep']) { $stepValue = [long]$context['EscalationStep'] }
         $egressValue = $Egress

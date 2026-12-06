@@ -96,6 +96,23 @@ function Get-SuiteConfigText {
 "@
 }
 
+# Package C (FR-711): the price table of the temp harness (literal prices in USD per
+# million tokens). -Retrieved defaults to today's UTC date, so no price_table_stale.
+function Set-SuitePriceTable {
+    param([string]$Retrieved = ([datetime]::UtcNow.ToString("yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture)), [string]$Models = $null)
+    if ([string]::IsNullOrEmpty($Models)) {
+        $Models = '{ "match": "claude-test-model", "input": 1, "output": 5, "cache_read": 0.1, "cache_write_5m": 1.25 }, { "match": "oa-test-model", "input": 0.5, "output": 2 }'
+    }
+    $path = Join-Path $harnessRoot ".ai\usage-report.json"
+    [System.IO.File]::WriteAllText($path, ('{ "prices": { "retrieved": "' + $Retrieved + '", "currency": "USD", "models": [ ' + $Models + ' ] } }'), $utf8NoBom)
+}
+
+# The spend ledger folder of the temp harness, emptied.
+function Clear-SuiteLedger {
+    $folder = Join-Path $harnessRoot "logs\remote-spend"
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+}
+
 function Set-SuiteConfig {
     param([string]$Text)
     [System.IO.File]::WriteAllText($harnessConfig, $Text, $utf8NoBom)
@@ -351,6 +368,7 @@ try {
 
     . (Join-Path $harnessRoot "scripts\lib\cli.ps1")
     Set-SuiteConfig (Get-SuiteConfigText)
+    Set-SuitePriceTable
 
     $fixture = @{}
     foreach ($name in @("valid-create.md", "sections-missing.md", "nonascii-path.md", "open-questions.md", "valid-replace.md")) { $fixture[$name] = Read-Utf8 (Join-Path $proposalFixtures $name) }

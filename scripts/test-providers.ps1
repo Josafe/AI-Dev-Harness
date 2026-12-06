@@ -430,6 +430,13 @@ try {
     $script:p7Logs = Join-Path $tempRoot "p7-telemetry"
     foreach ($folder in @($script:p7AppData, $script:p7Target, $script:p7TargetTwo, $script:p7Logs)) { [void][System.IO.Directory]::CreateDirectory($folder) }
     $script:optInPath = Join-Path $script:p7AppData "ai-harness\remote-optin.json"
+    # Package C (FR-711): the price table of the temp harness, literal prices in USD per
+    # million tokens, retrieved today (so no price_table_stale); each call starts with an
+    # empty spend ledger unless -KeepLedger.
+    $script:priceTablePath = Join-Path $harnessRoot ".ai\usage-report.json"
+    $script:priceTableToday = [datetime]::UtcNow.ToString("yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture)
+    [System.IO.File]::WriteAllText($script:priceTablePath, ('{ "prices": { "retrieved": "' + $script:priceTableToday + '", "currency": "USD", "models": [ { "match": "claude-sonnet-5-5", "input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5 }, { "match": "gpt-test", "input": 1, "output": 4 } ] } }'), $utf8NoBom)
+    $script:ledgerFolder = Join-Path $harnessRoot "logs\remote-spend"
     $allParts = @("template", "project-instructions", "agent-contract", "agent-role", "approved-specification", "repository-context", "task")
 
     function Write-OptIn {
@@ -472,9 +479,10 @@ try {
         param(
             [string]$Profile, [object[]]$Answers = @(), $Registry = $null, [object[]]$Parts = (Get-PartList),
             [string]$Target = $script:p7Target, [string]$AppData = $script:p7AppData, [switch]$NoTransport, [switch]$NoTarget,
-            $Execution = $null, [scriptblock]$ResponseCheck = $null, [switch]$Telemetry
+            $Execution = $null, [scriptblock]$ResponseCheck = $null, [switch]$Telemetry, [switch]$KeepLedger
         )
         Reset-ProviderFake -Answers $Answers -Canary $script:canary
+        if (-not $KeepLedger -and (Test-Path -LiteralPath $script:ledgerFolder)) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
         if ($null -eq $Registry) { $Registry = Get-ProviderRegistry }
         if ($null -eq $Execution) { $Execution = Resolve-HarnessExecution -Agent "developer" -Registry $Registry -Profile $Profile }
         $arguments = @{

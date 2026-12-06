@@ -19,12 +19,28 @@
 # call_id is a new GUID unless -CallId is given (the engine passes its own, so that
 # meta.callId equals call_id); it is never the run id. run_id is AI_HARNESS_RUN_ID or a GUID.
 #
-# Files: JSONL always gets the new keys. CSV: no logs\model-calls.csv -> create it
-# with the version 2 header; its first line equals the version 2 header (a leading
-# BOM ignored) -> append; any other header -> leave the file untouched and use
-# logs\model-calls.v2.csv the same way (create, append when the header matches, or
-# skip the CSV row when that file has another header). A telemetry failure never
-# fails a call: it is a warning.
+# Phase 7 package C (FR-712): schema_version 3. Appended after warnings, in this order:
+# provider, provider_type, location, input_tokens, output_tokens, cache_read_tokens,
+# cache_write_tokens, reasoning_tokens, cost_usd, cost_source, escalation_step, egress.
+# Every v2 field keeps its name, order and value. Not given: provider, provider_type and
+# location come from the call context of the step ($script:HarnessTelemetryCallContext), else
+# ollama / ollama / local; for an ollama provider input_tokens and output_tokens are
+# prompt_eval_count and eval_count; cost_usd is 0 for a local call and null otherwise;
+# cost_source none; escalation_step the step of the context or null; egress true only
+# for a remote call that was made. A number not known is null. No credential and no
+# header value is ever a field (FR-706).
+#
+# Files: JSONL always gets the new keys. CSV (FR-712, F-16): v3 rows go only to
+# logs\model-calls.v3.csv: created with the version 3 header when missing, appended when
+# its first line equals that header (a leading BOM ignored), else the row is skipped
+# with a warning. logs\model-calls.csv (v1) and logs\model-calls.v2.csv (v2) are never
+# written again. A telemetry failure never fails a call: it is a warning.
+
+# The provider and the escalation step of the calls of one step (FR-712): a hashtable
+# { Provider, ProviderType, Location, EscalationStep } that Initialize-AgentStep
+# (lib\providers.ps1) sets in the child script, plus CostUsd and CostSource that the
+# spend meter of a remote Ollama server adds after its settle; $null outside a step.
+$script:HarnessTelemetryCallContext = $null
 
 # ---------------------------------------------------------------------------
 # Phase 3 A1 (FR-311 c, FR-307 reader, D-308): one named mutex around the whole file
@@ -247,7 +263,19 @@ function Write-HarnessModelTelemetry {
         [Nullable[long]]$EstPromptTokens = $null,
         [string[]]$Warnings = @(),
         [string]$CallId = "",
-        [int]$LockWaitMs = 10000
+        [int]$LockWaitMs = 10000,
+        [string]$Provider = "",
+        [string]$ProviderType = "",
+        [string]$Location = "",
+        [Nullable[long]]$InputTokens = $null,
+        [Nullable[long]]$OutputTokens = $null,
+        [Nullable[long]]$CacheReadTokens = $null,
+        [Nullable[long]]$CacheWriteTokens = $null,
+        [Nullable[long]]$ReasoningTokens = $null,
+        [Nullable[double]]$CostUsd = $null,
+        [string]$CostSource = "",
+        [Nullable[long]]$EscalationStep = $null,
+        [Nullable[bool]]$Egress = $null
     )
 
     try {
@@ -286,6 +314,30 @@ function Write-HarnessModelTelemetry {
             $DoneReason = [string]$Response.done_reason
         }
 
+        # FR-712: the appended fields, from the parameters, then the step's call context.
+        $context = $script:HarnessTelemetryCallContext
+        $fromContext = {
+            param([string]$Given, [string]$Name, [string]$Default)
+            if ($Given.Length -gt 0) { return $Given }
+            if ($null -ne $context -and -not [string]::IsNullOrEmpty([string]$context[$Name])) { return [string]$context[$Name] }
+            return $Default
+        }
+        $providerValue = & $fromContext $Provider 'Provider' 'ollama'
+        $providerTypeValue = & $fromContext $ProviderType 'ProviderType' 'ollama'
+        $locationValue = & $fromContext $Location 'Location' 'local'
+        $inputValue = $InputTokens
+        $outputValue = $OutputTokens
+        if ($providerTypeValue -ceq 'ollama' -and $null -eq $inputValue) { $inputValue = $Response.prompt_eval_count }
+        if ($providerTypeValue -ceq 'ollama' -and $null -eq $outputValue) { $outputValue = $Response.eval_count }
+        $costValue = $CostUsd
+        if ($null -eq $costValue -and $null -ne $context -and $null -ne $context['CostUsd']) { $costValue = [double]$context['CostUsd'] }
+        if ($null -eq $costValue -and $locationValue -ceq 'local') { $costValue = 0 }
+        $costSourceValue = & $fromContext $CostSource 'CostSource' 'none'
+        $stepValue = $EscalationStep
+        if ($null -eq $stepValue -and $null -ne $context -and $null -ne $context['EscalationStep']) { $stepValue = [long]$context['EscalationStep'] }
+        $egressValue = $Egress
+        if ($null -eq $egressValue) { $egressValue = ($locationValue -ceq 'remote' -and $ModelCalled) }
+
         $record = [pscustomobject][ordered]@{
             timestamp_utc           = $endedAt.ToString("o")
             run_id                  = $runId
@@ -301,7 +353,7 @@ function Write-HarnessModelTelemetry {
             eval_count              = $Response.eval_count
             eval_duration_ns        = $Response.eval_duration
             error                   = $errorText
-            schema_version          = 2
+            schema_version          = 3
             call_id                 = $(if ([string]::IsNullOrWhiteSpace($CallId)) { [guid]::NewGuid().ToString() } else { $CallId })
             profile                 = $Profile
             model_source            = $ModelSource
@@ -318,21 +370,36 @@ function Write-HarnessModelTelemetry {
             prompt_chars            = $(if ($null -eq $PromptChars) { "" } else { [long]$PromptChars })
             est_prompt_tokens       = $(if ($null -eq $EstPromptTokens) { "" } else { [long]$EstPromptTokens })
             warnings                = (@($Warnings | Where-Object { $_ -ne $null -and "$_".Length -gt 0 }) -join ";")
+            provider                = $providerValue
+            provider_type           = $providerTypeValue
+            location                = $locationValue
+            input_tokens            = $inputValue
+            output_tokens           = $outputValue
+            cache_read_tokens       = $CacheReadTokens
+            cache_write_tokens      = $CacheWriteTokens
+            reasoning_tokens        = $ReasoningTokens
+            cost_usd                = $costValue
+            cost_source             = $costSourceValue
+            escalation_step         = $stepValue
+            egress                  = [bool]$egressValue
         }
 
         $jsonlPath = Join-Path $logDir "model-calls.jsonl"
-        $csvPath = Join-Path $logDir "model-calls.csv"
-        $csvV2Path = Join-Path $logDir "model-calls.v2.csv"
+        $csvV3Path = Join-Path $logDir "model-calls.v3.csv"
 
         # CSV copy: booleans as true/false (ConvertTo-Csv would write True/False).
         $csvFields = [ordered]@{}
         foreach ($property in $record.PSObject.Properties) {
             $value = $property.Value
             if ($value -is [bool]) { $value = $value.ToString().ToLowerInvariant() }
+            # D-725: a cost in fixed decimal notation with the invariant culture (0.00003), never 3E-05.
+            elseif ($property.Name -ceq 'cost_usd' -and ($value -is [double] -or $value -is [single] -or $value -is [decimal])) {
+                $value = ([decimal]$value).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            }
             $csvFields[$property.Name] = $value
         }
         $csvLines = @(([pscustomobject]$csvFields) | ConvertTo-Csv -NoTypeInformation)
-        $v2Header = [string]$csvLines[0]
+        $v3Header = [string]$csvLines[0]
 
         # First line of an existing CSV, a leading BOM ignored. Shared read (FileShare
         # ReadWrite), so a program that holds the file open for writing does not block it.
@@ -371,20 +438,14 @@ function Write-HarnessModelTelemetry {
             while ($true) {
                 try {
                     $target = $null
-                    if (-not (Test-Path -LiteralPath $csvPath)) {
-                        $target = $csvPath
+                    if (-not (Test-Path -LiteralPath $csvV3Path)) {
+                        $target = $csvV3Path
                     }
-                    elseif ((& $readHeader $csvPath) -ceq $v2Header) {
-                        $target = $csvPath
-                    }
-                    elseif (-not (Test-Path -LiteralPath $csvV2Path)) {
-                        $target = $csvV2Path
-                    }
-                    elseif ((& $readHeader $csvV2Path) -ceq $v2Header) {
-                        $target = $csvV2Path
+                    elseif ((& $readHeader $csvV3Path) -ceq $v3Header) {
+                        $target = $csvV3Path
                     }
                     else {
-                        Write-Warning "Telemetry CSV row skipped: neither model-calls.csv nor model-calls.v2.csv has the version 2 header."
+                        Write-Warning "Telemetry CSV row skipped: model-calls.v3.csv does not have the version 3 header."
                     }
 
                     if ($null -ne $target) {

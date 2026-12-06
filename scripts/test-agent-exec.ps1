@@ -749,7 +749,7 @@ try {
         Assert-True "no content in the result" (($result | ConvertTo-Json -Depth 6).IndexOf("SECRETTHOUGHT", [System.StringComparison]::Ordinal) -lt 0)
         $logText = [System.IO.File]::ReadAllText((Join-Path $caseRoot "logs\model-calls.jsonl"))
         Assert-True "no content in the JSONL" ($logText.IndexOf("SECRETTHOUGHT", [System.StringComparison]::Ordinal) -lt 0)
-        $csvText = [System.IO.File]::ReadAllText((Join-Path $caseRoot "logs\model-calls.csv"))
+        $csvText = [System.IO.File]::ReadAllText((Join-Path $caseRoot "logs\model-calls.v3.csv"))
         Assert-True "no content in the CSV" ($csvText.IndexOf("SECRETTHOUGHT", [System.StringComparison]::Ordinal) -lt 0)
     }
 
@@ -1300,7 +1300,7 @@ try {
         $record = @(Read-Records $caseRoot)[0]
         Assert-Equal "success http_status is empty" "" $record.http_status
         Assert-True "http_status is an empty string, not 200" ($record.http_status -is [string])
-        $csv = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv"))
+        $csv = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv"))
         Assert-Equal "csv http_status" "" $csv[0].http_status
         $script:httpStub = $null
         $script:rest.Handler = $null
@@ -1528,7 +1528,7 @@ try {
         Assert-Equal "http_status" "" $record.http_status
         Assert-Equal "timeout_sec" 44 $record.timeout_sec
         Assert-Equal "think_sent" "" $record.think_sent
-        Assert-Equal "schema_version" 2 $record.schema_version
+        Assert-Equal "schema_version" 3 $record.schema_version
     }
 
     Test-Case "FR-215 a failure of /api/tags returns its real category (timeout, unreachable, 5xx, 4xx, reset) and writes one model_called false record carrying it" {
@@ -1731,7 +1731,7 @@ try {
         $records = @(Read-Records $caseRoot)
         Assert-Equal "lines" 1 $records.Count
         $r = $records[0]
-        Assert-Equal "schema_version" 2 $r.schema_version
+        Assert-Equal "schema_version" 3 $r.schema_version
         Assert-Equal "agent" "a-alpha" $r.agent
         Assert-Equal "model" "m-alpha" $r.model
         Assert-Equal "status" "success" $r.status
@@ -1759,7 +1759,7 @@ try {
         Assert-Equal "meta.estPromptTokens" 2 $result.meta.estPromptTokens
         Assert-True "meta.callId is a GUID" ([guid]::TryParse([string]$result.meta.callId, [ref][guid]::Empty))
         Assert-Equal "meta.callId equals the JSONL call_id (D1)" $result.meta.callId $r.call_id
-        Assert-Equal "meta.callId equals the CSV call_id (D1)" $result.meta.callId (@(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")))[0].call_id
+        Assert-Equal "meta.callId equals the CSV call_id (D1)" $result.meta.callId (@(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv")))[0].call_id
     }
 
     Test-Case "AC-214 each outcome writes exactly one line with its literal category, attempts, model_called, status and error column" {
@@ -1788,7 +1788,7 @@ try {
             Assert-Equal "$($case.N): http_status" $case.Http $records[0].http_status
             Assert-Equal "$($case.N): model_called" $case.Called $records[0].model_called
             Assert-Equal "$($case.N): result status agrees" $(if ($case.Status -ceq "success") { "ok" } else { "error" }) $result.status
-            $csv = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv"))
+            $csv = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv"))
             Assert-Equal "$($case.N): csv rows" 1 $csv.Count
             Assert-Equal "$($case.N): meta.callId equals the JSONL call_id" $result.meta.callId $records[0].call_id
             Assert-Equal "$($case.N): meta.callId equals the CSV call_id" $result.meta.callId $csv[0].call_id
@@ -1854,7 +1854,7 @@ try {
             Assert-True "the result carries no sentinel" (($result | ConvertTo-Json -Depth 6).IndexOf("SENTINEL", [System.StringComparison]::Ordinal) -lt 0)
         }
         $jsonl = [System.IO.File]::ReadAllText((Join-Path $caseRoot "logs\model-calls.jsonl"))
-        $csv = [System.IO.File]::ReadAllText((Join-Path $caseRoot "logs\model-calls.csv"))
+        $csv = [System.IO.File]::ReadAllText((Join-Path $caseRoot "logs\model-calls.v3.csv"))
         Assert-True "no sentinel in the JSONL" ($jsonl.IndexOf("SENTINEL", [System.StringComparison]::Ordinal) -lt 0)
         Assert-True "no sentinel in the CSV" ($csv.IndexOf("SENTINEL", [System.StringComparison]::Ordinal) -lt 0)
         Assert-Equal "lines" 3 (@(Read-Records $caseRoot)).Count

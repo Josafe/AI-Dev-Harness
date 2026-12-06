@@ -154,6 +154,31 @@ function Get-ProviderOptInPath {
     return (Join-Path (Join-Path $base 'ai-harness') 'remote-optin.json')
 }
 
+# Package C (FR-716): what doctor shows of the opt-in file, without naming a target: its
+# location, whether it exists, whether it parses (schemaVersion 1 and a targets array) and
+# its entry count. The file is read, never written.
+function Get-ProviderOptInSummary {
+    param([AllowNull()][string]$ApplicationDataRoot)
+
+    $path = Get-ProviderOptInPath -ApplicationDataRoot $ApplicationDataRoot
+    $summary = [ordered]@{ path = $path; exists = $false; parses = $false; entries = $null }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return [pscustomobject]$summary }
+    $summary.exists = $true
+    try {
+        $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString([System.IO.File]::ReadAllBytes($path))
+        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+        $document = $text | ConvertFrom-Json
+        if ($document -is [System.Management.Automation.PSCustomObject] -and $null -ne $document.PSObject.Properties['schemaVersion'] -and
+            ($document.schemaVersion -is [int] -or $document.schemaVersion -is [long]) -and $document.schemaVersion -eq 1 -and
+            $null -ne $document.PSObject.Properties['targets'] -and $document.targets -is [System.Array]) {
+            $summary.parses = $true
+            $summary.entries = @($document.targets).Count
+        }
+    }
+    catch { $summary.parses = $false }
+    return [pscustomobject]$summary
+}
+
 # The prompt part names that hold text: every part with more than 0 characters. $null when
 # the parts are unknown (the caller fails closed).
 function Get-ProviderPromptPartNames {
@@ -594,6 +619,449 @@ function Get-ProviderErrorClassification {
 }
 
 # ---------------------------------------------------------------------------
+# Package C: spend limits and the spend ledger (FR-711)
+# ---------------------------------------------------------------------------
+# Only steps on a remote provider count (D-714). Before each HTTP attempt a reserve record
+# is written and flushed under the telemetry lock, and only then is the attempt made;
+# after it a settle record. The ledger is one append-only file per UTC day,
+# logs\remote-spend\<yyyy-MM-dd>.jsonl, read only for the current UTC date; telemetry is
+# never read for spend. Fail-closed: a ledger that cannot be written (or read) stops the
+# run with spend_limit_exceeded. Amounts are [decimal], so a total exactly at a limit is
+# not over it.
+
+# The step of the CLI (set by Initialize-AgentStep): { Context, PriorUsd, PriorSteps }, or
+# $null for a call outside a step (a direct call, a legacy script without -ResultFile).
+$script:ProviderStepSpend = $null
+
+# A USD amount for a message: at least two decimals, at most six, invariant culture.
+function Format-ProviderUsd {
+    param([Parameter(Mandatory = $true)][decimal]$Value)
+    return $Value.ToString('0.00####', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# The owner's price table (D-715): <harness>\.ai\usage-report.json, read only. Returns
+# { models (array), retrieved ([datetime] or $null) }; a file that is missing or does not
+# parse gives no models, so every remote model is price_missing.
+function Read-ProviderPriceTable {
+    param([AllowNull()][string]$HarnessRoot)
+
+    $table = [pscustomobject]@{ models = @(); retrieved = $null }
+    if ([string]::IsNullOrWhiteSpace($HarnessRoot)) { return $table }
+    $path = Join-Path $HarnessRoot '.ai\usage-report.json'
+    if (-not [System.IO.File]::Exists($path)) { return $table }
+    $parsed = $null
+    try { $parsed = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding($false))).TrimStart([char]0xFEFF) | ConvertFrom-Json }
+    catch { return $table }
+    if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['prices'] -or $null -eq $parsed.prices) { return $table }
+    $prices = $parsed.prices
+    if ($null -ne $prices.PSObject.Properties['models'] -and $null -ne $prices.models) {
+        $table.models = @($prices.models | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['match'] -and $_.match -is [string] })
+    }
+    if ($null -ne $prices.PSObject.Properties['retrieved'] -and $prices.retrieved -is [string]) {
+        $day = [datetime]::MinValue
+        if ([datetime]::TryParseExact([string]$prices.retrieved, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$day)) {
+            $table.retrieved = $day.Date
+        }
+    }
+    return $table
+}
+
+# The price entry of a model, with the usage report's rule (Find-PriceEntry of
+# scripts\usage-report.ps1): an exact ordinal match first, then the longest prefix that
+# ends in '*'. $null when none.
+function Find-ProviderPrice {
+    param([Parameter(Mandatory = $true)]$Table, [AllowNull()][string]$Model)
+
+    if ([string]::IsNullOrEmpty($Model)) { return $null }
+    foreach ($entry in @($Table.models)) {
+        if ([string]$entry.match -ceq $Model) { return $entry }
+    }
+    $best = $null
+    foreach ($entry in @($Table.models)) {
+        $match = [string]$entry.match
+        if ($match.EndsWith('*', [System.StringComparison]::Ordinal)) {
+            $prefix = $match.Substring(0, $match.Length - 1)
+            if ($Model.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
+                if ($null -eq $best -or $prefix.Length -gt (([string]$best.match).Length - 1)) { $best = $entry }
+            }
+        }
+    }
+    return $best
+}
+
+# A price field of an entry in USD per million tokens, or $null when absent or not a number.
+function Get-ProviderPriceRate {
+    param([AllowNull()]$Entry, [Parameter(Mandatory = $true)][string]$Name)
+
+    if ($null -eq $Entry -or $null -eq $Entry.PSObject.Properties[$Name]) { return $null }
+    $value = $Entry.$Name
+    if ($value -is [int] -or $value -is [long] -or $value -is [double] -or $value -is [decimal]) { return [decimal]$value }
+    return $null
+}
+
+# True when prices.retrieved is more than 30 days before the run's UTC date (D-715).
+function Test-ProviderPriceTableStale {
+    param([Parameter(Mandatory = $true)]$Table, [Parameter(Mandatory = $true)][datetime]$NowUtc)
+
+    if ($null -eq $Table.retrieved) { return $false }
+    return (($NowUtc.ToUniversalTime().Date - [datetime]$Table.retrieved).TotalDays -gt 30)
+}
+
+# The ledger file of a UTC day.
+function Get-ProviderSpendLedgerPath {
+    param([Parameter(Mandatory = $true)][string]$HarnessRoot, [Parameter(Mandatory = $true)][datetime]$NowUtc)
+    return (Join-Path (Join-Path $HarnessRoot 'logs\remote-spend') ($NowUtc.ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) + '.jsonl'))
+}
+
+# A number of a ledger record as [decimal], or $null.
+function ConvertTo-ProviderSpendAmount {
+    param([AllowNull()]$Value)
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) { return [decimal]$Value }
+    return $null
+}
+
+# Today's ledger (the caller holds the telemetry lock). Returns { ok; countedUsd;
+# steps (the distinct run, stage, attempt and step keys of today's reserves) }. A missing
+# file is an empty day; a file that cannot be read, or a line that is not a ledger
+# record, gives ok $false (fail-closed). Only the file of the given UTC date is read.
+function Read-ProviderSpendDay {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $day = [pscustomobject]@{ ok = $true; countedUsd = [decimal]0; steps = (New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)) }
+    if ([System.IO.Directory]::Exists($Path)) { $day.ok = $false; return $day }
+    if (-not [System.IO.File]::Exists($Path)) { return $day }
+    $lines = $null
+    try {
+        $stream = New-Object System.IO.FileStream -ArgumentList $Path, ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::Read), ([System.IO.FileShare]::ReadWrite)
+        try {
+            $reader = New-Object System.IO.StreamReader -ArgumentList $stream, (New-Object System.Text.UTF8Encoding($false)), $true
+            try { $lines = $reader.ReadToEnd() -split "`n" } finally { $reader.Dispose() }
+        }
+        finally { $stream.Dispose() }
+    }
+    catch { $day.ok = $false; return $day }
+
+    $reserves = New-Object 'System.Collections.Generic.Dictionary[string,decimal]' ([System.StringComparer]::Ordinal)
+    $settled = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $counted = [decimal]0
+    foreach ($raw in $lines) {
+        $line = $raw.Trim().TrimStart([char]0xFEFF)
+        if ($line.Length -eq 0) { continue }
+        $record = $null
+        try { $record = $line | ConvertFrom-Json } catch { $day.ok = $false; return $day }
+        if ($null -eq $record -or $null -eq $record.PSObject.Properties['kind']) { $day.ok = $false; return $day }
+        $stepKey = [string]$record.runId + [char]0 + [string]$record.stage + [char]0 + [string]$record.attempt + [char]0 + [string]$record.step
+        $attemptKey = $stepKey + [char]0 + [string]$record.httpAttempt
+        if ([string]$record.kind -ceq 'reserve') {
+            $estimate = ConvertTo-ProviderSpendAmount $record.estimateUsd
+            if ($null -eq $estimate) { $day.ok = $false; return $day }
+            $reserves[$attemptKey] = $estimate
+            [void]$day.steps.Add($stepKey)
+        }
+        elseif ([string]$record.kind -ceq 'settle') {
+            $amount = ConvertTo-ProviderSpendAmount $record.countedUsd
+            if ($null -eq $amount) { $day.ok = $false; return $day }
+            $counted += $amount
+            [void]$settled.Add($attemptKey)
+        }
+        else { $day.ok = $false; return $day }
+    }
+    # A reserve without a settle counts at its estimate.
+    foreach ($key in $reserves.Keys) {
+        if (-not $settled.Contains($key)) { $counted += $reserves[$key] }
+    }
+    $day.countedUsd = $counted
+    return $day
+}
+
+# Appends one ledger record and flushes it to disk (the caller holds the telemetry lock).
+# Returns $true when written; never throws.
+function Add-ProviderSpendRecord {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Record)
+
+    try {
+        $directory = [System.IO.Path]::GetDirectoryName($Path)
+        if (-not [System.IO.Directory]::Exists($directory)) { [void][System.IO.Directory]::CreateDirectory($directory) }
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-Json -InputObject $Record -Compress -Depth 4) + "`n")
+        $stream = New-Object System.IO.FileStream -ArgumentList $Path, ([System.IO.FileMode]::Append), ([System.IO.FileAccess]::Write), ([System.IO.FileShare]::Read)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        }
+        finally { $stream.Dispose() }
+        return $true
+    }
+    catch { return $false }
+}
+
+# The spend meter of one step (or one direct call). Inactive for a local provider. For a
+# remote one: the price, the estimate of one attempt, the limits, the run's spend before
+# this step, and the warnings price_table_stale and price_tier_not_modeled. A model
+# without a price sets Stop (price_missing) and no attempt is made.
+function New-ProviderSpendMeter {
+    param(
+        [Parameter(Mandatory = $true)]$Registry,
+        [Parameter(Mandatory = $true)]$Provider,
+        [Parameter(Mandatory = $true)]$Execution,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$System,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Prompt,
+        [AllowNull()][string]$HarnessRoot,
+        [AllowNull()]$NowUtc = $null,
+        [AllowNull()][string]$CallId = $null
+    )
+
+    $now = [datetime]::UtcNow
+    if ($null -ne $NowUtc) { $now = ([datetime]$NowUtc).ToUniversalTime() }
+    $meter = [pscustomobject]@{
+        Active       = ([string]$Provider.location -cne 'local')
+        HarnessRoot  = $HarnessRoot
+        NowUtc       = $now
+        RunId        = $null
+        Stage        = $null
+        Attempt      = $null
+        Step         = $null
+        Provider     = [string]$Provider.name
+        Model        = [string]$Execution.model
+        Price        = $null
+        EstimateUsd  = [decimal]0
+        PerRunUsd    = [decimal]2.00
+        PerDayUsd    = [decimal]10.00
+        PerRunCalls  = 10
+        PerDayCalls  = 40
+        PriorUsd     = [decimal]0
+        PriorSteps   = 0
+        Attempts     = 0
+        CountedUsd   = [decimal]0
+        ReportedUsd  = $null
+        CostUsd      = $null
+        CostSource   = 'none'
+        Warnings     = (New-Object 'System.Collections.Generic.List[string]')
+        Stop         = $null
+        LedgerBroken = $false
+    }
+    if (-not $meter.Active) { return $meter }
+
+    if ($null -ne $Registry.PSObject.Properties['spend'] -and $null -ne $Registry.spend) {
+        $spend = $Registry.spend
+        if ($null -ne $spend.PSObject.Properties['perRunUsd'] -and $null -ne $spend.perRunUsd) { $meter.PerRunUsd = [decimal]$spend.perRunUsd }
+        if ($null -ne $spend.PSObject.Properties['perDayUsd'] -and $null -ne $spend.perDayUsd) { $meter.PerDayUsd = [decimal]$spend.perDayUsd }
+        if ($null -ne $spend.PSObject.Properties['perRunRemoteCalls'] -and $null -ne $spend.perRunRemoteCalls) { $meter.PerRunCalls = [int]$spend.perRunRemoteCalls }
+        if ($null -ne $spend.PSObject.Properties['perDayRemoteCalls'] -and $null -ne $spend.perDayRemoteCalls) { $meter.PerDayCalls = [int]$spend.perDayRemoteCalls }
+    }
+    $stepSpend = $script:ProviderStepSpend
+    if ($null -ne $stepSpend -and $null -ne $stepSpend.Context) {
+        $meter.RunId = [string]$stepSpend.Context.runId
+        $meter.Stage = [string]$stepSpend.Context.stage
+        $meter.Attempt = [int]$stepSpend.Context.attempt
+        $meter.Step = [int]$stepSpend.Context.step
+        $meter.PriorUsd = [decimal]$stepSpend.PriorUsd
+        $meter.PriorSteps = [int]$stepSpend.PriorSteps
+    }
+    if ([string]::IsNullOrEmpty($meter.RunId)) {
+        $meter.RunId = [string]$env:AI_HARNESS_RUN_ID
+        if ([string]::IsNullOrEmpty($meter.RunId)) { $meter.RunId = $CallId }
+    }
+
+    $table = Read-ProviderPriceTable -HarnessRoot $HarnessRoot
+    if (Test-ProviderPriceTableStale -Table $table -NowUtc $now) { $meter.Warnings.Add('price_table_stale') }
+    $meter.Price = Find-ProviderPrice -Table $table -Model $meter.Model
+    $inputRate = Get-ProviderPriceRate -Entry $meter.Price -Name 'input'
+    $outputRate = Get-ProviderPriceRate -Entry $meter.Price -Name 'output'
+    if ($null -eq $meter.Price -or $null -eq $inputRate -or $null -eq $outputRate) {
+        $meter.Price = $null
+        $meter.Stop = [pscustomobject][ordered]@{ kind = $null; detail = 'price_missing'; message = ('price_missing: the model ' + $meter.Model + ' has no price in .ai\usage-report.json') }
+        return $meter
+    }
+
+    # The estimate of one attempt (FR-711 item 4): the estimated input tokens (XR-03, with
+    # the profile's charsPerToken) x input + reservedOutputTokens x output.
+    $chars = $Registry.defaults.charsPerToken
+    $profileMember = $null
+    if ($null -ne $Execution.PSObject.Properties['parametersFrom'] -and -not [string]::IsNullOrWhiteSpace([string]$Execution.parametersFrom)) { $profileMember = $Registry.profiles.PSObject.Properties[[string]$Execution.parametersFrom] }
+    if ($null -ne $profileMember -and $null -ne $profileMember.Value.PSObject.Properties['charsPerToken'] -and $null -ne $profileMember.Value.charsPerToken) { $chars = $profileMember.Value.charsPerToken }
+    $estTokens = [math]::Ceiling([decimal]($System.Length + $Prompt.Length) / [decimal]$chars)
+    $reserved = [decimal]0
+    if ($null -ne $Execution.PSObject.Properties['reservedOutputTokens'] -and $null -ne $Execution.reservedOutputTokens) { $reserved = [decimal]$Execution.reservedOutputTokens }
+    $meter.EstimateUsd = ($estTokens * $inputRate + $reserved * $outputRate) / [decimal]1000000
+    if ($null -ne $meter.Price.PSObject.Properties['modeledUpToTokens'] -and $null -ne $meter.Price.modeledUpToTokens) {
+        $modeled = ConvertTo-ProviderSpendAmount $meter.Price.modeledUpToTokens
+        if ($null -ne $modeled -and $estTokens -gt $modeled) { $meter.Warnings.Add('price_tier_not_modeled') }
+    }
+    return $meter
+}
+
+# The check and the reserve record before one HTTP attempt (FR-711 items 4 and 5).
+# Returns $true when the attempt may be made; else sets Meter.Stop. Under the telemetry
+# lock: today's ledger is read, the limits are checked, the reserve is written.
+# -CheckOnly: the check of the next attempt without a reserve (no attempt follows it).
+function Request-ProviderSpendAttempt {
+    param([Parameter(Mandatory = $true)]$Meter, [switch]$CheckOnly)
+
+    if (-not $Meter.Active) { return $true }
+    if ($null -ne $Meter.Stop) { return $false }
+    $httpAttempt = $Meter.Attempts + 1
+    $unwritable = {
+        $Meter.LedgerBroken = $true
+        $Meter.Stop = [pscustomobject][ordered]@{ kind = $null; detail = 'ledger_unwritable'; message = 'ledger_unwritable: the spend ledger logs\remote-spend cannot be written; no remote attempt is made' }
+    }
+    if ([string]::IsNullOrWhiteSpace($Meter.HarnessRoot)) { & $unwritable; return $false }
+    $path = Get-ProviderSpendLedgerPath -HarnessRoot $Meter.HarnessRoot -NowUtc $Meter.NowUtc
+    $lock = Enter-HarnessTelemetryLock -LogDir (Join-Path $Meter.HarnessRoot 'logs')
+    try {
+        if (-not $lock.Acquired) { & $unwritable; return $false }
+        $day = Read-ProviderSpendDay -Path $path
+        if (-not $day.ok) {
+            $Meter.LedgerBroken = $true
+            $Meter.Stop = [pscustomobject][ordered]@{ kind = $null; detail = 'ledger_unreadable'; message = ('ledger_unreadable: the spend ledger ' + [System.IO.Path]::GetFileName($path) + ' cannot be read; no remote attempt is made') }
+            return $false
+        }
+        $runTotal = $Meter.PriorUsd + $Meter.CountedUsd
+        $estimate = $Meter.EstimateUsd
+        $stop = $null
+        if ($runTotal + $estimate -gt $Meter.PerRunUsd) {
+            $stop = [pscustomobject][ordered]@{ kind = 'run'; detail = $null; message = ('run spend limit ' + (Format-ProviderUsd $Meter.PerRunUsd) + ' USD; counted ' + (Format-ProviderUsd $runTotal) + ' USD; next attempt needs about ' + (Format-ProviderUsd $estimate) + ' USD') }
+        }
+        elseif ($day.countedUsd + $estimate -gt $Meter.PerDayUsd) {
+            $stop = [pscustomobject][ordered]@{ kind = 'day'; detail = $null; message = ('day spend limit ' + (Format-ProviderUsd $Meter.PerDayUsd) + ' USD; counted ' + (Format-ProviderUsd $day.countedUsd) + ' USD; next attempt needs about ' + (Format-ProviderUsd $estimate) + ' USD') }
+        }
+        elseif ($httpAttempt -eq 1) {
+            # The call limits count steps (D-714): the first attempt of a step only.
+            $ownKey = [string]$Meter.RunId + [char]0 + [string]$Meter.Stage + [char]0 + [string]$Meter.Attempt + [char]0 + [string]$Meter.Step
+            $daySteps = $day.steps.Count
+            if ($day.steps.Contains($ownKey)) { $daySteps-- }
+            if ($Meter.PriorSteps + 1 -gt $Meter.PerRunCalls) {
+                $stop = [pscustomobject][ordered]@{ kind = 'run'; detail = $null; message = ('run remote call limit ' + $Meter.PerRunCalls + ' steps; counted ' + $Meter.PriorSteps + ' steps') }
+            }
+            elseif ($daySteps + 1 -gt $Meter.PerDayCalls) {
+                $stop = [pscustomobject][ordered]@{ kind = 'day'; detail = $null; message = ('day remote call limit ' + $Meter.PerDayCalls + ' steps; counted ' + $daySteps + ' steps') }
+            }
+        }
+        if ($null -ne $stop) { $Meter.Stop = $stop; return $false }
+        if ($CheckOnly) { return $true }
+
+        $reserve = [ordered]@{
+            schemaVersion = 1
+            kind          = 'reserve'
+            runId         = $Meter.RunId
+            stage         = $Meter.Stage
+            attempt       = $Meter.Attempt
+            step          = $Meter.Step
+            httpAttempt   = $httpAttempt
+            provider      = $Meter.Provider
+            model         = $Meter.Model
+            estimateUsd   = $estimate
+            atUtc         = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+        if (-not (Add-ProviderSpendRecord -Path $path -Record $reserve)) { & $unwritable; return $false }
+        $Meter.Attempts = $httpAttempt
+        return $true
+    }
+    finally { Exit-HarnessTelemetryLock -State $lock }
+}
+
+# The settle record after one HTTP attempt (FR-711 item 5). -Usage: the token counts of
+# the response ({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }) or
+# $null; -ReportedUsd: a provider-reported cost or $null. countedUsd is the reported cost,
+# else tokens x prices, else the estimate. A settle that cannot be written keeps the
+# reservation counted and stops the run (ledger_unwritable). Adds spend_overrun when a
+# total now passes a limit (FR-711 item 7).
+function Complete-ProviderSpendAttempt {
+    param([Parameter(Mandatory = $true)]$Meter, [AllowNull()]$Usage = $null, [AllowNull()]$ReportedUsd = $null)
+
+    if (-not $Meter.Active -or $Meter.Attempts -lt 1) { return }
+    $counted = $Meter.EstimateUsd
+    $source = 'estimate'
+    $reported = ConvertTo-ProviderSpendAmount $ReportedUsd
+    if ($null -ne $reported) {
+        $counted = $reported
+        $source = 'provider-reported'
+        if ($null -eq $Meter.ReportedUsd) { $Meter.ReportedUsd = [decimal]0 }
+        $Meter.ReportedUsd += $reported
+    }
+    elseif ($null -ne $Usage -and ($null -ne $Usage.inputTokens -or $null -ne $Usage.outputTokens)) {
+        $inputRate = Get-ProviderPriceRate -Entry $Meter.Price -Name 'input'
+        $outputRate = Get-ProviderPriceRate -Entry $Meter.Price -Name 'output'
+        $readRate = Get-ProviderPriceRate -Entry $Meter.Price -Name 'cache_read'
+        if ($null -eq $readRate) { $readRate = $inputRate }
+        $writeRate = Get-ProviderPriceRate -Entry $Meter.Price -Name 'cache_write_5m'
+        if ($null -eq $writeRate) { $writeRate = $inputRate }
+        $tokens = {
+            param($Value)
+            if ($null -eq $Value) { return [decimal]0 }
+            return [decimal]$Value
+        }
+        $counted = ((& $tokens $Usage.inputTokens) * $inputRate + (& $tokens $Usage.outputTokens) * $outputRate +
+            (& $tokens $Usage.cacheReadTokens) * $readRate + (& $tokens $Usage.cacheWriteTokens) * $writeRate) / [decimal]1000000
+        $source = 'price-table'
+    }
+    $Meter.CountedUsd += $counted
+    if ($source -cne 'estimate') {
+        if ($null -eq $Meter.CostUsd) { $Meter.CostUsd = [decimal]0 }
+        $Meter.CostUsd += $counted
+        if ($Meter.CostSource -cne 'provider-reported') { $Meter.CostSource = $source }
+    }
+
+    $path = Get-ProviderSpendLedgerPath -HarnessRoot $Meter.HarnessRoot -NowUtc $Meter.NowUtc
+    $settle = [ordered]@{
+        kind        = 'settle'
+        runId       = $Meter.RunId
+        stage       = $Meter.Stage
+        attempt     = $Meter.Attempt
+        step        = $Meter.Step
+        httpAttempt = $Meter.Attempts
+        countedUsd  = $counted
+        reportedUsd = $(if ($null -ne $reported) { $reported } else { $null })
+        costSource  = $source
+        atUtc       = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    $written = $false
+    $dayTotal = $null
+    $lock = Enter-HarnessTelemetryLock -LogDir (Join-Path $Meter.HarnessRoot 'logs')
+    try {
+        if ($lock.Acquired) {
+            $written = Add-ProviderSpendRecord -Path $path -Record $settle
+            if ($written) {
+                $day = Read-ProviderSpendDay -Path $path
+                if ($day.ok) { $dayTotal = $day.countedUsd }
+            }
+        }
+    }
+    finally { Exit-HarnessTelemetryLock -State $lock }
+    if (-not $written) {
+        # The reservation stays counted (it has no settle) and no further remote attempt
+        # is made in the run.
+        $Meter.CountedUsd += ($Meter.EstimateUsd - $counted)
+        $Meter.LedgerBroken = $true
+        $Meter.Stop = [pscustomobject][ordered]@{ kind = $null; detail = 'ledger_unwritable'; message = 'ledger_unwritable: the settle record of the spend ledger logs\remote-spend cannot be written; no further remote attempt is made' }
+        return
+    }
+    $over = ($Meter.PriorUsd + $Meter.CountedUsd -gt $Meter.PerRunUsd) -or ($null -ne $dayTotal -and $dayTotal -gt $Meter.PerDayUsd)
+    if ($over -and -not $Meter.Warnings.Contains('spend_overrun')) { $Meter.Warnings.Add('spend_overrun') }
+}
+
+# The spend part of a call's meta and of the step result (FR-709, FR-711): what this step
+# counted, the cost and its source, and the stop (or $null).
+function Get-ProviderSpendSummary {
+    param([AllowNull()]$Meter, [AllowNull()][string]$Location = 'local')
+
+    if ($null -eq $Meter -or -not $Meter.Active) {
+        # A local step costs 0 (D-714); a remote step that never reached the meter (an
+        # opt-in, credential or budget refusal) has no known cost.
+        $cost = $null
+        if ($Location -ceq 'local' -or [string]::IsNullOrEmpty($Location)) { $cost = 0 }
+        return [pscustomobject][ordered]@{ countedUsd = 0; reportedUsd = $null; costUsd = $cost; costSource = 'none'; attempts = 0; stop = $null }
+    }
+    return [pscustomobject][ordered]@{
+        countedUsd  = [double]$Meter.CountedUsd
+        reportedUsd = $(if ($null -ne $Meter.ReportedUsd) { [double]$Meter.ReportedUsd } else { $null })
+        costUsd     = $(if ($null -ne $Meter.CostUsd) { [double]$Meter.CostUsd } else { $null })
+        costSource  = [string]$Meter.CostSource
+        attempts    = [int]$Meter.Attempts
+        stop        = $Meter.Stop
+    }
+}
+
+# ---------------------------------------------------------------------------
 # One provider call (FR-702), called by Invoke-AgentModel for a profile whose provider is
 # not the implicit ollama provider. Same result shape as the engine: { status, text, meta,
 # error }; it never throws for a provider, budget, opt-in or credential failure.
@@ -640,6 +1108,7 @@ function Invoke-AgentProviderModel {
     $stopReason = ''
     $mapped = $null
     $optIn = $null
+    $meter = $null
 
     $named = {
         param($Name, $Detail, $Status, $Tries)
@@ -695,6 +1164,14 @@ function Invoke-AgentProviderModel {
             $secret = (Get-ProviderCredential -Provider $Provider -IncludeValue).value
         }
 
+        # 4b. Spend (FR-711, package C): the price and the estimate of a remote step; a
+        #     remote model without a price is not called (price_missing).
+        $meter = New-ProviderSpendMeter -Registry $Registry -Provider $Provider -Execution $Execution -System $System -Prompt $Prompt -HarnessRoot $HarnessRoot -NowUtc $NowUtc -CallId $callId
+        if ($null -ne $meter.Stop) {
+            $errorInfo = & $named 'spend_limit_exceeded' ([string]$meter.Stop.message) $null 0
+            break call
+        }
+
         # 5. The default transport (D-717): Invoke-OllamaHttp, which sends -Headers only for
         #    Purpose provider-call.
         $send = $Transport
@@ -707,11 +1184,15 @@ function Invoke-AgentProviderModel {
         if ($null -ne $Provider.PSObject.Properties['retryBackoffSec'] -and $null -ne $Provider.retryBackoffSec) { $backoffSec = [math]::Max(0, [int]$Provider.retryBackoffSec) }
 
         # 6. Attempts with the retry rule (FR-704 items 3 and 4, x-should-retry, retry-after).
-        $modelCalled = $true
+        #    Package C (FR-711): the spend check and the reserve record before each attempt,
+        #    the settle record after it; a stop ends the call before the next request.
         $record = $null
         $classification = $null
+        $spendStopped = $false
         while ($true) {
+            if (-not (Request-ProviderSpendAttempt -Meter $meter)) { $spendStopped = $true; break }
             $attempts++
+            $modelCalled = $true
             $record = $null
             $completed = $false
             foreach ($once in 1) {
@@ -728,8 +1209,16 @@ function Invoke-AgentProviderModel {
             if (-not $completed -or $null -eq $record -or $null -eq $record.PSObject.Properties['ok']) {
                 $record = [pscustomobject][ordered]@{ ok = $false; response = $null; httpStatus = $null; failure = [pscustomobject][ordered]@{ exceptionType = 'invalid_transport_result'; webStatus = $null; body = $null } }
             }
-            if ($record.ok) { $classification = $null; break }
+            if ($record.ok) {
+                $classification = $null
+                $mapped = ConvertFrom-ProviderResponse -Type $providerType -Response $record.response -StripThinking ([bool]$Registry.defaults.stripThinking)
+                Complete-ProviderSpendAttempt -Meter $meter -Usage $mapped
+                if ($null -ne $meter.Stop) { $spendStopped = $true }
+                break
+            }
+            Complete-ProviderSpendAttempt -Meter $meter -Usage $null
             $classification = Get-ProviderErrorClassification -Provider $Provider -Record $record -Secret $secret
+            if ($null -ne $meter.Stop) { $spendStopped = $true; break }
             if (-not ($classification.retryable -and $attempts -lt $maxAttempts)) { break }
             $wait = $classification.waitSec
             if ($null -eq $wait) { $wait = Get-AgentRetryDelaySec -Attempt $attempts -BackoffSec $backoffSec }
@@ -744,14 +1233,19 @@ function Invoke-AgentProviderModel {
             }
         }
 
+        if ($spendStopped) {
+            # FR-711 item 6: the hard stop, not a trigger; a response already received is
+            # not used once the ledger could not settle it.
+            $errorInfo = & $named 'spend_limit_exceeded' ([string]$meter.Stop.message) $null $attempts
+            break call
+        }
         if (-not $record.ok) {
             $httpStatus = $classification.httpStatus
             $errorInfo = & $named $classification.category $classification.detail $classification.httpStatus $attempts
             break call
         }
 
-        # 7. Interpretation (the mapping table of FR-702).
-        $mapped = ConvertFrom-ProviderResponse -Type $providerType -Response $record.response -StripThinking ([bool]$Registry.defaults.stripThinking)
+        # 7. Interpretation (the mapping table of FR-702); $mapped was read in the loop.
         $stopReason = [string]$mapped.stopReason
         $text = Protect-ProviderText -Text $mapped.text -Secret $secret
         $failureName = $null
@@ -783,8 +1277,14 @@ function Invoke-AgentProviderModel {
         if ($null -ne $failureName) { $errorInfo = & $named $failureName $failureDetail $null $attempts }
     } while ($false)
 
-    # 8. The one telemetry record of this call, with the existing fields (FR-216); the
-    # Phase 7 fields are appended by package C. No credential and no header value.
+    # The spend warnings (price_table_stale, price_tier_not_modeled, spend_overrun).
+    $spendSummary = Get-ProviderSpendSummary -Meter $meter -Location $location
+    if ($null -ne $meter) {
+        foreach ($code in $meter.Warnings) { if (-not $warnings.Contains($code)) { $warnings.Add($code) } }
+    }
+
+    # 8. The one telemetry record of this call, with the existing fields (FR-216) and the
+    # FR-712 fields (package C). No credential and no header value.
     if ($writeRecord) {
         $telemetryAgent = $Agent
         if ([string]::IsNullOrWhiteSpace($telemetryAgent) -and $null -ne $Execution.PSObject.Properties['agent']) { $telemetryAgent = [string]$Execution.agent }
@@ -802,6 +1302,17 @@ function Invoke-AgentProviderModel {
             ThinkSent   = ''
             PromptChars = [long]$promptChars
             Warnings    = $warnings.ToArray()
+            Provider     = $providerName
+            ProviderType = $providerType
+            Location     = $location
+            CostSource   = [string]$spendSummary.costSource
+            Egress       = ($location -cne 'local' -and $modelCalled)
+        }
+        if ($null -ne $meter -and $meter.Active -and $null -ne $spendSummary.costUsd) { $writerArguments.CostUsd = [double]$spendSummary.costUsd }
+        if ($null -ne $mapped) {
+            foreach ($pair in @(@('InputTokens', 'inputTokens'), @('OutputTokens', 'outputTokens'), @('CacheReadTokens', 'cacheReadTokens'), @('CacheWriteTokens', 'cacheWriteTokens'), @('ReasoningTokens', 'reasoningTokens'))) {
+                if ($null -ne $mapped.($pair[1])) { $writerArguments[$pair[0]] = [long]$mapped.($pair[1]) }
+            }
         }
         if ($null -ne $Execution.timeoutSec) { $writerArguments.TimeoutSec = [long]$Execution.timeoutSec }
         if ($attempts -gt 0) { $writerArguments.Attempts = [long]$attempts }
@@ -852,6 +1363,7 @@ function Invoke-AgentProviderModel {
         cacheReadTokens      = $(if ($null -ne $mapped) { $mapped.cacheReadTokens } else { $null })
         cacheWriteTokens     = $(if ($null -ne $mapped) { $mapped.cacheWriteTokens } else { $null })
         optInSha256          = $(if ($null -ne $optIn) { $optIn.optInSha256 } else { $null })
+        spend                = $spendSummary
     }
     return [pscustomobject][ordered]@{
         status = $(if ($null -eq $errorInfo) { 'ok' } else { 'error' })
@@ -882,6 +1394,28 @@ function Invoke-AgentProviderOllama {
             }
         }
     }
+    # Package C (FR-711): a remote Ollama server is a remote step. The price and the first
+    # check come before the call; every generate request is reserved and settled by the
+    # transport wrapper below (the variables are found by dynamic scope, so they have names
+    # that Invoke-AgentModel does not use).
+    $providerSpendMeter = $null
+    $providerSpendInner = $null
+    if ($Arguments.ContainsKey('Transport')) { $providerSpendInner = $Arguments.Transport }
+    if ([string]$Provider.location -cne 'local') {
+        $callId = [guid]::NewGuid().ToString()
+        $providerSpendMeter = New-ProviderSpendMeter -Registry $Arguments.Registry -Provider $Provider -Execution $Arguments.Execution -System $Arguments.System -Prompt $Arguments.Prompt -HarnessRoot $Arguments.HarnessRoot -NowUtc $Arguments.NowUtc -CallId $callId
+        if ($null -eq $providerSpendMeter.Stop) { [void](Request-ProviderSpendAttempt -Meter $providerSpendMeter -CheckOnly) }
+        if ($null -ne $providerSpendMeter.Stop) {
+            $info = Get-AgentErrorCategory -Category 'spend_limit_exceeded' -ProviderType 'ollama' -ProviderName ([string]$Provider.name)
+            $codes = @(@($optIn.warnings) + @($providerSpendMeter.Warnings) | ForEach-Object { [string]$_ })
+            return [pscustomobject][ordered]@{
+                status = 'error'
+                text   = ''
+                meta   = [pscustomobject][ordered]@{ callId = $callId; model = [string]$Arguments.Execution.model; attempts = 0; modelCalled = $false; warnings = $codes; provider = [string]$Provider.name; providerType = 'ollama'; location = [string]$Provider.location; optInSha256 = $optIn.optInSha256; spend = (Get-ProviderSpendSummary -Meter $providerSpendMeter -Location ([string]$Provider.location)) }
+                error  = [pscustomobject][ordered]@{ category = $info.category; httpStatus = $null; detail = [string]$providerSpendMeter.Stop.message; hint = $info.hint; retryable = $false; attempts = 0 }
+            }
+        }
+    }
     $registry = $Arguments.Registry.PSObject.Copy()
     $registry.PSObject.Properties.Remove('providers')
     $ollama = $Arguments.Registry.ollama.PSObject.Copy()
@@ -892,9 +1426,54 @@ function Invoke-AgentProviderOllama {
         if ($Arguments.ContainsKey($key)) { $forward[$key] = $Arguments[$key] }
     }
     $forward.Registry = $registry
+    if ($null -ne $providerSpendMeter) {
+        $forward.Transport = {
+            param([hashtable]$Request)
+            $metered = ([string]$Request.Purpose -ceq 'generate')
+            if ($metered -and -not (Request-ProviderSpendAttempt -Meter $providerSpendMeter)) {
+                return [pscustomobject][ordered]@{ ok = $false; response = $null; httpStatus = $null; failure = [pscustomobject][ordered]@{ exceptionType = 'spend_limit_exceeded'; webStatus = $null; body = $null } }
+            }
+            $returned = @(if ($null -eq $providerSpendInner) { Invoke-OllamaHttp -Request $Request } else { & $providerSpendInner -Request $Request })
+            if ($metered) {
+                $last = $null
+                if ($returned.Count -gt 0) { $last = $returned[$returned.Count - 1] }
+                $usage = $null
+                if ($null -ne $last -and $null -ne $last.PSObject.Properties['ok'] -and $last.ok -and $null -ne $last.response) {
+                    $usage = [pscustomobject]@{ inputTokens = (Get-ProviderMember $last.response 'prompt_eval_count'); outputTokens = (Get-ProviderMember $last.response 'eval_count'); cacheReadTokens = $null; cacheWriteTokens = $null }
+                }
+                Complete-ProviderSpendAttempt -Meter $providerSpendMeter -Usage $usage
+                # The cost of the engine's telemetry record (FR-712), through the call context.
+                if ($script:HarnessTelemetryCallContext -is [hashtable]) {
+                    $script:HarnessTelemetryCallContext['CostUsd'] = $(if ($null -ne $providerSpendMeter.CostUsd) { [double]$providerSpendMeter.CostUsd } else { $null })
+                    $script:HarnessTelemetryCallContext['CostSource'] = [string]$providerSpendMeter.CostSource
+                }
+                if ($null -ne $providerSpendMeter.Stop) {
+                    return [pscustomobject][ordered]@{ ok = $false; response = $null; httpStatus = $null; failure = [pscustomobject][ordered]@{ exceptionType = 'spend_limit_exceeded'; webStatus = $null; body = $null } }
+                }
+            }
+            return $returned
+        }
+    }
     $answer = Invoke-AgentModel @forward
     # Package B (FR-714): the hash of the opt-in file as read, for the egress record.
     if ($null -ne $optIn -and $null -ne $answer -and $null -ne $answer.meta) { $answer.meta | Add-Member -NotePropertyName 'optInSha256' -NotePropertyValue $optIn.optInSha256 -Force }
+    if ($null -ne $providerSpendMeter -and $null -ne $answer -and $null -ne $answer.meta) {
+        $answer.meta | Add-Member -NotePropertyName 'spend' -NotePropertyValue (Get-ProviderSpendSummary -Meter $providerSpendMeter -Location ([string]$Provider.location)) -Force
+        $answer.meta | Add-Member -NotePropertyName 'modelCalled' -NotePropertyValue ($providerSpendMeter.Attempts -gt 0) -Force
+        $codes = @(@($answer.meta.warnings) | ForEach-Object { [string]$_ })
+        foreach ($code in $providerSpendMeter.Warnings) { if ($codes -cnotcontains $code) { $codes += $code } }
+        $answer.meta | Add-Member -NotePropertyName 'warnings' -NotePropertyValue $codes -Force
+        if ($null -ne $providerSpendMeter.Stop) {
+            # FR-711 item 6: the hard stop replaces the engine's error of the refused attempt.
+            $info = Get-AgentErrorCategory -Category 'spend_limit_exceeded' -ProviderType 'ollama' -ProviderName ([string]$Provider.name)
+            $answer = [pscustomobject][ordered]@{
+                status = 'error'
+                text   = ''
+                meta   = $answer.meta
+                error  = [pscustomobject][ordered]@{ category = $info.category; httpStatus = $null; detail = [string]$providerSpendMeter.Stop.message; hint = $info.hint; retryable = $false; attempts = [int]$providerSpendMeter.Attempts }
+            }
+        }
+    }
     return $answer
 }
 
@@ -921,7 +1500,9 @@ function Get-ProviderTextSha256 {
 # run's manifest (target.root), and only when the file lies in runs\<id>\results\ of this
 # harness and <id> is the run id that the CLI set (AI_HARNESS_RUN_ID). Otherwise the step
 # has no target, so a remote profile is refused with egress_not_allowed (FR-713 item 4).
-# Returns { path, stage, attempt, step, runId, targetRoot }; throws for a bad file name.
+# Returns { path, stage, attempt, step, runId, targetRoot, spendCountedUsd, spendRemoteSteps };
+# throws for a bad file name. Package C (FR-711): the run's counted spend and remote steps
+# before this step come from the manifest's spend summary (0 when it has none).
 function Get-AgentStepContext {
     param([Parameter(Mandatory = $true)][string]$ResultFile, [Parameter(Mandatory = $true)][string]$HarnessRoot)
 
@@ -932,6 +1513,8 @@ function Get-AgentStepContext {
     $runPath = [System.IO.Path]::GetDirectoryName($results)
     $runId = $null
     $targetRoot = $null
+    $spendCounted = [decimal]0
+    $spendSteps = 0
     if ($null -ne $runPath) {
         $runId = [System.IO.Path]::GetFileName($runPath)
         $runs = [System.IO.Path]::GetDirectoryName($runPath)
@@ -944,6 +1527,11 @@ function Get-AgentStepContext {
                 try {
                     $manifest = [System.IO.File]::ReadAllText($manifestPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json
                     if ($null -ne $manifest.target -and -not [string]::IsNullOrWhiteSpace([string]$manifest.target.root)) { $targetRoot = [string]$manifest.target.root }
+                    if ($null -ne $manifest.PSObject.Properties['spend'] -and $null -ne $manifest.spend) {
+                        $amount = ConvertTo-ProviderSpendAmount $manifest.spend.countedUsd
+                        if ($null -ne $amount) { $spendCounted = $amount }
+                        if ($null -ne $manifest.spend.PSObject.Properties['remoteSteps'] -and $null -ne $manifest.spend.remoteSteps) { $spendSteps = [int]$manifest.spend.remoteSteps }
+                    }
                 }
                 catch { $targetRoot = $null }
             }
@@ -954,8 +1542,10 @@ function Get-AgentStepContext {
         stage      = $match.Groups['stage'].Value
         attempt    = [int]$match.Groups['attempt'].Value
         step       = [int]$match.Groups['step'].Value
-        runId      = $runId
-        targetRoot = $targetRoot
+        runId            = $runId
+        targetRoot       = $targetRoot
+        spendCountedUsd  = $spendCounted
+        spendRemoteSteps = $spendSteps
     }
 }
 
@@ -982,6 +1572,14 @@ function Initialize-AgentStep {
     $implicit = ($null -eq $provider -or [string]$provider.name -ceq 'ollama')
     $targetRoot = $null
     if ($null -ne $context) { $targetRoot = $context.targetRoot }
+    # Package C: the spend of the run before this step (FR-711) and the call context of the
+    # telemetry record (FR-712).
+    $script:ProviderStepSpend = $null
+    if ($null -ne $context) { $script:ProviderStepSpend = [pscustomobject]@{ Context = $context; PriorUsd = $context.spendCountedUsd; PriorSteps = $context.spendRemoteSteps } }
+    $callContext = @{ Provider = 'ollama'; ProviderType = 'ollama'; Location = 'local'; EscalationStep = $null }
+    if ($null -ne $provider) { $callContext.Provider = [string]$provider.name; $callContext.ProviderType = [string]$provider.type; $callContext.Location = [string]$provider.location }
+    if ($null -ne $context) { $callContext.EscalationStep = [long]$context.step }
+    $script:HarnessTelemetryCallContext = $callContext
     return [pscustomobject]@{
         Context    = $context
         TargetRoot = $targetRoot
@@ -1086,6 +1684,19 @@ function Complete-AgentStep {
     if ($location -cne 'local' -and $null -ne $meta -and (& $member $meta 'modelCalled') -eq $true -and $null -ne $Execution -and $null -ne $System -and $null -ne $Prompt) {
         $egress = New-ProviderEgressEntry -Provider $provider -Model $model -System $System -Prompt $Prompt -Parts $Parts -OptInSha256 ([string](& $member $meta 'optInSha256')) -SentAtUtc $Step.StartedAt -Context $Step.Context
     }
+    # Package C (FR-709, FR-711): what the step counted, its cost and the spend stop.
+    $spend = & $member $meta 'spend'
+    if ($null -eq $spend) { $spend = Get-ProviderSpendSummary -Meter $null -Location $location }
+    $stop = $null
+    if ($null -ne $spend.stop) { $stop = [ordered]@{ kind = $spend.stop.kind; detail = $spend.stop.detail; message = [string]$spend.stop.message } }
+    $spendRecord = [ordered]@{
+        countedUsd  = $spend.countedUsd
+        reportedUsd = $spend.reportedUsd
+        costUsd     = $spend.costUsd
+        costSource  = [string]$spend.costSource
+        attempts    = [int]$spend.attempts
+        stop        = $stop
+    }
     $Step.Watch.Stop()
     $warnings = @()
     if ($null -ne $meta -and $null -ne (& $member $meta 'warnings')) { $warnings = @($meta.warnings | ForEach-Object { [string]$_ }) }
@@ -1111,6 +1722,7 @@ function Complete-AgentStep {
         tokensOut      = $(if ($null -ne $tokensOut) { [long]$tokensOut } else { $null })
         warnings       = $warnings
         egress         = $egress
+        spend          = $spendRecord
     }
     $path = [string]$Step.Context.path
     $directory = [System.IO.Path]::GetDirectoryName($path)

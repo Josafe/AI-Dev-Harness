@@ -1187,6 +1187,90 @@ Test-Case "AC-U04 mutation: a session id that falls back to the file name is fou
 }
 
 # ---------------------------------------------------------------------------
+# Phase 7 package C (FR-712, AC-710): the remote source "remote via harness"
+# ---------------------------------------------------------------------------
+
+Write-Host "=== AC-710 (Phase 7): schema 3 records and the remote source ===" -ForegroundColor Cyan
+
+# One schema 2 local record, two schema 3 local records (ollama and a local openai-compatible
+# server without prompt_eval_count), three schema 3 remote records of two providers.
+$rootR = New-HarnessRoot "rootR" $false
+[void][System.IO.Directory]::CreateDirectory((Join-Path $rootR "logs"))
+$remoteLog = @(
+    '{"timestamp_utc":"2026-12-01T08:00:00.0000000Z","run_id":"run-r","agent":"spec","model":"loc-a","status":"success","duration_ms":1000,"prompt_eval_count":1000,"eval_count":100,"error":"","schema_version":2,"call_id":"r1","profile":"fast","model_called":true}',
+    '{"timestamp_utc":"2026-12-01T08:01:00.0000000Z","run_id":"run-r","agent":"spec","model":"loc-a","status":"success","duration_ms":1000,"prompt_eval_count":2000,"eval_count":200,"error":"","schema_version":3,"call_id":"r2","profile":"fast","model_called":true,"provider":"ollama","provider_type":"ollama","location":"local","input_tokens":2000,"output_tokens":200,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null,"cost_usd":0,"cost_source":"none","escalation_step":null,"egress":false}',
+    '{"timestamp_utc":"2026-12-01T08:02:00.0000000Z","run_id":"run-r","agent":"developer","model":"loc-b","status":"success","duration_ms":500,"prompt_eval_count":null,"eval_count":null,"error":"","schema_version":3,"call_id":"r3","profile":"p1","model_called":true,"provider":"local-oa","provider_type":"openai-compatible","location":"local","input_tokens":500,"output_tokens":50,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null,"cost_usd":0,"cost_source":"none","escalation_step":1,"egress":false}',
+    '{"timestamp_utc":"2026-12-01T08:03:00.0000000Z","run_id":"run-r","agent":"developer","model":"claude-test-model","status":"success","duration_ms":700,"prompt_eval_count":null,"eval_count":null,"error":"","schema_version":3,"call_id":"r4","profile":"cloud","model_called":true,"provider":"cloud","provider_type":"anthropic","location":"remote","input_tokens":1000,"output_tokens":400,"cache_read_tokens":100,"cache_write_tokens":50,"reasoning_tokens":null,"cost_usd":0.005,"cost_source":"price-table","escalation_step":2,"egress":true}',
+    '{"timestamp_utc":"2026-12-01T08:04:00.0000000Z","run_id":"run-r","agent":"developer","model":"claude-test-model","status":"error","duration_ms":700,"prompt_eval_count":null,"eval_count":null,"error":"rate_limited","schema_version":3,"call_id":"r5","profile":"cloud","model_called":true,"provider":"cloud","provider_type":"anthropic","location":"remote","input_tokens":2000,"output_tokens":600,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null,"cost_usd":0.007,"cost_source":"price-table","escalation_step":2,"egress":true}',
+    '{"timestamp_utc":"2026-12-01T08:05:00.0000000Z","run_id":"run-r","agent":"developer","model":"oa-test-model","status":"success","duration_ms":300,"prompt_eval_count":null,"eval_count":null,"error":"","schema_version":3,"call_id":"r6","profile":"remote-oa","model_called":true,"provider":"remote-oa","provider_type":"openai-compatible","location":"remote","input_tokens":300,"output_tokens":30,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null,"cost_usd":0.0003,"cost_source":"price-table","escalation_step":3,"egress":true}'
+)
+[System.IO.File]::WriteAllText((Join-Path $rootR "logs\model-calls.jsonl"), (($remoteLog -join "`r`n") + "`r`n"))
+$remoteArgs = Get-StdArgs $rootR $claudeEmptyDir $testConfig
+
+# Literal expected values. Local: in 1000+2000+500 = 3500, out 100+200+50 = 350; the local
+# equivalent at the reference model (2 and 10 USD per million) is 0.009 + 0.0015 = 0.0105.
+# Remote: out 400+600+30 = 1030; in, cache write and cache read 3000+50+100+300 = 3450;
+# cost 0.005+0.007+0.0003 = 0.0123.
+# out share = 100 * 350 / (350 + 1030); cost share = 100 * 0.0105 / (0.0105 + 0.0123);
+# all tokens = 100 * 3850 / (3850 + 3450 + 1030).
+$expectedRemoteOutShare = 25.36231884057971
+$expectedRemoteCostShare = 46.05263157894737
+$expectedRemoteAllShare = 46.21848739495798
+
+Test-Case "AC-710 schema 2 and 3 records: remote records are 'remote via harness' rows, never local; the local share is the literal value; per-provider calls, tokens and cost match" {
+    $report = Get-JsonReport $remoteArgs
+    Assert-Equal "local rows" "loc-a|2|3000|300,loc-b|1|500|50" ((@($report.rows | Where-Object { $_.source -ceq "local" } | Sort-Object model | ForEach-Object { "$($_.model)|$($_.calls)|$($_.in)|$($_.out)" })) -join ",")
+    Assert-Equal "no remote model among the local rows" 0 @($report.rows | Where-Object { $_.source -ceq "local" -and ($_.model -like "*test-model*") }).Count
+    $cloud = Find-Row $report "remote" "cloud/claude-test-model"
+    Assert-Equal "cloud row" "2|1|3000|1000|50|0|remote_cost" "$($cloud.calls)|$($cloud.failed_calls)|$($cloud.in)|$($cloud.out)|$($cloud.cache_write_5m)|$($cloud.cache_write_1h)|$($cloud.cost_kind)"
+    Assert-Equal "cloud cache read" 100 $cloud.cache_read
+    Assert-Number "cloud cost" 0.012 $cloud.cost $moneyTolerance
+    $oa = Find-Row $report "remote" "remote-oa/oa-test-model"
+    Assert-Equal "remote-oa row" "1|0|300|30|0|remote_cost" "$($oa.calls)|$($oa.failed_calls)|$($oa.in)|$($oa.out)|$($oa.cache_read)|$($oa.cost_kind)"
+    Assert-Number "remote-oa cost" 0.0003 $oa.cost $moneyTolerance
+    Assert-Equal "local totals" "3|3500|350" "$($report.totals.local.calls)|$($report.totals.local.in)|$($report.totals.local.out)"
+    Assert-Number "local equivalent" 0.0105 $report.totals.local.equivalent $moneyTolerance
+    Assert-Equal "remote totals" "3|1|3300|50|100|1030|0" "$($report.totals.remote.calls)|$($report.totals.remote.failed_calls)|$($report.totals.remote.in)|$($report.totals.remote.cache_write)|$($report.totals.remote.cache_read)|$($report.totals.remote.out)|$($report.totals.remote.rows_left_out)"
+    Assert-Number "remote cost" 0.0123 $report.totals.remote.cost $moneyTolerance
+    Assert-Number "out share" $expectedRemoteOutShare $report.shares.out_share $moneyTolerance
+    Assert-Number "cost share" $expectedRemoteCostShare $report.shares.cost_share $moneyTolerance
+    Assert-Number "all tokens share" $expectedRemoteAllShare $report.shares.all_tokens_share $moneyTolerance
+    Assert-Equal "counters" "6|3" "$($report.counters.local.records_counted)|$($report.counters.local.remote_records)"
+    Assert-Equal "no price_missing warning" 0 @($report.warnings | Where-Object { $_.code -ceq "price_missing" }).Count
+}
+
+Test-Case "AC-710 the text report names the remote source and keeps the headline share" {
+    $run = Invoke-Report $remoteArgs
+    Assert-Equal "exit" 0 $run.ExitCode
+    Assert-True "Remote via harness totals line" ($run.Out.Contains("  Remote via harness: 3 calls (1 failed), in 3,300, cache write 50, cache read 100, out 1,030, cost "))
+    Assert-True "the remote side note" ($run.Out.Contains("Remote calls made by the harness count on the non-local side, with Claude Code."))
+    Assert-True "headline output share 25.4%" ($run.Out.Contains("  Output tokens (headline): 25.4%"))
+    Assert-True "a remote table row" ($run.Out -match '(?m)^remote cloud/claude-test-model\s+2 ')
+    Assert-True "counters name the remote records" ($run.Out.Contains(", remote via harness 3"))
+}
+
+Test-Case "AC-710 a record without cost_usd makes its remote row n/a (left out, warned), never 0; a log without remote records has no remote totals" {
+    $rootR2 = New-HarnessRoot "rootR2" $false
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $rootR2 "logs"))
+    $noCost = $remoteLog[5].Replace('"cost_usd":0.0003', '"cost_usd":null')
+    [System.IO.File]::WriteAllText((Join-Path $rootR2 "logs\model-calls.jsonl"), (($remoteLog[0], $remoteLog[3], $noCost) -join "`r`n") + "`r`n")
+    $report = Get-JsonReport (Get-StdArgs $rootR2 $claudeEmptyDir $testConfig)
+    Assert-True "the row without cost is n/a" ($null -eq (Find-Row $report "remote" "remote-oa/oa-test-model").cost)
+    Assert-Number "the priced remote row still counts" 0.005 (Find-Row $report "remote" "cloud/claude-test-model").cost $moneyTolerance
+    Assert-Equal "rows left out" 1 $report.totals.remote.rows_left_out
+    Assert-True "price_missing names the row" (@($report.warnings | Where-Object { $_.code -ceq "price_missing" -and $_.text -like "remote-oa/oa-test-model*" }).Count -eq 1)
+    $plain = Get-JsonReport (Get-StdArgs $rootA $claudeEmptyDir $testConfig)
+    Assert-True "no remote totals without remote records" (-not (Test-HasProp $plain.totals "remote"))
+}
+
+Test-Case "AC-710 mutation: a report that counts remote records as local fails the literal share" {
+    $mutated = New-MutatedScript "remote-as-local" '$isRemote = ($location -is [string] -and $location -ceq "remote")' '$isRemote = $false'
+    $report = Get-JsonReport $remoteArgs $mutated
+    Assert-Equal "the mutated report has no remote row" 0 @($report.rows | Where-Object { $_.source -ceq "remote" }).Count
+    Assert-True "the mutated out share differs from the literal value" ([math]::Abs([double]$report.shares.out_share - $expectedRemoteOutShare) -gt 1)
+}
+
+# ---------------------------------------------------------------------------
 Write-Host ""
 Write-Host "=== AC-U12: README ===" -ForegroundColor Cyan
 

@@ -373,7 +373,7 @@ if ($Mode -eq "hold-mutex") {
     exit 0
 }
 if ($Mode -eq "hold-csv" -or $Mode -eq "hold-jsonl") {
-    $leaf = "model-calls.csv"
+    $leaf = "model-calls.v3.csv"
     if ($Mode -eq "hold-jsonl") { $leaf = "model-calls.jsonl" }
     $stream = New-Object System.IO.FileStream -ArgumentList (Join-Path $Root "logs\$leaf"), ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::ReadWrite), ([System.IO.FileShare]::Read)
     [System.IO.File]::WriteAllText($Ready, "held")
@@ -440,7 +440,7 @@ exit 3
 
     function Get-CsvCallIds {
         param([string]$Root)
-        return @(Import-Csv -LiteralPath (Join-Path $Root "logs\model-calls.csv") | ForEach-Object { [string]$_.call_id })
+        return @(Import-Csv -LiteralPath (Join-Path $Root "logs\model-calls.v3.csv") | ForEach-Object { [string]$_.call_id })
     }
 
     # -----------------------------------------------------------------------
@@ -771,7 +771,7 @@ exit 3
     Test-Case "FR-311 c gate finding 8: a CSV that another program holds open denying write sharing: the JSONL record is written, the CSV row is skipped after about 1 s with one warning, the call does not fail; once released the next row is appended" {
         $caseRoot = New-TelemetryRoot
         [void](Invoke-Writer -Root $caseRoot -CallId "csv-1")
-        $csvPath = Join-Path $caseRoot "logs\model-calls.csv"
+        $csvPath = Join-Path $caseRoot "logs\model-calls.v3.csv"
         $before = Get-Sha $csvPath
         $hold = New-Object System.IO.FileStream -ArgumentList $csvPath, ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::ReadWrite), ([System.IO.FileShare]::Read)
         try { $write = Invoke-Writer -Root $caseRoot -CallId "csv-2" -LockWaitMs 10000 }

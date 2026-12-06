@@ -233,10 +233,16 @@ function New-RowObject {
     param([string]$Source, [string]$Model)
     $thinking = $null
     if ($Source -eq "claude") { $thinking = 0L }
-    return [pscustomobject]@{
+    $row = [pscustomobject]@{
         source = $Source; model = $Model; calls = 0L; failed_calls = 0L; calls_without_counts = 0L
         t_in = 0L; t_cw5 = 0L; t_cw1 = 0L; t_cr = 0L; t_out = 0L; t_think = $thinking; wall_ms = 0L
     }
+    # Phase 7 (FR-712): a remote row sums the records' cost_usd and counts the records without one.
+    if ($Source -eq "remote") {
+        $row | Add-Member -NotePropertyName cost_usd -NotePropertyValue 0.0
+        $row | Add-Member -NotePropertyName cost_missing -NotePropertyValue 0L
+    }
+    return $row
 }
 
 # The row of one source and model inside one bucket (a period, a phase, or "" when there is no grouping).
@@ -362,6 +368,7 @@ $script:Counters = [ordered]@{
     local = [ordered]@{
         files_read = 0; records_counted = 0; failed_calls = 0; calls_without_counts = 0
         skipped_lines = 0; excluded_records = 0; no_call_records = 0; duplicates_dropped = 0; out_of_range = 0
+        remote_records = 0
     }
     claude = [ordered]@{
         files_read = 0; records_counted = 0; duplicates_dropped = 0; snapshots_replaced = 0
@@ -710,10 +717,24 @@ try {
                 if (-not (Test-InWindow $time)) { $c.out_of_range++; continue }
                 $bucket = Get-Bucket $time
 
-                $targets = @((Get-Row $bucket.Label "local" $model))
+                # Phase 7 (FR-712): a schema 3 record with location "remote" is a third source,
+                # "remote via harness", one row per provider and model; never local work. A
+                # record without location (schema 1 and 2) is local, as before.
+                $location = Get-Node $rec @("location")
+                $isRemote = ($location -is [string] -and $location -ceq "remote")
+                $rowSource = "local"
+                $rowModel = $model
+                if ($isRemote) {
+                    $rowSource = "remote"
+                    $provider = Get-Node $rec @("provider")
+                    if ($provider -isnot [string] -or [string]::IsNullOrWhiteSpace($provider)) { $provider = "(unknown)" }
+                    $rowModel = $provider + "/" + $model
+                    $c.remote_records++
+                }
+                $targets = @((Get-Row $bucket.Label $rowSource $rowModel))
                 if ($BySession) {
                     $runId = ConvertTo-SafeId (Get-Node $rec @("run_id")) "(no run)"
-                    $targets += Get-SessionRow "local" $runId "local" $Label $model
+                    $targets += Get-SessionRow $rowSource $runId $rowSource $Label $rowModel
                 }
                 $c.records_counted++
                 $status = Get-Node $rec @("status")
@@ -721,9 +742,21 @@ try {
                 if ($failed) { $c.failed_calls++ }
                 $promptCount = ConvertTo-TokenCount (Get-Node $rec @("prompt_eval_count"))
                 $evalCount = ConvertTo-TokenCount (Get-Node $rec @("eval_count"))
+                # A schema 3 record of another type than ollama has input_tokens and output_tokens only.
+                if ($null -eq $promptCount) { $promptCount = ConvertTo-TokenCount (Get-Node $rec @("input_tokens")) }
+                if ($null -eq $evalCount) { $evalCount = ConvertTo-TokenCount (Get-Node $rec @("output_tokens")) }
                 $noCounts = ($null -eq $promptCount -or $null -eq $evalCount)
                 if ($noCounts) { $c.calls_without_counts++ }
                 $duration = ConvertTo-TokenCount (Get-Node $rec @("duration_ms"))
+                $cacheRead = $null
+                $cacheWrite = $null
+                $costValue = $null
+                if ($isRemote) {
+                    $cacheRead = ConvertTo-TokenCount (Get-Node $rec @("cache_read_tokens"))
+                    $cacheWrite = ConvertTo-TokenCount (Get-Node $rec @("cache_write_tokens"))
+                    $rawCost = Get-Node $rec @("cost_usd")
+                    if ($rawCost -is [int] -or $rawCost -is [long] -or $rawCost -is [double] -or $rawCost -is [decimal]) { $costValue = [double]$rawCost }
+                }
                 foreach ($row in $targets) {
                     $row.calls++
                     if ($failed) { $row.failed_calls++ }
@@ -731,6 +764,11 @@ try {
                     if ($null -ne $promptCount) { $row.t_in += $promptCount }
                     if ($null -ne $evalCount) { $row.t_out += $evalCount }
                     if ($null -ne $duration) { $row.wall_ms += $duration }
+                    if ($isRemote) {
+                        if ($null -ne $cacheRead) { $row.t_cr += $cacheRead }
+                        if ($null -ne $cacheWrite) { $row.t_cw5 += $cacheWrite }
+                        if ($null -ne $costValue) { $row.cost_usd += $costValue } else { $row.cost_missing++ }
+                    }
                 }
                 Update-Range "local" $time
             }
@@ -1017,6 +1055,12 @@ try {
                 $result = Get-RowCost $row (Find-PriceEntry $row.model) @("t_in", "t_cw5", "t_cw1", "t_cr", "t_out")
                 $kind = "claude_cost"
             }
+            elseif ($row.source -eq "remote") {
+                # FR-712: the records' cost_usd summed; n/a when a record has none.
+                if ($row.cost_missing -gt 0) { $result = [pscustomobject]@{ Cost = $null; Reason = ($row.cost_missing.ToString() + " record(s) without cost_usd") } }
+                else { $result = [pscustomobject]@{ Cost = [double]$row.cost_usd; Reason = "" } }
+                $kind = "remote_cost"
+            }
             else {
                 $result = Get-RowCost $row $referenceEntry @("t_in", "t_out")
                 $kind = "local_equivalent"
@@ -1042,12 +1086,13 @@ try {
             $sum.t_in += $row.t_in; $sum.t_cw5 += $row.t_cw5; $sum.t_cw1 += $row.t_cw1; $sum.t_cr += $row.t_cr
             $sum.t_out += $row.t_out; $sum.wall_ms += $row.wall_ms
             if ($null -ne $row.t_think) { $sum.t_think += $row.t_think }
+            if ($row.source -eq "remote") { $sum.cost_usd += $row.cost_usd; $sum.cost_missing += $row.cost_missing }
         }
     }
 
     $rowList = Get-PricedItems $mergedRows.Values
     foreach ($item in $rowList) {
-        if ($null -eq $item.Cost -and $item.Row.source -eq "claude") {
+        if ($null -eq $item.Cost -and ($item.Row.source -eq "claude" -or $item.Row.source -eq "remote")) {
             Add-Warning "price_missing" ($item.Row.model + ": " + $item.Reason + "; the row is left out of the cost totals")
         }
     }
@@ -1083,25 +1128,34 @@ try {
         param($Items)
         $claudeRows = @($Items | Where-Object { $_.Row.source -eq "claude" })
         $localRows = @($Items | Where-Object { $_.Row.source -eq "local" })
+        $remoteRows = @($Items | Where-Object { $_.Row.source -eq "remote" })
         $claudeOut = Sum-Field $claudeRows "t_out"
         $localOut = Sum-Field $localRows "t_out"
+        $remoteOut = Sum-Field $remoteRows "t_out"
         $claudeInAll = (Sum-Field $claudeRows "t_in") + (Sum-Field $claudeRows "t_cw5") + (Sum-Field $claudeRows "t_cw1") + (Sum-Field $claudeRows "t_cr")
+        $remoteInAll = (Sum-Field $remoteRows "t_in") + (Sum-Field $remoteRows "t_cw5") + (Sum-Field $remoteRows "t_cw1") + (Sum-Field $remoteRows "t_cr")
         $localIn = Sum-Field $localRows "t_in"
         $claudeCost = Sum-Cost $claudeRows
+        $remoteCost = Sum-Cost $remoteRows
         $localEquivalent = Sum-Cost $localRows
         $claudeExcluded = @($claudeRows | Where-Object { $null -eq $_.Cost }).Count
+        $remoteExcluded = @($remoteRows | Where-Object { $null -eq $_.Cost }).Count
         $localExcluded = @($localRows | Where-Object { $null -eq $_.Cost }).Count
         $claudePricedRows = $claudeRows.Count - $claudeExcluded
+        $remotePricedRows = $remoteRows.Count - $remoteExcluded
         $localPricedRows = $localRows.Count - $localExcluded
 
-        $outShare = Get-Share $localOut $claudeOut
-        $allShare = Get-Share ($localIn + $localOut) ($claudeInAll + $claudeOut)
+        # FR-712: the headline shares keep their definition (FR-U05); remote harness calls
+        # are on the non-local side with Claude Code.
+        $outShare = Get-Share $localOut ($claudeOut + $remoteOut)
+        $allShare = Get-Share ($localIn + $localOut) ($claudeInAll + $claudeOut + $remoteInAll + $remoteOut)
         # cost share: n/a when a side that exists has no known cost, or when nothing is priced
         $costShare = $null
         $costKnown = $true
         if ($localRows.Count -gt 0 -and $localPricedRows -eq 0) { $costKnown = $false }
         if ($claudeRows.Count -gt 0 -and $claudePricedRows -eq 0) { $costKnown = $false }
-        if ($costKnown) { $costShare = Get-Share $localEquivalent $claudeCost }
+        if ($remoteRows.Count -gt 0 -and $remotePricedRows -eq 0) { $costKnown = $false }
+        if ($costKnown) { $costShare = Get-Share $localEquivalent ($claudeCost + $remoteCost) }
 
         $totals = [ordered]@{
             local = [ordered]@{
@@ -1120,8 +1174,17 @@ try {
                 rows_left_out = $claudeExcluded
             }
         }
+        if ($remoteRows.Count -gt 0) {
+            $totals["remote"] = [ordered]@{
+                calls = (Sum-Field $remoteRows "calls"); failed_calls = (Sum-Field $remoteRows "failed_calls")
+                "in" = (Sum-Field $remoteRows "t_in"); cache_write = ((Sum-Field $remoteRows "t_cw5") + (Sum-Field $remoteRows "t_cw1"))
+                cache_read = (Sum-Field $remoteRows "t_cr"); "out" = $remoteOut
+                cost = $(if ($remotePricedRows -eq 0) { $null } else { $remoteCost })
+                rows_left_out = $remoteExcluded
+            }
+        }
         $shares = [ordered]@{ out_share = $outShare; cost_share = $costShare; all_tokens_share = $allShare }
-        return [pscustomobject]@{ Totals = $totals; Shares = $shares; LocalExcluded = $localExcluded; ClaudeExcluded = $claudeExcluded }
+        return [pscustomobject]@{ Totals = $totals; Shares = $shares; LocalExcluded = $localExcluded; ClaudeExcluded = ($claudeExcluded + $remoteExcluded) }
     }
 
     $overall = Get-Aggregate $rowList
@@ -1174,7 +1237,7 @@ try {
                 source = $group.Source; session_id = $group.SessionId; short_id = $shortId; kind = $group.Kind
                 project = $group.Project; models = $group.Models; calls = $group.Calls
                 "in" = $group.In; cache_write = $group.CacheWrite; cache_read = $group.CacheRead; "out" = $group.Out
-                cost = $cost; cost_kind = $(if ($group.Source -eq "claude") { "claude_cost" } else { "local_equivalent" })
+                cost = $cost; cost_kind = $(if ($group.Source -eq "claude") { "claude_cost" } elseif ($group.Source -eq "remote") { "remote_cost" } else { "local_equivalent" })
                 rows_left_out = $group.LeftOut
             })
         }
@@ -1373,8 +1436,10 @@ try {
                 else { Add-TableLines $lines $period.Items $width }
                 $pt = $period.Aggregate.Totals
                 $ps = $period.Aggregate.Shares
+                $remotePart = ""
+                if ($pt.Contains("remote")) { $remotePart = ", remote via harness out " + (Format-Count $pt["remote"]["out"]) + ", remote cost " + (Format-Money $pt["remote"]["cost"]) }
                 $lines.Add("  Local out " + (Format-Count $pt["local"]["out"]) + ", Claude out " + (Format-Count $pt["claude"]["out"]) +
-                    ", Claude cost " + (Format-Money $pt["claude"]["cost"]) + ", local equivalent " + (Format-Money $pt["local"]["equivalent"]))
+                    ", Claude cost " + (Format-Money $pt["claude"]["cost"]) + ", local equivalent " + (Format-Money $pt["local"]["equivalent"]) + $remotePart)
                 $lines.Add("  Shares: output " + (Format-Percent $ps["out_share"]) + " | cost " + (Format-Percent $ps["cost_share"]) + " | all tokens " + (Format-Percent $ps["all_tokens_share"]))
                 $lines.Add("")
             }
@@ -1389,8 +1454,15 @@ try {
         $lines.Add("  Claude: " + (Format-Count $tc["calls"]) + " calls, in " + (Format-Count $tc["in"]) + ", cache write " +
             (Format-Count ($tc["cache_write_5m"] + $tc["cache_write_1h"])) + ", cache read " + (Format-Count $tc["cache_read"]) + ", out " +
             (Format-Count $tc["out"]) + ", cost " + (Format-Money $tc["cost"]) + " (rows left out for a missing price: " + $tc["rows_left_out"] + ")")
+        if ($report["totals"].Contains("remote")) {
+            $tr = $report["totals"]["remote"]
+            $lines.Add("  Remote via harness: " + (Format-Count $tr["calls"]) + " calls (" + (Format-Count $tr["failed_calls"]) + " failed), in " + (Format-Count $tr["in"]) +
+                ", cache write " + (Format-Count $tr["cache_write"]) + ", cache read " + (Format-Count $tr["cache_read"]) + ", out " + (Format-Count $tr["out"]) +
+                ", cost " + (Format-Money $tr["cost"]) + " (rows left out for a record without cost_usd: " + $tr["rows_left_out"] + ")")
+        }
         $lines.Add("")
         $lines.Add("Shares of the work done locally (local = Ollama models on this machine)")
+        if ($report["totals"].Contains("remote")) { $lines.Add("  Remote calls made by the harness count on the non-local side, with Claude Code.") }
         $lines.Add("  Output tokens (headline): " + (Format-Percent $outShare))
         $lines.Add("  Cost, local equivalent vs Claude cost (headline): " + (Format-Percent $costShare) + "  [rows left out for a missing price: " + ($localExcluded + $claudeExcluded) + "]")
         $lines.Add("  All tokens: " + (Format-Percent $allShare) + "  [dominated by Claude's cache reads, which re-read the same context every turn; not a headline]")
@@ -1404,7 +1476,7 @@ try {
             foreach ($entry in $sessionList) { if ($entry["project"].Length -gt $projectWidth) { $projectWidth = $entry["project"].Length } }
             $sessionFormat = "  {0,-6} {1,-24} {2,-8} {3,-" + $projectWidth + "} {4,7} {5,12} {6,14} {7,12}"
             $lines.Add(($sessionFormat -f "SOURCE", "SESSION", "KIND", "PROJECT", "CALLS", "OUT", "CACHE_READ", "COST/EQUIV"))
-            foreach ($sourceName in @("claude", "local")) {
+            foreach ($sourceName in @("claude", "local", "remote")) {
                 $shown = 0
                 $total = @($sessionList | Where-Object { $_["source"] -eq $sourceName }).Count
                 foreach ($entry in $sessionList) {
@@ -1427,7 +1499,7 @@ try {
             ", out of range " + $c.claude.out_of_range)
         $lines.Add("          local files " + $c.local.files_read + ", records " + $c.local.records_counted + ", duplicates dropped " + $c.local.duplicates_dropped +
             ", skipped lines " + $c.local.skipped_lines + ", excluded " + $c.local.excluded_records + ", no call " + $c.local.no_call_records +
-            ", out of range " + $c.local.out_of_range)
+            ", out of range " + $c.local.out_of_range + $(if ($c.local.remote_records -gt 0) { ", remote via harness " + $c.local.remote_records } else { "" }))
         $text = ($lines -join "`r`n")
     }
 

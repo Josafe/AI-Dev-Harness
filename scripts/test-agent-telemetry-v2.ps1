@@ -57,6 +57,12 @@ $addedColumns = @("schema_version", "call_id", "profile", "model_source", "trans
 $v2Columns = $legacyColumns + $addedColumns
 $v2Header = '"' + ($v2Columns -join '","') + '"'
 $legacyHeader = '"' + ($legacyColumns -join '","') + '"'
+# Phase 7 package C (FR-712; FR-718 authorizes these edits): schema_version 3 appends 12
+# fields after the 31, and the CSV rows go to logs\model-calls.v3.csv only.
+$phase7Columns = @("provider", "provider_type", "location", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "reasoning_tokens", "cost_usd", "cost_source", "escalation_step", "egress")
+$v3Columns = $v2Columns + $phase7Columns
+$v3Header = '"' + ($v3Columns -join '","') + '"'
 
 # Verbatim copy of scripts\lib\telemetry.ps1 at the baseline (master, before WP-2B2).
 $legacyWriterText = @'
@@ -238,24 +244,24 @@ try {
         Assert-Equal "distinct" 31 @($v2Columns | Sort-Object -Unique).Count
     }
 
-    Test-Case "FR-216 the JSONL record has the 31 keys in the exact order (14 legacy first), for the five-parameter call" {
+    Test-Case "FR-216 the JSONL record has the 31 keys in the exact order (14 legacy first), then the 12 of FR-712 (43), for the five-parameter call" {
         $caseRoot = New-CaseRoot
         Write-Record $caseRoot
         $lines = Read-Jsonl $caseRoot
         Assert-Equal "lines" 1 $lines.Count
         $record = $lines[0] | ConvertFrom-Json
-        Assert-Equal "keys" ($v2Columns -join ",") (($record.PSObject.Properties | ForEach-Object { $_.Name }) -join ",")
+        Assert-Equal "keys" ($v3Columns -join ",") (($record.PSObject.Properties | ForEach-Object { $_.Name }) -join ",")
     }
 
-    Test-Case "AC-204 the CSV header is the 31 quoted names in the same order, and the row has 31 cells" {
+    Test-Case "AC-204 the CSV header (model-calls.v3.csv, FR-712) is the 43 quoted names in the same order, and the row has 43 cells" {
         $caseRoot = New-CaseRoot
         Write-Record $caseRoot
-        $lines = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.csv")))
+        $lines = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.v3.csv")))
         Assert-Equal "physical lines" 2 $lines.Count
-        Assert-Equal "header" $v2Header $lines[0].TrimStart([char]0xFEFF)
-        $row = Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")
-        Assert-Equal "cells" 31 @($row.PSObject.Properties).Count
-        Assert-Equal "csv keys" ($v2Columns -join ",") (($row.PSObject.Properties | ForEach-Object { $_.Name }) -join ",")
+        Assert-Equal "header" $v3Header $lines[0].TrimStart([char]0xFEFF)
+        $row = Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv")
+        Assert-Equal "cells" 43 @($row.PSObject.Properties).Count
+        Assert-Equal "csv keys" ($v3Columns -join ",") (($row.PSObject.Properties | ForEach-Object { $_.Name }) -join ",")
     }
 
     Test-Case "FR-216 the legacy call (-Root -Agent -Model -StartedAt -Status) still works and writes the documented defaults" {
@@ -269,7 +275,7 @@ try {
         foreach ($column in @("total_duration_ns", "load_duration_ns", "prompt_eval_count", "prompt_eval_duration_ns", "eval_count", "eval_duration_ns")) {
             Assert-Column $record $column "" "null"
         }
-        Assert-Column $record "schema_version" "2" "n"
+        Assert-Column $record "schema_version" "3" "n"
         Assert-True "call_id is a GUID" ([guid]::TryParse([string]$record.call_id, [ref][guid]::Empty))
         Assert-Column $record "profile" "" "s"
         Assert-Column $record "model_source" "" "s"
@@ -311,7 +317,7 @@ try {
             PromptChars = 5; EstPromptTokens = 2; Warnings = @("budget_exceeded", "output_truncated"); ErrorMessage = "detail text"
         } -Status "error"
         $record = (Read-Jsonl $caseRoot)[0] | ConvertFrom-Json
-        Assert-Column $record "schema_version" "2" "n"
+        Assert-Column $record "schema_version" "3" "n"
         Assert-Column $record "profile" "alpha" "s"
         Assert-Column $record "model_source" "profile" "s"
         Assert-Column $record "transport" "streaming" "s"
@@ -337,7 +343,7 @@ try {
         foreach ($column in @("attempts", "http_status", "thinking_chars", "timeout_sec", "context_window", "prompt_chars", "est_prompt_tokens")) {
             Assert-Column $record $column "0" "n"
         }
-        $csv = Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")
+        $csv = Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv")
         Assert-Equal "csv attempts" "0" $csv.attempts
         Assert-Equal "csv prompt_chars" "0" $csv.prompt_chars
     }
@@ -347,7 +353,7 @@ try {
             $caseRoot = New-CaseRoot
             Write-Record $caseRoot @{ ModelCalled = $value }
             $expected = $value.ToString().ToLowerInvariant()
-            Assert-Equal "csv" $expected (Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")).model_called
+            Assert-Equal "csv" $expected (Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv")).model_called
             Assert-Equal "jsonl text" $expected ("" + (((Read-Jsonl $caseRoot)[0] | ConvertFrom-Json).model_called).ToString().ToLowerInvariant())
             Assert-True "jsonl raw has a bare boolean" ((Read-Jsonl $caseRoot)[0].Contains('"model_called":' + $expected + ','))
         }
@@ -377,7 +383,7 @@ try {
                 $line = (Read-Jsonl $caseRoot)[0]
                 Assert-True "$cultureName jsonl context_window" ($line.Contains('"context_window":1234567,'))
                 Assert-True "$cultureName jsonl prompt_chars" ($line.Contains('"prompt_chars":7654321,'))
-                $csv = Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")
+                $csv = Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv")
                 Assert-Equal "$cultureName csv context_window" "1234567" $csv.context_window
                 Assert-Equal "$cultureName csv prompt_chars" "7654321" $csv.prompt_chars
                 Assert-Equal "$cultureName csv attempts" "3" $csv.attempts
@@ -421,9 +427,9 @@ try {
         Assert-Equal "no category" "a b c" (Get-ErrorColumn @{ ErrorMessage = "a`nb`rc" })
         $caseRoot = New-CaseRoot
         Write-Record $caseRoot @{ ErrorCategory = "http_5xx"; ErrorMessage = "line one`r`nline two`nline three" } -Status "error"
-        Assert-Equal "csv physical lines" 2 @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.csv"))).Count
+        Assert-Equal "csv physical lines" 2 @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.v3.csv"))).Count
         Assert-Equal "jsonl physical lines" 1 @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.jsonl"))).Count
-        Assert-Equal "csv error cell" "http_5xx: line one  line two line three" (Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")).error
+        Assert-Equal "csv error cell" "http_5xx: line one  line two line three" (Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv")).error
     }
 
     Test-Case "FR-216 the error is cut at 500 characters: 499 and 500 are kept whole, 501 and 5000 are cut to the first 500" {
@@ -514,7 +520,7 @@ try {
             Assert-Equal "lines" 4 $records.Count
             Assert-Equal "explicit call_id (JSONL)" $explicit $records[0].call_id
             Assert-Equal "run_id unchanged by -CallId" "wp2c-fix-run-id" $records[0].run_id
-            $csv = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv"))
+            $csv = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv"))
             Assert-Equal "explicit call_id (CSV)" $explicit $csv[0].call_id
             foreach ($index in 1, 2, 3) {
                 Assert-True "record $index has a generated GUID" ([guid]::TryParse([string]$records[$index].call_id, [ref][guid]::Empty))
@@ -550,15 +556,16 @@ try {
         } $legacyFile $CaseRoot
     }
 
-    Test-Case "AC-204 (a) no CSV: model-calls.csv is created with the 31-column header and one row; no v2 file" {
+    Test-Case "AC-204 (a) no CSV: model-calls.v3.csv is created with the 43-column header and one row (FR-712); no model-calls.csv and no v2 file" {
         $caseRoot = New-CaseRoot
         Write-Record $caseRoot
-        $csv = Join-Path $caseRoot "logs\model-calls.csv"
-        Assert-True "model-calls.csv exists" (Test-Path -LiteralPath $csv)
+        $csv = Join-Path $caseRoot "logs\model-calls.v3.csv"
+        Assert-True "model-calls.v3.csv exists" (Test-Path -LiteralPath $csv)
+        Assert-True "no model-calls.csv" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")))
         Assert-True "no model-calls.v2.csv" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.v2.csv")))
         $lines = @([System.IO.File]::ReadAllLines($csv))
         Assert-Equal "lines" 2 $lines.Count
-        Assert-Equal "header" $v2Header $lines[0].TrimStart([char]0xFEFF)
+        Assert-Equal "header" $v3Header $lines[0].TrimStart([char]0xFEFF)
     }
 
     Test-Case "AC-204 the baseline writer text produces the 14-column header the rule is tested against" {
@@ -571,32 +578,33 @@ try {
         Assert-Equal "legacy jsonl keys" ($legacyColumns -join ",") (((((Read-Jsonl $caseRoot)[0]) | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $_.Name }) -join ",")
     }
 
-    Test-Case "AC-204 (b)(c) a legacy 14-column CSV is left byte for byte unchanged (SHA-256); v2 rows go to model-calls.v2.csv: header and one row, then appended" {
+    Test-Case "AC-204 (b)(c) a legacy 14-column CSV is left byte for byte unchanged (SHA-256); v3 rows go to model-calls.v3.csv: header and one row, then appended" {
         $caseRoot = New-CaseRoot
         New-LegacyLogs $caseRoot
         $legacyCsv = Join-Path $caseRoot "logs\model-calls.csv"
-        $v2Csv = Join-Path $caseRoot "logs\model-calls.v2.csv"
+        $v3Csv = Join-Path $caseRoot "logs\model-calls.v3.csv"
         $hashBefore = Get-Sha256 $legacyCsv
         $sizeBefore = (Get-Item -LiteralPath $legacyCsv).Length
 
         Write-Record $caseRoot
-        Assert-Equal "legacy csv hash after one v2 call" $hashBefore (Get-Sha256 $legacyCsv)
-        Assert-True "v2 csv exists" (Test-Path -LiteralPath $v2Csv)
-        $lines = @([System.IO.File]::ReadAllLines($v2Csv))
-        Assert-Equal "v2 lines after the first call" 2 $lines.Count
-        Assert-Equal "v2 header" $v2Header $lines[0].TrimStart([char]0xFEFF)
+        Assert-Equal "legacy csv hash after one v3 call" $hashBefore (Get-Sha256 $legacyCsv)
+        Assert-True "v3 csv exists" (Test-Path -LiteralPath $v3Csv)
+        Assert-True "no v2 csv" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.v2.csv")))
+        $lines = @([System.IO.File]::ReadAllLines($v3Csv))
+        Assert-Equal "v3 lines after the first call" 2 $lines.Count
+        Assert-Equal "v3 header" $v3Header $lines[0].TrimStart([char]0xFEFF)
 
         Write-Record $caseRoot -Status "error"
         Write-Record $caseRoot
-        Assert-Equal "legacy csv hash after three v2 calls" $hashBefore (Get-Sha256 $legacyCsv)
+        Assert-Equal "legacy csv hash after three v3 calls" $hashBefore (Get-Sha256 $legacyCsv)
         Assert-Equal "legacy csv size" $sizeBefore (Get-Item -LiteralPath $legacyCsv).Length
-        $rows = @(Import-Csv -LiteralPath $v2Csv)
-        Assert-Equal "v2 rows after three calls" 3 $rows.Count
+        $rows = @(Import-Csv -LiteralPath $v3Csv)
+        Assert-Equal "v3 rows after three calls" 3 $rows.Count
         Assert-Equal "row statuses" "success,error,success" (($rows | ForEach-Object { $_.status }) -join ",")
-        foreach ($row in $rows) { Assert-Equal "every v2 row has 31 cells" 31 @($row.PSObject.Properties).Count }
+        foreach ($row in $rows) { Assert-Equal "every v3 row has 43 cells" 43 @($row.PSObject.Properties).Count }
     }
 
-    Test-Case "AC-204 legacy JSONL lines stay untouched: the first line is byte-identical and the new lines have 31 keys" {
+    Test-Case "AC-204 legacy JSONL lines stay untouched: the first line is byte-identical and the new lines have 43 keys" {
         $caseRoot = New-CaseRoot
         New-LegacyLogs $caseRoot
         $jsonl = Join-Path $caseRoot "logs\model-calls.jsonl"
@@ -612,25 +620,33 @@ try {
         Assert-Equal "lines" 2 $lines.Count
         Assert-Equal "first line" $legacyLine $lines[0]
         Assert-Equal "legacy line keys" 14 @(($lines[0] | ConvertFrom-Json).PSObject.Properties).Count
-        Assert-Equal "new line keys" 31 @(($lines[1] | ConvertFrom-Json).PSObject.Properties).Count
+        Assert-Equal "new line keys" 43 @(($lines[1] | ConvertFrom-Json).PSObject.Properties).Count
     }
 
-    Test-Case "AC-204 (d) a v2 header already in model-calls.csv: rows are appended there and no v2 file appears" {
+    Test-Case "AC-204 (d) FR-712: a v2 header in model-calls.csv and a v2 model-calls.v2.csv are both left unchanged; the rows go to model-calls.v3.csv" {
         $caseRoot = New-CaseRoot
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $caseRoot "logs"))
+        $csv = Join-Path $caseRoot "logs\model-calls.csv"
+        $v2Csv = Join-Path $caseRoot "logs\model-calls.v2.csv"
+        [System.IO.File]::WriteAllText($csv, $v2Header + "`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText($v2Csv, $v2Header + "`r`n", $utf8NoBom)
+        $csvHash = Get-Sha256 $csv
+        $v2Hash = Get-Sha256 $v2Csv
         Write-Record $caseRoot
         Write-Record $caseRoot -Status "error"
         Write-Record $caseRoot
-        $rows = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv"))
+        Assert-Equal "model-calls.csv unchanged" $csvHash (Get-Sha256 $csv)
+        Assert-Equal "model-calls.v2.csv unchanged" $v2Hash (Get-Sha256 $v2Csv)
+        $rows = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv"))
         Assert-Equal "rows" 3 $rows.Count
-        Assert-True "no model-calls.v2.csv" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.v2.csv")))
-        Assert-Equal "csv physical lines" 4 @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.csv"))).Count
+        Assert-Equal "csv physical lines" 4 @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.v3.csv"))).Count
     }
 
-    Test-Case "AC-204 (final QA N-10) a v2 CSV whose last row has no final newline: the new row starts on its own line (two rows read back, no joined cells), also after a lone CR" {
+    Test-Case "AC-204 (final QA N-10) a v3 CSV whose last row has no final newline: the new row starts on its own line (two rows read back, no joined cells), also after a lone CR" {
         foreach ($ending in @(@{ Name = "no final newline"; Strip = 2; Add = @() }, @{ Name = "final LF only"; Strip = 2; Add = @(10) }, @{ Name = "final CR only"; Strip = 2; Add = @(13) })) {
             $caseRoot = New-CaseRoot
             Write-Record $caseRoot
-            $csv = Join-Path $caseRoot "logs\model-calls.csv"
+            $csv = Join-Path $caseRoot "logs\model-calls.v3.csv"
             $bytes = [System.IO.File]::ReadAllBytes($csv)
             Assert-True "$($ending.Name): the created file ends with CR LF" ($bytes[$bytes.Length - 2] -eq 13 -and $bytes[$bytes.Length - 1] -eq 10)
             $cut = New-Object 'System.Collections.Generic.List[byte]'
@@ -642,7 +658,7 @@ try {
             $rows = @(Import-Csv -LiteralPath $csv)
             Assert-Equal "$($ending.Name): rows read back" 2 $rows.Count
             Assert-Equal "$($ending.Name): row statuses" "success,error" (($rows | ForEach-Object { $_.status }) -join ",")
-            foreach ($row in $rows) { Assert-Equal "$($ending.Name): every row has 31 cells" 31 @($row.PSObject.Properties).Count }
+            foreach ($row in $rows) { Assert-Equal "$($ending.Name): every row has 43 cells" 43 @($row.PSObject.Properties).Count }
             Assert-Equal "$($ending.Name): physical lines" 3 @([System.IO.File]::ReadAllLines($csv) | Where-Object { $_ -ne "" }).Count
             Assert-True "$($ending.Name): no v2 file" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.v2.csv")))
         }
@@ -651,47 +667,47 @@ try {
     Test-Case "AC-204 (final QA N-10) a file that already ends with a newline gets no blank line: three appended rows give exactly the header and three lines" {
         $caseRoot = New-CaseRoot
         foreach ($status in @("success", "error", "success")) { Write-Record $caseRoot -Status $status }
-        $lines = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.csv")))
+        $lines = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.v3.csv")))
         Assert-Equal "physical lines" 4 $lines.Count
         Assert-Equal "blank lines" 0 @($lines | Where-Object { $_ -eq "" }).Count
     }
 
-    Test-Case "AC-204 (e) a leading BOM on the header is ignored: with it and without it the v2 header is recognised, and a BOM plus legacy header is left alone" {
+    Test-Case "AC-204 (e) a leading BOM on the header is ignored: with it and without it the v3 header is recognised, and a BOM plus legacy header is left alone" {
         # the file the writer creates on this host begins with a BOM (Set-Content -Encoding UTF8 on PowerShell 5.1)
         $caseRoot = New-CaseRoot
         Write-Record $caseRoot
-        $bytes = [System.IO.File]::ReadAllBytes((Join-Path $caseRoot "logs\model-calls.csv"))
+        $bytes = [System.IO.File]::ReadAllBytes((Join-Path $caseRoot "logs\model-calls.v3.csv"))
         Assert-True "the created file has a BOM" ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
         Write-Record $caseRoot
-        Assert-Equal "appended after a BOM header" 2 @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")).Count
+        Assert-Equal "appended after a BOM header" 2 @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv")).Count
         Assert-True "still no v2 file" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.v2.csv")))
 
         # a header without a BOM
         $noBom = New-CaseRoot
         [void][System.IO.Directory]::CreateDirectory((Join-Path $noBom "logs"))
-        [System.IO.File]::WriteAllText((Join-Path $noBom "logs\model-calls.csv"), $v2Header + "`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $noBom "logs\model-calls.v3.csv"), $v3Header + "`r`n", $utf8NoBom)
         Write-Record $noBom
-        Assert-Equal "appended after a header without BOM" 1 @(Import-Csv -LiteralPath (Join-Path $noBom "logs\model-calls.csv")).Count
-        Assert-True "no v2 file for a BOM-less v2 header" (-not (Test-Path -LiteralPath (Join-Path $noBom "logs\model-calls.v2.csv")))
+        Assert-Equal "appended after a header without BOM" 1 @(Import-Csv -LiteralPath (Join-Path $noBom "logs\model-calls.v3.csv")).Count
+        Assert-True "no model-calls.csv for a BOM-less v3 header" (-not (Test-Path -LiteralPath (Join-Path $noBom "logs\model-calls.csv")))
 
-        # a BOM and the legacy header: untouched, rows go to the v2 file
+        # a BOM and the legacy header: untouched, rows go to the v3 file
         $legacyBom = New-CaseRoot
         [void][System.IO.Directory]::CreateDirectory((Join-Path $legacyBom "logs"))
         [System.IO.File]::WriteAllText((Join-Path $legacyBom "logs\model-calls.csv"), $legacyHeader + "`r`n", (New-Object System.Text.UTF8Encoding($true)))
         $hash = Get-Sha256 (Join-Path $legacyBom "logs\model-calls.csv")
         Write-Record $legacyBom
         Assert-Equal "legacy file with BOM unchanged" $hash (Get-Sha256 (Join-Path $legacyBom "logs\model-calls.csv"))
-        Assert-Equal "v2 rows" 1 @(Import-Csv -LiteralPath (Join-Path $legacyBom "logs\model-calls.v2.csv")).Count
+        Assert-Equal "v3 rows" 1 @(Import-Csv -LiteralPath (Join-Path $legacyBom "logs\model-calls.v3.csv")).Count
     }
 
-    Test-Case "AC-204 (f) model-calls.v2.csv with a foreign header: no CSV row is written anywhere, the JSONL line is, both CSV files are unchanged, and the call does not fail" {
+    Test-Case "AC-204 (f) model-calls.v3.csv with a foreign header: no CSV row is written anywhere, the JSONL line is, every CSV file is unchanged, and the call does not fail" {
         $caseRoot = New-CaseRoot
         New-LegacyLogs $caseRoot
         $legacyCsv = Join-Path $caseRoot "logs\model-calls.csv"
-        $v2Csv = Join-Path $caseRoot "logs\model-calls.v2.csv"
-        [System.IO.File]::WriteAllText($v2Csv, '"foo","bar"' + "`r`n" + '"1","2"' + "`r`n", $utf8NoBom)
+        $v3Csv = Join-Path $caseRoot "logs\model-calls.v3.csv"
+        [System.IO.File]::WriteAllText($v3Csv, '"foo","bar"' + "`r`n" + '"1","2"' + "`r`n", $utf8NoBom)
         $legacyHash = Get-Sha256 $legacyCsv
-        $v2Hash = Get-Sha256 $v2Csv
+        $v3Hash = Get-Sha256 $v3Csv
         $jsonlBefore = (Read-Jsonl $caseRoot).Count
 
         $thrown = $false
@@ -699,44 +715,46 @@ try {
         try { Write-Record $caseRoot -Status "success" 3>&1 | ForEach-Object { $warnings += $_ } } catch { $thrown = $true }
         Assert-True "the call did not throw" (-not $thrown)
         Assert-Equal "legacy csv unchanged" $legacyHash (Get-Sha256 $legacyCsv)
-        Assert-Equal "foreign v2 csv unchanged" $v2Hash (Get-Sha256 $v2Csv)
+        Assert-Equal "foreign v3 csv unchanged" $v3Hash (Get-Sha256 $v3Csv)
+        Assert-True "no v2 csv" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.v2.csv")))
         Assert-Equal "jsonl lines" ($jsonlBefore + 1) (Read-Jsonl $caseRoot).Count
-        Assert-Equal "the new jsonl line has 31 keys" 31 @((((Read-Jsonl $caseRoot)[-1]) | ConvertFrom-Json).PSObject.Properties).Count
+        Assert-Equal "the new jsonl line has 43 keys" 43 @((((Read-Jsonl $caseRoot)[-1]) | ConvertFrom-Json).PSObject.Properties).Count
         Assert-Equal "exactly one warning was raised" 1 @($warnings | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count
     }
 
-    Test-Case "AC-204 a foreign header in model-calls.csv (not the legacy one) is also left alone and rows go to the v2 file; an empty model-calls.csv likewise" {
+    Test-Case "AC-204 a foreign header in model-calls.csv (not the legacy one) is also left alone and rows go to the v3 file; an empty model-calls.csv likewise" {
         $foreign = New-CaseRoot
         [void][System.IO.Directory]::CreateDirectory((Join-Path $foreign "logs"))
         [System.IO.File]::WriteAllText((Join-Path $foreign "logs\model-calls.csv"), '"a","b","c"' + "`r`n", $utf8NoBom)
         $hash = Get-Sha256 (Join-Path $foreign "logs\model-calls.csv")
         Write-Record $foreign
         Assert-Equal "foreign csv unchanged" $hash (Get-Sha256 (Join-Path $foreign "logs\model-calls.csv"))
-        Assert-Equal "v2 rows" 1 @(Import-Csv -LiteralPath (Join-Path $foreign "logs\model-calls.v2.csv")).Count
+        Assert-Equal "v3 rows" 1 @(Import-Csv -LiteralPath (Join-Path $foreign "logs\model-calls.v3.csv")).Count
 
         $empty = New-CaseRoot
         [void][System.IO.Directory]::CreateDirectory((Join-Path $empty "logs"))
         [System.IO.File]::WriteAllBytes((Join-Path $empty "logs\model-calls.csv"), [byte[]]@())
         Write-Record $empty
         Assert-Equal "empty csv still empty" 0 (Get-Item -LiteralPath (Join-Path $empty "logs\model-calls.csv")).Length
-        Assert-Equal "v2 rows after an empty csv" 1 @(Import-Csv -LiteralPath (Join-Path $empty "logs\model-calls.v2.csv")).Count
+        Assert-Equal "v3 rows after an empty csv" 1 @(Import-Csv -LiteralPath (Join-Path $empty "logs\model-calls.v3.csv")).Count
     }
 
-    Test-Case "AC-204 a header that differs by one column name, one column or the order is not a v2 header" {
+    Test-Case "AC-204 a header that differs by one column name, one column or the order is not a v3 header: the v3 file is left unchanged and the row is skipped" {
         $variants = @{
-            "one name changed" = ($v2Header -replace '"warnings"$', '"warning"')
-            "one column fewer" = ($v2Header -replace ',"warnings"$', '')
-            "order swapped"    = ($v2Header -replace '"attempts","error_category"', '"error_category","attempts"')
+            "one name changed" = ($v3Header -replace '"egress"$', '"egres"')
+            "one column fewer" = ($v3Header -replace ',"egress"$', '')
+            "order swapped"    = ($v3Header -replace '"attempts","error_category"', '"error_category","attempts"')
         }
         foreach ($variantName in $variants.Keys) {
             $caseRoot = New-CaseRoot
             [void][System.IO.Directory]::CreateDirectory((Join-Path $caseRoot "logs"))
-            $csv = Join-Path $caseRoot "logs\model-calls.csv"
+            $csv = Join-Path $caseRoot "logs\model-calls.v3.csv"
             [System.IO.File]::WriteAllText($csv, $variants[$variantName] + "`r`n", $utf8NoBom)
             $hash = Get-Sha256 $csv
-            Write-Record $caseRoot
-            Assert-Equal "$variantName : model-calls.csv unchanged" $hash (Get-Sha256 $csv)
-            Assert-True "$variantName : rows went to the v2 file" (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.v2.csv"))
+            Write-Record $caseRoot 3>$null
+            Assert-Equal "$variantName : model-calls.v3.csv unchanged" $hash (Get-Sha256 $csv)
+            Assert-True "$variantName : no row went to model-calls.csv" (-not (Test-Path -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv")))
+            Assert-Equal "$variantName : the JSONL line is written" 1 (Read-Jsonl $caseRoot).Count
         }
     }
 
@@ -933,12 +951,12 @@ exit 0
         foreach ($line in $lines) { $ids[[string]($line | ConvertFrom-Json).call_id] = $true }
         Assert-Equal "distinct call_id" 160 $ids.Count
 
-        $csvLines = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.csv")) | Where-Object { $_.Trim() -ne "" })
+        $csvLines = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.v3.csv")) | Where-Object { $_.Trim() -ne "" })
         Assert-Equal "CSV lines" 161 $csvLines.Count
-        $headers = @($csvLines | Where-Object { $_.TrimStart([char]0xFEFF) -ceq $v2Header })
+        $headers = @($csvLines | Where-Object { $_.TrimStart([char]0xFEFF) -ceq $v3Header })
         Assert-Equal "CSV header lines" 1 $headers.Count
-        Assert-Equal "CSV header is the first line" $v2Header ($csvLines[0].TrimStart([char]0xFEFF))
-        $rows = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.csv"))
+        Assert-Equal "CSV header is the first line" $v3Header ($csvLines[0].TrimStart([char]0xFEFF))
+        $rows = @(Import-Csv -LiteralPath (Join-Path $caseRoot "logs\model-calls.v3.csv"))
         Assert-Equal "CSV rows" 160 $rows.Count
         $csvIds = @{}
         foreach ($row in $rows) { $csvIds[[string]$row.call_id] = $true }
@@ -973,7 +991,7 @@ exit 0
     Test-Case "AC-317 / RN-10 bytes: a new JSONL and CSV start with one BOM, later appends add none, every line ends CRLF, and the bytes equal what Add-Content -Encoding UTF8 writes" {
         $caseRoot = New-CaseRoot
         1..3 | ForEach-Object { Write-Record $caseRoot @{ CallId = "bom-$_" } }
-        foreach ($name in @("model-calls.jsonl", "model-calls.csv")) {
+        foreach ($name in @("model-calls.jsonl", "model-calls.v3.csv")) {
             $bytes = Get-FileBytesList (Join-Path $caseRoot "logs\$name")
             Assert-True "$name starts with the BOM" ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
             Assert-Equal "$name BOM count" 1 (Get-BomCount $bytes)
@@ -987,11 +1005,11 @@ exit 0
         $reference = Join-Path $caseRoot "reference.jsonl"
         foreach ($line in $jsonLines) { Add-Content -Path $reference -Value $line -Encoding UTF8 }
         Assert-Equal "JSONL bytes equal Add-Content output" (Get-Sha256 $reference) (Get-Sha256 (Join-Path $caseRoot "logs\model-calls.jsonl"))
-        $csvAll = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.csv"), $utf8NoBom) | ForEach-Object { $_.TrimStart([char]0xFEFF) })
+        $csvAll = @([System.IO.File]::ReadAllLines((Join-Path $caseRoot "logs\model-calls.v3.csv"), $utf8NoBom) | ForEach-Object { $_.TrimStart([char]0xFEFF) })
         $referenceCsv = Join-Path $caseRoot "reference.csv"
         $csvAll | Select-Object -First 2 | Set-Content -LiteralPath $referenceCsv -Encoding UTF8
         $csvAll | Select-Object -Skip 2 | Add-Content -LiteralPath $referenceCsv -Encoding UTF8
-        Assert-Equal "CSV bytes equal Set-Content/Add-Content output" (Get-Sha256 $referenceCsv) (Get-Sha256 (Join-Path $caseRoot "logs\model-calls.csv"))
+        Assert-Equal "CSV bytes equal Set-Content/Add-Content output" (Get-Sha256 $referenceCsv) (Get-Sha256 (Join-Path $caseRoot "logs\model-calls.v3.csv"))
     }
 
     Test-Case "AC-317 a writer with -LockWaitMs 300 against a child holding the mutex waits, warns once, writes its record and exits 0; the reader reports LockTimedOut and still reads" {
@@ -1098,7 +1116,7 @@ exit 0
         Assert-Equal "mandatory parameters" "Root,Agent,Model,StartedAt,Status" ($mandatory -join ",")
         $names = @($parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
         Assert-Equal "first parameters in order" "Root,Agent,Model,StartedAt,Status,Response,ErrorMessage" (($names | Select-Object -First 7) -join ",")
-        Assert-Equal "parameter count" 24 $names.Count
+        Assert-Equal "parameter count" 36 $names.Count
     }
 
     Test-Case "NFR-202 static: the writer never reads Exception.Message for the record (the only use is the display-only warning in the catch)" {

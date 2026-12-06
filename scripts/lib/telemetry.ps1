@@ -392,6 +392,10 @@ function Write-HarnessModelTelemetry {
         foreach ($property in $record.PSObject.Properties) {
             $value = $property.Value
             if ($value -is [bool]) { $value = $value.ToString().ToLowerInvariant() }
+            # D-725: a cost in fixed decimal notation with the invariant culture (0.00003), never 3E-05.
+            elseif ($property.Name -ceq 'cost_usd' -and ($value -is [double] -or $value -is [single] -or $value -is [decimal])) {
+                $value = ([decimal]$value).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            }
             $csvFields[$property.Name] = $value
         }
         $csvLines = @(([pscustomobject]$csvFields) | ConvertTo-Csv -NoTypeInformation)

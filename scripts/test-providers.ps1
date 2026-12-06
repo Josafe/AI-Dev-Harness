@@ -1174,6 +1174,10 @@ try {
         }
         Assert-True "v3 CSV" (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs\model-calls.v3.csv"))
         Assert-Equal "v3 CSV rows" 3 (@([System.IO.File]::ReadAllLines((Join-Path $script:p7Logs "logs\model-calls.v3.csv"))).Count - 1)
+        # D-725: small costs in fixed decimal notation, invariant culture, never exponent notation.
+        $csvText = [System.IO.File]::ReadAllText((Join-Path $script:p7Logs "logs\model-calls.v3.csv"))
+        Assert-Equal "v3 CSV cost_usd" "0|0.00003|0.0000795" ((@($csvText | ConvertFrom-Csv) | ForEach-Object { $_.cost_usd }) -join "|")
+        Assert-True "no exponent in the v3 CSV" (-not ($csvText -cmatch '\dE-\d'))
         Assert-True "no v2 CSV" (-not (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs\model-calls.v2.csv")))
         Assert-True "no v1 CSV" (-not (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs\model-calls.csv")))
     }

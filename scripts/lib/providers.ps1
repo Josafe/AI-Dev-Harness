@@ -1210,16 +1210,40 @@ function ConvertTo-ProviderCliCommandLine {
 
 # The environment changes of FR-705 over a copy of the harness environment: an ordered map
 # of name -> value, where $null removes the variable. ANTHROPIC_API_KEY is removed unless
-# useApiKey is true (then it is the value of apiKeyEnv); the two CLAUDE_CODE_* variables are
-# set to 1. No other config value enters the environment.
+# useApiKey is true (then it is the value of apiKeyEnv); every variable named by any
+# registry provider's apiKeyEnv (-KeyVariables) is removed too (D-726), so the child never
+# sees another provider's key; the two CLAUDE_CODE_* variables are set to 1. No other
+# config value enters the environment.
 function Get-ProviderCliEnvironmentChanges {
-    param([Parameter(Mandatory = $true)]$Provider, [AllowNull()][string]$Secret)
+    param([Parameter(Mandatory = $true)]$Provider, [AllowNull()][string]$Secret, [AllowNull()][AllowEmptyCollection()][string[]]$KeyVariables = @())
 
     $changes = [ordered]@{}
     $useApiKey = ($null -ne $Provider.PSObject.Properties['useApiKey'] -and $Provider.useApiKey -eq $true)
     if ($useApiKey) { $changes['ANTHROPIC_API_KEY'] = $Secret } else { $changes['ANTHROPIC_API_KEY'] = $null }
+    foreach ($name in @($KeyVariables)) {
+        if ([string]::IsNullOrWhiteSpace([string]$name)) { continue }
+        # D-726: the one exception is ANTHROPIC_API_KEY, already decided above.
+        if ([string]::Equals([string]$name, 'ANTHROPIC_API_KEY', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($changes.Contains([string]$name)) { continue }
+        $changes[[string]$name] = $null
+    }
     foreach ($name in $script:ProviderCliFixedEnvironment) { $changes[$name] = '1' }
     return $changes
+}
+
+# D-726: the apiKeyEnv names of every provider of the registry (the implicit ollama
+# provider has none).
+function Get-ProviderKeyVariables {
+    param([AllowNull()]$Registry)
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    if ($null -eq $Registry -or $null -eq $Registry.PSObject.Properties['providers'] -or $null -eq $Registry.providers) { return [string[]]@() }
+    foreach ($member in @($Registry.providers.PSObject.Properties)) {
+        $p = $member.Value
+        if ($null -eq $p -or $null -eq $p.PSObject.Properties['apiKeyEnv']) { continue }
+        $name = [string]$p.apiKeyEnv
+        if (-not [string]::IsNullOrWhiteSpace($name) -and -not $names.Contains($name)) { $names.Add($name) }
+    }
+    return [string[]]$names.ToArray()
 }
 
 # The one function of this file that starts an operating-system process (NFR-703): the
@@ -1431,7 +1455,8 @@ function Invoke-ProviderCliCall {
         [AllowNull()][string]$LocalApplicationDataRoot,
         [int]$TimeoutSec = 600,
         [AllowNull()]$ProcessHost = $null,
-        [bool]$StripThinking = $true
+        [bool]$StripThinking = $true,
+        [AllowNull()][AllowEmptyCollection()][string[]]$KeyVariables = @()
     )
 
     $outcome = [ordered]@{ attempts = 0; modelCalled = $false; isolation = $null; warnings = @(); failure = $null; mapped = $null }
@@ -1454,7 +1479,7 @@ function Invoke-ProviderCliCall {
     if (-not $folder.allowed) { return (& $fail 'provider_unavailable' 'call_folder_in_repository') }
     $encoding = New-Object System.Text.UTF8Encoding($false)
     $systemFile = [System.IO.Path]::Combine($folder.path, 'system-prompt.txt')
-    $environment = Get-ProviderCliEnvironmentChanges -Provider $Provider -Secret $Secret
+    $environment = Get-ProviderCliEnvironmentChanges -Provider $Provider -Secret $Secret -KeyVariables $KeyVariables
     $envSet = @($environment.Keys | Where-Object { $null -ne $environment[$_] } | ForEach-Object { [string]$_ })
     $host_ = $ProcessHost
     if ($null -eq $host_) { $host_ = New-ProviderCliProcessHost }
@@ -1667,7 +1692,7 @@ function Invoke-AgentProviderModel {
 
         # 4c. claude-cli: one process for the call (FR-705), no retry.
         if ($providerType -ceq 'claude-cli') {
-            $cli = Invoke-ProviderCliCall -Provider $Provider -Command $cliCommand.path -Model $model -System $System -Prompt $Prompt -Secret $secret -Meter $meter -CallId $callId -HarnessRoot $HarnessRoot -TargetRoot $TargetRoot -LocalApplicationDataRoot $LocalApplicationDataRoot -TimeoutSec $(if ($null -ne $Execution.timeoutSec) { [int]$Execution.timeoutSec } else { 600 }) -ProcessHost $ProcessHost -StripThinking ([bool]$Registry.defaults.stripThinking)
+            $cli = Invoke-ProviderCliCall -Provider $Provider -Command $cliCommand.path -Model $model -System $System -Prompt $Prompt -Secret $secret -Meter $meter -CallId $callId -HarnessRoot $HarnessRoot -TargetRoot $TargetRoot -LocalApplicationDataRoot $LocalApplicationDataRoot -TimeoutSec $(if ($null -ne $Execution.timeoutSec) { [int]$Execution.timeoutSec } else { 600 }) -ProcessHost $ProcessHost -StripThinking ([bool]$Registry.defaults.stripThinking) -KeyVariables (Get-ProviderKeyVariables -Registry $Registry)
             $attempts = $cli.attempts
             $modelCalled = $cli.modelCalled
             $cliIsolation = $cli.isolation

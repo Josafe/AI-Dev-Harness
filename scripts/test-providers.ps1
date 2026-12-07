@@ -1408,6 +1408,46 @@ try {
         finally { foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) } }
     }
 
+    Test-Provider "AC-704 claude-cli environment (D-726): every variable named by a registry provider's apiKeyEnv is dropped from the child; ANTHROPIC_API_KEY stays only with useApiKey" {
+        $names = @("ANTHROPIC_API_KEY", $script:anthropicKeyVariable, $script:openAiKeyVariable)
+        $saved = @{}
+        foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+        $otherKey = "p7e-other-provider-key-" + [guid]::NewGuid().ToString("N")
+        # lmstudio (local, openai-compatible) names a key variable too: any provider counts.
+        $withLocalKey = { param($c) Set-Member $c.providers."lmstudio" "apiKeyEnv" $script:openAiKeyVariable }
+        try {
+            [Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", "parent-anthropic-value")
+            [Environment]::SetEnvironmentVariable($script:anthropicKeyVariable, $script:canary)
+            [Environment]::SetEnvironmentVariable($script:openAiKeyVariable, $otherKey)
+            $registry = ConvertTo-HarnessRegistry -Config (& { $c = Get-BaseFixture; & $withLocalKey $c; $c })
+            Assert-Equal "the key variables of the registry" "$($script:openAiKeyVariable),$($script:anthropicKeyVariable)" ((Get-ProviderKeyVariables -Registry $registry) -join ",")
+
+            $plan = New-CliFakeHost
+            $result = Invoke-CliCall -FakeHost $plan -Edit $withLocalKey
+            Assert-Equal "plan: status" "ok" $result.status
+            foreach ($name in $names) { Assert-True "plan: no $name in the child" (-not $plan.State.ChildEnv.ContainsKey($name)) }
+            Assert-True "plan: no key value anywhere in the child environment" (@($plan.State.ChildEnv.Values | Where-Object { $_ -ceq $script:canary -or $_ -ceq $otherKey }).Count -eq 0)
+            Assert-Equal "plan: envSet unchanged (dropped names are not set)" "CLAUDE_CODE_DISABLE_AUTO_MEMORY,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" (@($result.meta.isolation.envSet) -join ",")
+
+            $key = New-CliFakeHost
+            $keyed = Invoke-CliCall -FakeHost $key -Edit { param($c) & $withLocalKey $c; Set-Member $c.providers."claude-plan" "useApiKey" $true; Set-Member $c.providers."claude-plan" "apiKeyEnv" $script:anthropicKeyVariable }
+            Assert-Equal "useApiKey: status" "ok" $keyed.status
+            Assert-Equal "useApiKey: ANTHROPIC_API_KEY stays, from apiKeyEnv" $script:canary $key.State.ChildEnv["ANTHROPIC_API_KEY"]
+            Assert-True "useApiKey: its own apiKeyEnv variable is dropped" (-not $key.State.ChildEnv.ContainsKey($script:anthropicKeyVariable))
+            Assert-True "useApiKey: another provider's key is dropped" (-not $key.State.ChildEnv.ContainsKey($script:openAiKeyVariable))
+            Assert-Equal "useApiKey: envSet" "ANTHROPIC_API_KEY,CLAUDE_CODE_DISABLE_AUTO_MEMORY,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" (@($keyed.meta.isolation.envSet) -join ",")
+
+            # apiKeyEnv may name ANTHROPIC_API_KEY itself: the exception keeps it.
+            [Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", $script:canary)
+            $self = New-CliFakeHost
+            $selfRun = Invoke-CliCall -FakeHost $self -Edit { param($c) & $withLocalKey $c; Set-Member $c.providers."claude-plan" "useApiKey" $true; Set-Member $c.providers."claude-plan" "apiKeyEnv" "ANTHROPIC_API_KEY" }
+            Assert-Equal "apiKeyEnv ANTHROPIC_API_KEY: status" "ok" $selfRun.status
+            Assert-Equal "apiKeyEnv ANTHROPIC_API_KEY: kept" $script:canary $self.State.ChildEnv["ANTHROPIC_API_KEY"]
+            Assert-True "apiKeyEnv ANTHROPIC_API_KEY: the other keys dropped" (-not $self.State.ChildEnv.ContainsKey($script:anthropicKeyVariable) -and -not $self.State.ChildEnv.ContainsKey($script:openAiKeyVariable))
+        }
+        finally { foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) } }
+    }
+
     Test-Provider "AC-704 claude-cli command: .cmd, .bat, .ps1 and a missing file are refused before the start; 'claude' resolves through PATH in folder order, so a claude.cmd first is refused" {
         $rows = @(
             @{ Command = (Join-Path $script:cliOther "claude.cmd"); Detail = "command_not_exe" },

@@ -694,6 +694,11 @@ The owner's words, in reply to the table of recommendations: "Accept all". D-701
 - **D-724** (package C, Q3) the `manifest.ps1` invariant allows exit 5 only for a failed run with category `spend_limit_exceeded`.
 - **D-725** (package C, Q4) costs in the CSV and the console use fixed decimal notation with the invariant culture (e.g. `0.00003`), never exponent notation.
 
+2026-12-07, package D review; owner decisions accepted 2026-12-07.
+
+- **D-726** (package D review) the `claude-cli` child environment drops every variable named by any registry provider's `apiKeyEnv`. The exception is `ANTHROPIC_API_KEY`, which stays when `useApiKey` is true. The code is `Get-ProviderCliEnvironmentChanges` in `scripts/lib/providers.ps1`; `scripts/test-providers.ps1` has an AC-704 environment row and a mutation proof (an environment that keeps another provider's key fails).
+- **D-727** (package D review, Q1) `scripts/test-escalation.ps1` may make a second one-line patch of the temporary copy of `lib\providers.ps1`, under the D-721 rules (exactly one match asserted; temp copy only; no test-only parameter): the default process host (`New-ProviderCliProcessHost`) is replaced by a fake, so one `claude-cli` step runs end to end through the CLI. The suite asserts that the manifest's `egress[]` entry holds `isolation` {`settingsSha256`, `envSet`, `callFolder`} and that the manifest validates against the schema.
+
 ## Open Questions
 
 None for the owner. Every question of Revision 0 is closed:

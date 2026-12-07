@@ -263,7 +263,17 @@
             }
           },
           "optInSha256": { "type": ["string", "null"], "pattern": "\\A[0-9a-f]{64}\\z" },
-          "notCovered": { "type": "array", "items": { "type": "string" } }
+          "notCovered": { "type": "array", "items": { "type": "string" } },
+          "isolation": {
+            "$comment": "Package D (FR-714): claude-cli only.",
+            "type": "object",
+            "required": ["settingsSha256", "envSet", "callFolder"],
+            "properties": {
+              "settingsSha256": { "type": "string", "pattern": "\\A[0-9a-f]{64}\\z" },
+              "envSet": { "type": "array", "items": { "type": "string" } },
+              "callFolder": { "type": ["string", "null"] }
+            }
+          }
         }
       }
     },

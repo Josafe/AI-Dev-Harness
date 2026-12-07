@@ -1203,13 +1203,11 @@ function Get-HarnessCliProviderList {
         if ([string]$provider.type -ceq 'claude-cli') {
             $commandName = $null
             if ($null -ne $provider.PSObject.Properties['command']) { $commandName = [string]$provider.command }
-            $resolved = $null
-            if (-not [string]::IsNullOrWhiteSpace($commandName)) {
-                $found = @(Get-Command -Name $commandName -CommandType Application -ErrorAction SilentlyContinue)
-                if ($found.Count -gt 0) { $resolved = [string]$found[0].Source }
-            }
-            $entry.command = $resolved
-            $entry.isExe = ($null -ne $resolved -and $resolved.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase))
+            # Package D: the runner's own resolution (FR-705), so doctor shows the file a
+            # call would start.
+            $resolved = Resolve-ProviderCliCommand -Command $commandName
+            $entry.command = $resolved.path
+            $entry.isExe = [bool]$resolved.isExe
         }
         $list.Add($entry)
     }
@@ -2001,6 +1999,11 @@ function Invoke-HarnessCliStepEvent {
         $entry = ConvertTo-HarnessCliOrdered -Value $egressEntry
         $entry.parts = @(@($egressEntry.parts) | Where-Object { $null -ne $_ } | ForEach-Object { ConvertTo-HarnessCliOrdered -Value $_ })
         $entry.notCovered = @(@($egressEntry.notCovered) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+        # Package D (FR-714): the claude-cli isolation, with envSet kept as a list.
+        if ($null -ne $egressEntry.PSObject.Properties['isolation'] -and $null -ne $egressEntry.isolation) {
+            $isolation = $egressEntry.isolation
+            $entry.isolation = [ordered]@{ settingsSha256 = [string]$isolation.settingsSha256; envSet = @(@($isolation.envSet) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }); callFolder = $(if ($null -ne $isolation.callFolder) { [string]$isolation.callFolder } else { $null }) }
+        }
         $contextFiles = @()
         if (@($entry.parts | Where-Object { [string]$_.name -ceq 'repository-context' }).Count -gt 0 -and $null -ne $Run.Manifest.context) {
             $contextFiles = @(@($Run.Manifest.context.files) | Where-Object { $null -ne $_ } | ForEach-Object { [ordered]@{ path = [string]$_.path; sha256 = [string]$_.sha256 } })

@@ -354,6 +354,14 @@ try {
     $baseLine = "if ([string]::IsNullOrWhiteSpace(`$base)) { `$base = [Environment]::GetFolderPath('ApplicationData') }"
     if (([regex]::Matches($providersText, [regex]::Escape($baseLine))).Count -ne 1) { Stop-Suite "the opt-in base line of providers.ps1 was not found exactly once" }
     [System.IO.File]::WriteAllText($providersCopy, $providersText.Replace($baseLine, "if ([string]::IsNullOrWhiteSpace(`$base)) { `$base = '" + $script:appData + "' }"), $utf8NoBom)
+    # D-727: the default process host of the claude-cli runner in the copy only, replaced by
+    # the suite's fake ($global:EscalationCliHost), under the D-721 rules: one line, exactly
+    # one match, no test-only parameter. With no fake set, a claude-cli call starts nothing.
+    $providersText = [System.IO.File]::ReadAllText($providersCopy)
+    $hostLine = "if (`$null -eq `$host_) { `$host_ = New-ProviderCliProcessHost }"
+    if (([regex]::Matches($providersText, [regex]::Escape($hostLine))).Count -ne 1) { Stop-Suite "the default process host line of providers.ps1 was not found exactly once (D-727)" }
+    [System.IO.File]::WriteAllText($providersCopy, $providersText.Replace($hostLine, "if (`$null -eq `$host_) { `$host_ = `$global:EscalationCliHost }"), $utf8NoBom)
+    $global:EscalationCliHost = $null
 
     $routes = Get-ForbiddenRoutes
     if ($routes.Found.Count -gt 0) { Stop-Suite "guard 4 after the copies: found: $($routes.Found -join ', ')" }
@@ -1077,6 +1085,72 @@ try {
             Set-SuitePriceTable
             Clear-SuiteLedger
         }
+
+        # -------------------------------------------------------------------
+        # D-727: one claude-cli step end to end through the CLI (the real
+        # propose-change.ps1), with the fake process host of the patched copy.
+        # -------------------------------------------------------------------
+
+        Test-Escalation "D-727 claude-cli through the CLI: one step with the fake process host; egress[] holds isolation {settingsSha256, envSet, callFolder}; the manifest validates against the schema" {
+            $binFolder = Join-Path $tempRoot "cli-bin"
+            [void][System.IO.Directory]::CreateDirectory($binFolder)
+            $cliExe = Join-Path $binFolder "claude.exe"
+            # An empty file: the runner only resolves it; the fake host starts nothing.
+            [System.IO.File]::WriteAllBytes($cliExe, [byte[]]@())
+            $configText = (Get-SuiteConfigText -DeveloperAgent '{ "profile": "plan" }')
+            $configText = $configText.Replace('"providers": {', '"providers": {' + "`n" + '    "claude-plan": { "type": "claude-cli", "command": ' + (ConvertTo-Json -InputObject $cliExe) + ' },')
+            $configText = $configText.Replace('"profiles": {', '"profiles": {' + "`n" + '    "plan": { "provider": "claude-plan", "model": "claude-cli-test-model", "contextWindow": 200000, "timeoutSec": 600, "reservedOutputTokens": 8192, "charsPerToken": 3.5 },')
+            Set-SuiteConfig $configText
+            Set-SuitePriceTable -Models ($script:spendModels + ', { "match": "claude-cli-test-model", "input": 1, "output": 5 }')
+            Clear-SuiteLedger
+            $target = Get-ApprovedTarget
+            Write-SuiteOptIn -Target $target -Providers @("claude-plan")
+            $global:EscalationHttp.Requests.Clear()
+
+            $stdout = ConvertTo-Json -Compress -InputObject ([ordered]@{ type = "result"; subtype = "success"; is_error = $false; result = $fixture["valid-create.md"]; session_id = "s1"; total_cost_usd = 0.0123; usage = [ordered]@{ input_tokens = 20; output_tokens = 5 } })
+            $state = [pscustomobject]@{ Starts = 0; Spec = $null; FolderSeen = $null }
+            $global:EscalationCliHost = [pscustomobject]@{
+                Start      = { param([hashtable]$Spec) $state.Starts++; $state.Spec = $Spec; $state.FolderSeen = [System.IO.Directory]::Exists([string]$Spec.WorkingDirectory); return [pscustomobject]@{ Id = 4242 } }.GetNewClosure()
+                WaitStdin  = { param($Handle, [int]$Milliseconds) return $true }
+                WaitExit   = { param($Handle, [int]$Milliseconds) return $true }
+                HasExited  = { param($Handle) return $true }
+                Kill       = { param($Handle) }
+                ExitCode   = { param($Handle) return 0 }
+                ReadOutput = { param($Handle, [int]$Milliseconds) return [pscustomobject]@{ stdout = $stdout; stderr = "" } }.GetNewClosure()
+                TaskKill   = { param([int]$ProcessId) }
+                Dispose    = { param($Handle) }
+            }
+            try {
+                $run = Invoke-SuiteCli -Command "develop" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Task = "Implement the slug helper."; RunId = (New-RunId "cli-d727") })
+            }
+            finally { $global:EscalationCliHost = $null }
+            Assert-Equal "exit ($(Get-ProtocolErrorLine $run))" 0 $run.ExitCode
+            Assert-Equal "one start of the fake host" 1 $state.Starts
+            Assert-Equal "the resolved command" $cliExe ([string]$state.Spec.FilePath)
+            Assert-True "the call folder existed during the call" ([bool]$state.FolderSeen)
+            Assert-Equal "no HTTP request" 0 $global:EscalationHttp.Requests.Count
+            # D-726 through the CLI: the other providers' key variables are dropped.
+            foreach ($name in @($script:keyVariable, $script:oaKeyVariable, "ANTHROPIC_API_KEY")) {
+                Assert-True "the child environment drops $name" ($state.Spec.Environment.Contains($name) -and $null -eq $state.Spec.Environment[$name])
+            }
+            $steps = @(Get-Steps $run.Manifest "develop-generate")
+            Assert-Equal "one step on claude-cli" "1|plan|claude-plan|claude-cli|remote|succeeded|True" ("$($steps[0].step)|$($steps[0].profile)|$($steps[0].provider)|$($steps[0].providerType)|$($steps[0].location)|$($steps[0].outcome)|$($steps[0].egress)")
+            $egress = @($run.Manifest.egress)
+            Assert-Equal "one egress entry" 1 $egress.Count
+            Assert-Equal "egress type and host" "develop-generate|claude-cli|claude-cli" ("$($egress[0].stage)|$($egress[0].providerType)|$($egress[0].endpointHost)")
+            Assert-True "egress has isolation" ($null -ne $egress[0].PSObject.Properties["isolation"] -and $null -ne $egress[0].isolation)
+            $literal = '{"disableAllHooks":true,"autoMemoryEnabled":false,"claudeMdExcludes":["**/CLAUDE.md","**/CLAUDE.local.md"]}'
+            Assert-Equal "isolation.settingsSha256" (Get-TextSha $literal) ([string]$egress[0].isolation.settingsSha256)
+            Assert-Equal "isolation.envSet" "CLAUDE_CODE_DISABLE_AUTO_MEMORY,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" (@($egress[0].isolation.envSet) -join ",")
+            Assert-Equal "isolation.callFolder is the folder of the call" ([string]$state.Spec.WorkingDirectory) ([string]$egress[0].isolation.callFolder)
+            Assert-True "the call folder is deleted" (-not [System.IO.Directory]::Exists([string]$egress[0].isolation.callFolder))
+            Assert-Equal "notCovered" "managed-policy-instructions,cli-own-traffic" (@($egress[0].notCovered) -join ",")
+            $check = Test-HarnessManifest -Manifest $run.Manifest
+            Assert-True "the manifest validates against the schema ($(@($check.errors) -join ', '))" $check.valid
+            Set-SuiteConfig (Get-SuiteConfigText)
+            Set-SuitePriceTable
+            Clear-SuiteLedger
+        }
     }
     finally {
         foreach ($variable in @($savedSpendKeys.Keys)) { [Environment]::SetEnvironmentVariable($variable, $savedSpendKeys[$variable]) }
@@ -1084,6 +1158,135 @@ try {
         Set-SuiteConfig (Get-SuiteConfigText)
         Set-SuitePriceTable
         Clear-SuiteLedger
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-711 (FR-715): the standalone flow from a plain PowerShell process with no Claude
+    # Code variable: approve, develop, proposal check -Verify, the files copied by the
+    # suite as a human would, record -Executor human. Each command is one child
+    # powershell.exe that runs the copied harness.ps1 through the engine fake host (the
+    # fake Ollama of tests\lib\engine-fake-host.ps1), with every CLAUDE* variable removed.
+    # -----------------------------------------------------------------------
+
+    $standaloneDriverSource = @'
+param([string]$FakeHost, [string]$ScenarioFile)
+$names = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'CLAUDE*' } | ForEach-Object { $_.Name })
+Write-Output ("STANDALONE-CLAUDE-VARIABLES: " + $names.Count)
+& $FakeHost -ScenarioFile $ScenarioFile
+exit $LASTEXITCODE
+'@
+
+    function Invoke-StandaloneCommand {
+        param([string]$Label, [string[]]$Arguments, [string]$Answer = "")
+        $scenarioFile = Join-Path $casesDirectory "standalone-$Label.scenario.json"
+        $generateSteps = @()
+        if ($Answer -ne "") { $generateSteps = @([ordered]@{ kind = "ok"; response = $Answer }) }
+        $scenario = [ordered]@{
+            script          = (Join-Path $harnessRoot "scripts\harness.ps1")
+            arguments       = [ordered]@{}
+            argumentList    = @($Arguments)
+            taskFile        = ""
+            callLog         = (Join-Path $casesDirectory "standalone-$Label.calls.jsonl")
+            typedExceptions = $false
+            runId           = ""
+            webResponseMock = (Join-Path $tempRoot "mocks\fake-web-response.ps1")
+            fakeSleep       = $false
+            sleepLog        = (Join-Path $casesDirectory "standalone-$Label.sleeps.txt")
+            tags            = [ordered]@{ repeatLast = $true; steps = @([ordered]@{ kind = "ok"; models = @("test-model-one", "test-model-two") }) }
+            generate        = [ordered]@{ repeatLast = $false; steps = @($generateSteps) }
+            version         = [ordered]@{ repeatLast = $false; steps = @() }
+        }
+        [System.IO.File]::WriteAllText($scenarioFile, (ConvertTo-Json -InputObject $scenario -Depth 8), $utf8NoBom)
+        if (-not (Test-TempHarnessConfig -Path $harnessConfig)) { Stop-Suite "guard 1 rejected the configuration before a standalone command" }
+
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $powerShellExe
+        $info.Arguments = (@("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $script:standaloneDriver, "-FakeHost", $fakeHost, "-ScenarioFile", $scenarioFile) | ForEach-Object { ConvertTo-WindowsArgument ([string]$_) }) -join " "
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.CreateNoWindow = $true
+        $info.StandardOutputEncoding = $utf8NoBom
+        $info.WorkingDirectory = $harnessRoot
+        # No Claude Code variable in the child (StringDictionary keys are lower case).
+        foreach ($name in @($info.EnvironmentVariables.Keys | ForEach-Object { [string]$_ })) {
+            if ($name -like 'claude*') { $info.EnvironmentVariables.Remove($name) }
+        }
+        $process = [System.Diagnostics.Process]::Start($info)
+        try {
+            $outTask = $process.StandardOutput.ReadToEndAsync()
+            $errTask = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(300000)) { try { $process.Kill() } catch { $null = $_ }; throw "standalone $Label timed out" }
+            $process.WaitForExit()
+            [void]$outTask.Wait(10000); [void]$errTask.Wait(10000)
+            return [pscustomobject]@{ ExitCode = [int]$process.ExitCode; Lines = @(([string]$outTask.Result) -split "`r?`n" | Where-Object { $_ -ne "" }) }
+        }
+        finally { $process.Dispose() }
+    }
+
+    Test-Escalation "AC-711 standalone flow from a plain PowerShell process with no CLAUDE* variable: approve, develop, proposal check -Verify, a copy by hand, record -Executor human; the record says executor human" {
+        $script:standaloneDriver = Join-Path $tempRoot "standalone-driver.ps1"
+        [System.IO.File]::WriteAllText($script:standaloneDriver, $standaloneDriverSource, $utf8NoBom)
+        Copy-Item -LiteralPath (Join-Path $scriptsDirectory "harness.ps1") -Destination (Join-Path $harnessRoot "scripts\harness.ps1") -Force
+        Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "p1" }')
+        $target = New-SuiteTarget
+        $developRun = New-RunId "standalone-develop"
+
+        $approve = Invoke-StandaloneCommand -Label "approve" -Arguments @("approve", "-TargetPath", $target, "-Name", "demo", "-Revision", "0", "-ApprovedBy", "Owner Test", "-RunId", (New-RunId "standalone-approve"))
+        $develop = Invoke-StandaloneCommand -Label "develop" -Arguments @("develop", "-TargetPath", $target, "-Name", "demo", "-Task", "Implement the slug helper.", "-RunId", $developRun) -Answer $fixture["valid-create.md"]
+        Assert-Equal "approve exit ($($approve.Lines -join ' | '))" 0 $approve.ExitCode
+        Assert-Equal "develop exit ($(@($develop.Lines | Where-Object { $_.StartsWith('ERROR') }) -join ' | '))" 0 $develop.ExitCode
+
+        $verifyFile = Join-Path $tempRoot "standalone-verify.txt"
+        $commandFile = Join-Path $tempRoot "standalone-command.txt"
+        [System.IO.File]::WriteAllText($verifyFile, ".|node --test`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText($commandFile, "node --test`n", $utf8NoBom)
+        $check = Invoke-StandaloneCommand -Label "check" -Arguments @("proposal", "check", "-TargetPath", $target, "-RunId", $developRun, "-Verify", $verifyFile)
+        Assert-Equal "proposal check -Verify exit ($($check.Lines -join ' | '))" 0 $check.ExitCode
+
+        # The human's copy: one Copy-Item -LiteralPath per files[] path (FR-715 step 5).
+        $proposalFolder = Join-Path $harnessRoot "runs\$developRun\proposal"
+        $document = [System.IO.File]::ReadAllText((Join-Path $proposalFolder "proposal.json")) | ConvertFrom-Json
+        $applied = @()
+        foreach ($file in @($document.files)) {
+            $destination = Join-Path $target ([string]$file.path).Replace("/", "\")
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($destination))
+            Copy-Item -LiteralPath (Join-Path $proposalFolder ("files\" + (Get-HarnessProposalContentFileName -Index ([int]$file.index)))) -Destination $destination
+            $applied += [string]$file.path
+        }
+        Assert-Equal "the copied paths" "src/slug.js,tests/slug.test.js" ($applied -join ",")
+
+        $record = Invoke-StandaloneCommand -Label "record" -Arguments @("record", "-TargetPath", $target, "-RunId", $developRun, "-Applied", ($applied -join ","), "-ApprovedBy", "Owner Test", "-Executor", "human", "-CommandFile", $commandFile, "-ExitCode", "0", "-WorkingDirectory", ".")
+        Assert-Equal "record exit ($($record.Lines -join ' | '))" 0 $record.ExitCode
+
+        foreach ($step in @($approve, $develop, $check, $record)) {
+            Assert-True "the child saw no CLAUDE* variable" (@($step.Lines) -ccontains "STANDALONE-CLAUDE-VARIABLES: 0")
+            Assert-True "the child ran with the fake Ollama" (@($step.Lines) -ccontains "FAKE-HOST: fake Invoke-RestMethod active")
+        }
+        $changes = [System.IO.File]::ReadAllText((Join-Path $target ".ai-harness\changes\$developRun.json")) | ConvertFrom-Json
+        Assert-Equal "the application record: executor" "human" ([string]@($changes.applications)[0].executor)
+        Assert-Equal "the application record: verification" "verified reported-by-executor" ("$(@($changes.applications)[0].verification.status) $(@($changes.applications)[0].verification.basis)")
+        $manifest = [System.IO.File]::ReadAllText((Join-Path $harnessRoot "runs\$developRun\manifest.json")) | ConvertFrom-Json
+        Assert-Equal "verification[] executor" "human" ((@($manifest.verification) | ForEach-Object { $_.executor }) -join ",")
+        $valid = Test-HarnessManifest -Manifest $manifest
+        Assert-True "the develop manifest validates ($(@($valid.errors) -join ', '))" $valid.valid
+        Set-SuiteConfig (Get-SuiteConfigText)
+    }
+
+    Test-Escalation "AC-711 the README part 'Using the harness without Claude Code' names each step and each Claude Code addition of FR-715" {
+        $readme = [System.IO.File]::ReadAllText((Join-Path $root "README.md"))
+        $start = $readme.IndexOf("`n## Using the harness without Claude Code")
+        Assert-True "the part exists" ($start -ge 0)
+        $end = $readme.IndexOf("`n## ", $start + 5)
+        if ($end -lt 0) { $end = $readme.Length }
+        $part = $readme.Substring($start, $end - $start)
+        foreach ($word in @("specify", "review", "revise", "[UNTRUSTED DRAFT]", "approve -TargetPath", "-ApprovedBy", "develop", "proposal.json", "files\NN.txt",
+                "proposal check", "-Verify", "Copy-Item -LiteralPath", "files[]", "verification command", "record", "-Executor human", "-CommandFile", "-ExitCode", "-NotVerified",
+                "git", "backup", "-RestoredFrom",
+                "-Include", "[CLAUDE REVIEW]", "harness-reviewer", "changes[]", "``ask``", "``deny``", "PreToolUse", "[CHECKED]", "FR-603", "chain", "remote providers", "spend left",
+                "opt-in file", "``spend``", "RUN_ID:", "MANIFEST:", "exit codes 0 to 5", "status -RunId", "AGENTS.md")) {
+            Assert-True "the part names '$word'" $part.Contains($word)
+        }
     }
 
     Test-Escalation "every manifest of the suite validates against the schema" {
@@ -1100,7 +1303,7 @@ try {
 finally {
     foreach ($variable in @($savedKeys.Keys)) { [Environment]::SetEnvironmentVariable($variable, $savedKeys[$variable]) }
     Remove-Item -Path Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
-    Remove-Variable -Name EscalationHttp, EscalationMock, EscalationCalls, EscalationValidatorCalls -Scope Global -ErrorAction SilentlyContinue
+    Remove-Variable -Name EscalationHttp, EscalationMock, EscalationCalls, EscalationValidatorCalls, EscalationCliHost -Scope Global -ErrorAction SilentlyContinue
     Restore-EngineSuite
 }
 

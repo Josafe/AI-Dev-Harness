@@ -104,6 +104,7 @@ Value rules:
 | 2 | Error: invalid arguments, an unreadable registry, an unreachable server, a stage that failed, an artifact in use or already present. |
 | 3 | The validator needs human input. |
 | 4 | Unsupported stage. |
+| 5 | Spend limit reached (`spend_limit_exceeded`, Phase 7; see "Providers and escalation"). |
 
 `manifest.exitCode` equals the process exit code. A failure has one category in `error.category`: `invalid_arguments`, `registry_invalid`, `agent_not_found`, `ollama_unreachable`, `model_not_installed`, `model_load_failed`, `context_budget_exceeded`, `context_invalid`, `timeout`, `http_error`, `empty_output`, `invalid_output_format`, `validation_failed`, `review_failed`, `max_revisions_reached`, `needs_human_input`, `unsupported_stage`, `artifact_exists`, `artifact_in_use`, `stage_failed` or `internal_error`.
 
@@ -185,6 +186,68 @@ Backups are in `runs\<id>\backup\<n>\` (`F<NN>.bin` per file, `C<NN>.bin` per ch
 
 Nothing deletes `runs\`. Each run folder keeps its task text in `inputs\task.md`, and the manifests hold absolute paths of your machine. Delete old run folders yourself when you no longer need them, and do not share or commit them (they are ignored by Git).
 
+## Providers and escalation
+
+Phase 7. An agent's profile can run on a model provider other than the local Ollama server, and an agent can have a chain of profiles that the harness tries in order. Every provider only receives text and returns text: no tools, no files, no MCP server, nothing it returns is run. Text from any provider, Claude models included, is an untrusted draft (`trust` `untrusted-draft`), and a remote PASS verifies nothing. The shipped `.ai/config.json` has no provider and no chain: an Ollama-only config behaves as before (except that CSV rows go to `logs\model-calls.v3.csv`).
+
+### Provider types and fields
+
+Providers are the optional `providers {<name>: {...}}` section of `.ai/config.json` (name `^[a-z][a-z0-9-]{0,31}$`). The existing `ollama` section is the implicit provider `ollama`; a `providers` entry of that name is refused. A profile names its provider with `provider` (default `ollama`) and keeps `model`.
+
+| Type | Fields | Request |
+|---|---|---|
+| `ollama` | as the `ollama` section | as before |
+| `openai-compatible` | `baseUrl` (`/chat/completions` is appended), `apiKeyEnv`, `maxTokensField` (`max_tokens` or `max_completion_tokens`), `systemRole` (`system` or `developer`), `healthTimeoutSec`, `maxAttempts`, `retryBackoffSec` | `model`, `messages` (system and user), `stream` false, the token limit; `temperature`, `top_p`, `seed` from the profile's own `options` |
+| `anthropic` | `baseUrl` (default `https://api.anthropic.com`, `/v1/messages` is appended), `apiKeyEnv` (required), `apiVersion` (required, the `anthropic-version` header; the tests use `2026-10-21`), `maxAttempts`, `retryBackoffSec` | `model`, `system`, one user message, `max_tokens`; no sampling option |
+| `claude-cli` | `command` (default `claude`, else an absolute path to a `.exe`), `useApiKey` (default `false`), `apiKeyEnv` (required with `useApiKey`) | no body: a fixed argument vector and the prompt on stdin (see below) |
+
+* **`location`.** Each provider is `local` or `remote`, derived, never set (a `location` key is ignored with a warning). The implicit `ollama` provider is always `local`; an explicit `ollama` or `openai-compatible` provider is `local` when its URL host is loopback (`localhost`, `127.0.0.1`, `::1`); every other provider, and every `anthropic` and `claude-cli` provider, is `remote`. `location` decides the opt-in and the spend limits.
+* **Remote profiles** must set `reservedOutputTokens` (the token limit sent), `contextWindow` and `charsPerToken` themselves, and `timeoutSec` 1 to 600 (calls are non-streaming). `defaults.options` (`temperature`, `num_ctx`, ...) apply only to `ollama` profiles; another type sends only the whitelisted keys of the profile's own `options` and warns `option_not_sent` for the rest.
+* **Sampling per model.** Some models refuse some sampling parameters (OpenAI reasoning models, for example, reject `temperature`). Leave out of a profile's `options` what its model does not accept; the harness does not filter by model.
+* **Credentials** come only from the environment variable named by `apiKeyEnv` (`^[A-Z_][A-Z0-9_]{0,63}$`), read at the moment of the call. A key named `apiKey`, `key`, `token`, `secret`, `password`, `authorization`, `headers` or `env` anywhere in the registry is `registry_invalid` (`credential_in_config`). An unset variable is `credential_missing` before anything is sent. The value never reaches the manifest, telemetry, `runs\`, `logs\`, the console or the ledger; provider error text is redacted (`[REDACTED]`) before it is cut to 500 characters. `config` and `doctor` show only the variable's name and whether it is set.
+
+### Chains and triggers
+
+An agent may have `chain`: 2 to 4 distinct profile names, the first equal to its `profile`. Chains are allowed only on `spec`, `spec-reviser` and `developer` (the stages `spec-generate`, `spec-revise`, `develop-generate`), never on the reviewer. `stages -Json` shows each stage's `chain`.
+
+Escalation is automatic inside the run, within the opt-in and the spend limits. `-NoEscalation` (on `specify`, `revise`, `develop`), `-Profile`, `-Model` and `AI_HARNESS_MODEL` turn it off for the run. `-Model` with an agent whose profile is not on an `ollama` provider needs an explicit `-Profile` (`model_override_remote`).
+
+A step fails and the next profile runs only on these signals: `parse_failure`, `invalid` (a structural validation failure, not a target-state error such as `stale_context`), `timeout`, `load_error`, `empty_answer`, `provider_error` (`auth_failed`, `rate_limited` after retries, `provider_spend_limit`, `provider_error`, `provider_unavailable`, `provider_refused`, HTTP and transport errors after retries) and `context_budget` (only with `budgetMode` `enforce`). Never a trigger: `needs_input`, a review `FAIL`, a `valid` proposal, `credential_missing`, `egress_not_allowed`, `spend_limit_exceeded`, or an unknown category (the stage fails, `step_result_unknown`). When the last step fails, the stage fails with its category.
+
+Each agent stage records `escalation {chain, steps[]}` with one entry per step (`profile`, `provider`, `providerType`, `location`, `model`, `outcome`, `trigger`, `check`, tokens, `costUsd`, `countedUsd`, `egress`, `output`); each step's raw output is `runs\<id>\outputs\<stage>-<attempt>.step<k>.raw.md`, and a `develop` chain keeps each step's parse in `runs\<id>\proposal\step<k>\` and copies the kept step into `proposal\`. The run records `escalation {enabled, disabledBy, steps, remoteSteps}` and `spend`; `status` prints `escalation: <n> steps, <r> remote, <x> USD counted`. Every artifact gains `producedBy {provider, providerType, location, model, step}`; its `trust` stays `untrusted-draft`.
+
+### Spend limits and the ledger
+
+The optional `spend` section: `perRunUsd` (default 2.00), `perDayUsd` (10.00), `perRunRemoteCalls` (10), `perDayRemoteCalls` (40), per UTC day. Only `remote` steps count; call limits count steps, USD counts every HTTP attempt (retries included) and every `claude-cli` process, at its API-equivalent cost. Prices come from `prices.models[]` of `.ai/usage-report.json` (exact match, then the longest `*` prefix); a remote model with no price is not called (`price_missing`). Warnings: `price_table_stale` (`prices.retrieved` more than 30 days old) and `price_tier_not_modeled` (the estimate is above an entry's `modeledUpToTokens`; without that field the harness cannot see a price tier it does not model).
+
+Before each attempt the harness estimates the cost (input tokens x input price + `reservedOutputTokens` x output price) and writes a `reserve` record to `logs\remote-spend\<yyyy-MM-dd>.jsonl`; after it, a `settle` record with the counted cost (provider-reported, else price table, else the estimate). The day total is today's settled cost plus every unsettled reservation. The ledger fails closed: a record that cannot be written or read stops the run. When a limit would be passed, the run fails with exit 5 and `ERROR: spend_limit_exceeded: <run|day> spend limit ...`; this is not an escalation trigger. A limit can still be passed by the gap between the estimate and the real cost of the last attempt, or by two runs that start together (warning `spend_overrun`). `doctor` shows today's counted spend against `perDayUsd`.
+
+### The opt-in: data leaving the machine
+
+No remote step is made without the owner's opt-in file `%APPDATA%\ai-harness\remote-optin.json` (`[Environment]::GetFolderPath('ApplicationData')`), outside every repository. Only you write it, by hand, outside Claude Code; the harness only reads it. Claude Code may not read, write or name it: a `PreToolUse` hook refuses any shell command that names it, and a `deny` rule blocks editing it. A copy at the harness root, in `.ai\`, at the target root or in `<target>\.ai-harness\` is ignored with the warning `optin_copy_ignored`.
+
+```json
+{ "schemaVersion": 1, "targets": [ { "root": "C:\\work\\my-project", "providers": ["claude"], "parts": ["template", "project-instructions", "agent-contract", "agent-role", "task", "approved-specification", "repository-context"], "approvedBy": "owner", "approvedAtUtc": "2026-12-07T10:00:00Z", "expiresAtUtc": null } ] }
+```
+
+Before any remote request or process start, an entry must match the target root, name the step's provider, not be expired, and list every prompt part the step sends (the section names of the stage's prompt: `template`, `project-instructions`, `agent-contract`, `agent-role`, `mode`, `task`, `specification`, `approved-specification`, `review`, `repository-context`; the egress record lists the parts of each step). Otherwise nothing is sent: `egress_not_allowed`, exit 2, and the message names the missing condition. The root is compared after `GetFullPath`, ignoring case and trailing separators; 8.3 names, `subst` drives, junctions and links are not resolved, so another spelling of the same folder does not match. A remote step needs a CLI run with `-TargetPath`. What is sent is the stage's full prompt, as for the local step: the agent file, contract and project instructions, plus the task, the spec, the review and the `-Include` context the stage uses.
+
+### The egress record
+
+Each remote step that was sent adds one entry to the manifest's `egress[]`: stage, attempt, step, provider, type, `endpointHost` (or `claude-cli`), model, time, `systemSha256`, `promptSha256`, `bytes`, `parts[]` with their sizes and hashes, `contextFiles[]`, `optInSha256` and `notCovered[]`. No content and no credential: the prompt text stays in `runs\<id>\prompts\`. For `claude-cli` the entry also has `isolation {settingsSha256, envSet, callFolder}` and `notCovered` `["managed-policy-instructions", "cli-own-traffic"]`. `status -Json` reports the egress count.
+
+### The `claude-cli` provider and its isolation
+
+`claude-cli` runs the Claude Code command line (`claude.exe`, resolved before the start; a `.cmd`, `.bat` or `.ps1` is refused) as one process per call, never through a shell, with your plan login (or an API key with `useApiKey`). Its isolation:
+
+* **Call folder.** A new empty folder `%LOCALAPPDATA%\ai-harness\cli\<runId>\<callId>\`, checked to be outside the harness, the target and any git repository, holding only the system prompt file; deleted after the call. The call record goes to `runs\<id>\cli\<callId>.json`.
+* **Fixed arguments:** `-p`, `--output-format json`, `--model <model>`, `--system-prompt-file <file>` (replaces the whole default system prompt), `--settings <literal>`, `--tools ""`, `--disallowedTools "mcp__*"`, `--strict-mcp-config`, `--disable-slash-commands`, `--permission-mode dontAsk`, `--max-turns 1`, `--no-session-persistence`, `--max-budget-usd <spend left>` (a backstop; the harness's own check is the limit). Flags that skip permissions, add tools, folders or MCP servers, change setting sources, or resume a session are never passed. No config value or model text enters the command line except the validated model id.
+* **Settings literal:** `{"disableAllHooks":true,"autoMemoryEnabled":false,"claudeMdExcludes":["**/CLAUDE.md","**/CLAUDE.local.md"]}`, a constant.
+* **Environment:** a copy of the harness's environment, minus `ANTHROPIC_API_KEY` (unless `useApiKey`, when it is set from `apiKeyEnv` only) and minus every variable named by any registry provider's `apiKeyEnv` (D-726); `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` are set.
+* **Prompt** on stdin (at most 10,000,000 bytes); stdout is one JSON object whose `result` is the text; `total_cost_usd` is recorded. A timeout ends the process tree with `taskkill.exe /T /F`.
+
+**What this does not switch off.** Managed settings, a managed `CLAUDE.md` and managed hooks, which no command-line setting can exclude; user-level settings other than the three keys of the literal (for example a user `env` block or permission rules, which have nothing to act on without tools); user instruction files not named `CLAUDE.md` or `CLAUDE.local.md`, if any load; and the CLI's own essential traffic (its login). Replacing the system prompt also drops Claude Code's own safety instructions; with no tools and one turn this changes nothing the harness relies on. The egress record lists the managed sources and the CLI traffic as `notCovered`.
+
 ## Claude Code
 
 Claude Code orchestrates the harness: it selects the context, runs the CLI, reads the manifest, reviews the output and reports it. The local Ollama agents only return text. Everything they produce, and every piece of target content Claude quotes, is an untrusted draft.
@@ -258,6 +321,36 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test-claude-inte
 ```
 
 It checks the four files without Claude Code, network or Ollama: the frontmatter, the skill's steps and commands, the subagent's tool list, the permission decisions (with a model of the documented matching rules, not Claude Code itself), the README section, and the Phase 4 footprint against the tag `phase4-base`. `scripts\test-all.ps1` runs it too. The live checks (what Claude Code really allows and loads) are manual.
+
+## Using the harness without Claude Code
+
+Every command works from a plain PowerShell terminal; no CLI change is needed. Run them from the harness root. Below, `...` stands for `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\harness.ps1` and `$t` for the absolute target path:
+
+```powershell
+$t = 'C:\work\my-project'
+```
+
+1. **Task and spec.** Write the spec by hand in `<target>\.ai-harness\specs\`, or run `specify`, then `review` and `revise`. Read every draft yourself as `[UNTRUSTED DRAFT]`: a local or remote PASS verifies nothing.
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\harness.ps1 specify -TargetPath $t -Name login -Mode requirements -Task "..." -RunId s1`
+2. **Approve** the spec revision you read: `... approve -TargetPath $t -Name login -Revision 1 -ApprovedBy <you> -RunId a1`.
+3. **Develop**, then read `runs\<id>\proposal\proposal.json` and every `files\NN.txt` yourself (the human review): `... develop -TargetPath $t -Name login -Task "..." -RunId d1`.
+4. **Check.** `... proposal check -TargetPath $t -RunId d1` (the preview), then decide. Write the verification lines (`<working directory>|<command>`, one per line) into a file, and directly before copying run `... proposal check -TargetPath $t -RunId d1 -Verify <file>`; only exit 0 goes on.
+5. **Apply by hand.** One `Copy-Item -LiteralPath runs\d1\proposal\files\NN.txt -Destination (Join-Path $t <path>)` per `files[]` path; implement each change item you accept yourself (never a protected one).
+6. **Verify.** Run each approved verification command yourself, in the target.
+7. **Record.** `... record -TargetPath $t -RunId d1 -Executor human -ApprovedBy <you> -Applied "<path1>,<path2>" -CommandFile <file> -ExitCode <n> -WorkingDirectory <dir>`, or `-NotVerified` instead of the last three. The record says `executor` `human`.
+8. **Roll back** by git (`git status`, `git diff`, `git restore`), or from the backup set `runs\d1\backup\<n>\` as in "Applying a proposal", and confirm with `... proposal check -TargetPath $t -RunId d1 -RestoredFrom <n>`.
+
+What Claude Code adds, and what you do instead in a plain terminal:
+
+* **Context selection.** Claude chooses the files for `-Include`; you choose them yourself, within the limits of "Repository context".
+* **Reviews.** The `[CLAUDE REVIEW]` and the independent `harness-reviewer` subagent; you review the drafts and the proposal yourself.
+* **Change items.** Claude implements the accepted `changes[]` items; you implement them yourself.
+* **Rules and hook.** The `ask` and `deny` rules of `.claude/settings.json` and the `PreToolUse` hook do not exist in a plain terminal: nothing asks before a workflow command, and nothing stops a command that names the opt-in file. You are the check.
+* **Labels.** The labels and the rule "verified only with `[CHECKED]`" are a discipline you keep yourself: a `record` exit 0 is not a test run.
+* **Approval quoting.** Claude quotes your approval of each application (Phase 6 FR-603 step 3); in a terminal your own act of copying is the approval.
+* **The run request.** Before a workflow run, Claude states the agent's chain, the remote providers it can reach and the spend left; check them yourself with `stages -Json`, `config -Json` and `doctor`, or pass `-NoEscalation`.
+
+You write the opt-in file and the `spend` section by hand, as with Claude Code. Any other orchestrator (another agent tool, a script) uses the same CLI contract: `RUN_ID:` first, `MANIFEST:` last, exit codes 0 to 5, `status -RunId <id> -Json`. `AGENTS.md` stays the generic rule set.
 
 ## Usage report
 

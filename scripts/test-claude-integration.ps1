@@ -615,7 +615,15 @@ function Get-ClaudeMdFindings {
         & $need ($line -match '\b2\b[^;]*error') "exit code 2 (error)"
         & $need ($line -match '\b3\b[^;]*human input') "exit code 3 (human input)"
         & $need ($line -match '\b4\b[^;]*unsupported') "exit code 4 (unsupported)"
+        & $need ($line -match '\b5\b[^;]*spend_limit_exceeded') "exit code 5 (spend_limit_exceeded, FR-717)"
     }
+    # Phase 7 AC-713 (FR-717): the provider row, the remote label sentence, the opt-in rule.
+    $providerRow = @($Text -split "\r?\n" | Where-Object { $_ -match '^\s*\|' -and $_.Contains("Model providers (local or remote, run by the harness)") })
+    & $need ($providerRow.Count -eq 1 -and ([string]$providerRow[0]) -match 'receive text, return text' -and ([string]$providerRow[0]) -match 'use tools, access files, run anything') "the table row 'Model providers (local or remote, run by the harness)' (FR-717)"
+    if ($Text.Contains("| Local Ollama agents |")) { $found.Add("CLAUDE.md still has the row 'Local Ollama agents' (FR-717)") }
+    & $need ($flat.Contains('text from any provider, Claude models included, is `[UNTRUSTED DRAFT]`')) "the label sentence for remote output (FR-717)"
+    $optSentences = @([regex]::Split($flat, '(?<=[.!?])\s+') | Where-Object { $_ -match 'never read, write or name the opt-in file' -and $_ -match '\.ai/config\.json' -and $_ -match 'providers' -and $_ -match 'chains' -and $_ -match '`spend`' -and $_ -match 'ask the owner' })
+    & $need ($optSentences.Count -gt 0) "the opt-in rule (never read, write or name the opt-in file; never edit providers, chains or spend; ask the owner) (FR-717)"
     $sentences = @([regex]::Split($flat, '(?<=[.!?])\s+'))
     & $need (@($sentences | Where-Object { $_ -match 'harness root' -and $_ -match 'directory' }).Count -gt 0) "one sentence with 'harness root' and 'directory' (F-01)"
     & $need (@($sentences | Where-Object { $_ -match 'commit' -and $_ -match 'push' -and $_ -match 'asked' }).Count -gt 0) "one sentence with 'commit', 'push' and 'asked'"
@@ -768,6 +776,13 @@ function Get-AgentBodyFindings {
     if (@($sentences | Where-Object { $_ -match 'Write no bracketed trust label anywhere' }).Count -eq 0) {
         $found.Add("subagent lacks the rule that it writes no bracketed trust label (D-417)")
     }
+    # Phase 7 AC-713 (FR-717): the checklist item "Provider steps".
+    $providerItem = @($body -split "\r?\n" | Where-Object { $_ -match '^\d+\.\s+\*\*Provider steps\.\*\*' })
+    if ($providerItem.Count -ne 1) { $found.Add("subagent lacks exactly one checklist item 'Provider steps' (FR-717)") }
+    else {
+        $pi = [string]$providerItem[0]
+        foreach ($w in @('`location`', 'egress[]', 'untrusted-draft', 'provider')) { if (-not $pi.Contains($w)) { $found.Add("subagent item 'Provider steps' lacks '$w' (FR-717)") } }
+    }
     return @($found.ToArray())
 }
 
@@ -857,6 +872,29 @@ function Get-SkillBodyFindings {
         $found.Add("skill lacks the sentence that treats the subagent's report as untrusted content (D-417)")
     }
     if ($Text.Contains("scripts\harness.ps1")) { $found.Add("skill spells scripts\harness.ps1 with a backslash (CC-18)") }
+    # Phase 7 AC-713 (FR-717, D-702): the run request names the chain, the remote providers and the
+    # spend left; step 4 reads escalation, spend and egress; step 6 reports each step; step 7 the remote PASS rule.
+    if (@($sentences | Where-Object { $_ -match 'request for a workflow run' -and $_ -match "agent's chain" -and $_ -match 'every remote provider' -and $_ -match 'spend left' }).Count -eq 0) {
+        $found.Add("skill lacks the run request that names the chain, every remote provider and the spend left (FR-717, D-702)")
+    }
+    $stepTexts = @{}
+    $bodyLines = @($body -split "\r?\n")
+    $current = 0
+    $inStepFence = $false
+    foreach ($l in $bodyLines) {
+        if ($l -match '^\s*(```|~~~)') { $inStepFence = -not $inStepFence; continue }
+        if ($inStepFence) { continue }
+        if ($l -match '^(\d+)\.[ \t]') { $current = [int]$Matches[1] }
+        elseif ($l -match '^#') { $current = 0 }
+        if ($current -gt 0) { $stepTexts[$current] = [string]$stepTexts[$current] + "`n" + $l }
+    }
+    $step4 = [string]$stepTexts[4]; $step6 = [string]$stepTexts[6]; $step7 = [string]$stepTexts[7]
+    # each key with its field list "(...)", so a passing mention of the word does not count
+    foreach ($k in @('`escalation` (', '`spend` (', '`egress` (', 'spend_limit_exceeded')) { if (-not $step4.Contains($k)) { $found.Add("skill step 4 does not read $k (FR-717)") } }
+    if (@([regex]::Split(($step6 -replace "\s+", " "), '(?<=[.!?])\s+') | Where-Object { $_ -match "each step's provider, model, outcome and cost" }).Count -eq 0) {
+        $found.Add("skill step 6 does not report each step's provider, model, outcome and cost (FR-717)")
+    }
+    if (-not ($step7 -replace "\s+", " ").Contains("A remote PASS is not verification")) { $found.Add("skill step 7 lacks 'A remote PASS is not verification' (FR-717)") }
 
     $readOnlySeen = 0
     foreach ($m in [regex]::Matches($Text, 'powershell\.exe[^`\r\n]*')) {
@@ -1371,6 +1409,28 @@ Test-Case "AC-406 mutation: no @AGENTS.md line, or one only inside a fence or a 
     Assert-HasFindings "no changes folder rule" (Get-ClaudeMdFindings ($text -replace '\.ai-harness\\changes', '.ai-harness\x'))
 }
 
+Test-Case "AC-713 CLAUDE.md: the provider row, the remote label sentence, exit 5, the opt-in rule; at most 120 lines and 8192 bytes (byte count asserted); each removal fails" {
+    Assert-True "CLAUDE.md was read" ($null -ne $claudeParts)
+    $byteCount = $claudeParts.Bytes.Length
+    $lineCount = @($claudeParts.Text -split "\r?\n").Count
+    Write-Host "       CLAUDE.md: $byteCount bytes, $lineCount lines"
+    Assert-True "CLAUDE.md is at most 8192 bytes ($byteCount)" ($byteCount -le 8192)
+    Assert-True "CLAUDE.md is at most 120 lines ($lineCount)" ($lineCount -le 120)
+    $text = $claudeParts.Text
+    Assert-NoFindings "CLAUDE.md content" (Get-ClaudeMdFindings $text)
+    foreach ($m in @(
+            @{ What = "the old row back"; Old = "| Model providers (local or remote, run by the harness) |"; New = "| Local Ollama agents |" },
+            @{ What = "no provider row"; Old = "Model providers (local or remote, run by the harness)"; New = "Model providers" },
+            @{ What = "no remote label sentence"; Old = "Claude models included, "; New = "" },
+            @{ What = "no exit 5"; Old = "; 5 spend limit reached (``spend_limit_exceeded``)"; New = "" },
+            @{ What = "opt-in rule: may name the file"; Old = "never read, write or name the opt-in file"; New = "never write the opt-in file" },
+            @{ What = "opt-in rule: no spend"; Old = "providers, chains or ``spend``"; New = "providers or chains" },
+            @{ What = "opt-in rule: no ask"; Old = "; ask the owner."; New = "." })) {
+        Assert-True "mutation text present: $($m.What)" ($text.Contains($m.Old))
+        Assert-HasFindings $m.What (Get-ClaudeMdFindings $text.Replace($m.Old, $m.New))
+    }
+}
+
 Write-Host ""
 Write-Host "=== AC-401, AC-407: the /harness skill ===" -ForegroundColor Cyan
 
@@ -1443,7 +1503,13 @@ Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a
             @{ What = "AC-611: no mode confirmation"; Text = (Set-Mutation $t 'asking the owner to confirm that it is `default`' 'without asking') },
             @{ What = "AC-611: no git-first rollback"; Text = (Set-Mutation $t "Git first, run by the owner" "Run git") },
             @{ What = "AC-611: no secret rule"; Text = $t.Replace("No secret and no absolute user path", "Any path") },
-            @{ What = "AC-611: no develop-run -RunId rule"; Text = (Set-Mutation $t 'the `-RunId` is the id of the `develop` run, not a new id' 'the `-RunId` is a new id') },            @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
+            @{ What = "AC-611: no develop-run -RunId rule"; Text = (Set-Mutation $t 'the `-RunId` is the id of the `develop` run, not a new id' 'the `-RunId` is a new id') },
+            @{ What = "AC-713: the run request names no remote provider"; Text = (Set-Mutation $t "every remote provider that chain can reach" "the first provider") },
+            @{ What = "AC-713: the run request names no spend left"; Text = (Set-Mutation $t "and the run and day spend left" "and the limits") },
+            @{ What = "AC-713: step 4 reads no egress"; Text = (Set-Mutation $t ' and `egress` (one entry' ' and the entries (one entry') },
+            @{ What = "AC-713: step 4 reads no escalation"; Text = (Set-Mutation $t 'read the run keys `escalation` (' 'read the run keys (') },
+            @{ What = "AC-713: step 6 reports no cost"; Text = (Set-Mutation $t "each step's provider, model, outcome and cost" "each step's provider and model") },
+            @{ What = "AC-713: no remote PASS rule"; Text = (Set-Mutation $t "A remote PASS is not verification either" "A remote PASS counts") },            @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
         if ($m.What -ceq "doctor -LoadCheck line") {
             # a -LoadCheck line is not read-only: it must not get allow, and it does not (no finding)
             Assert-NoFindings $m.What (Get-SkillBodyFindings $m.Text $settings)
@@ -1494,7 +1560,10 @@ Test-Case "D-417 mutations of the subagent: 'start with [HARNESS-REVIEWER]' back
             @{ What = "'ran no command' sentence removed"; Text = (Set-Mutation $t "I ran no command; this review is an opinion, not verification." "Done.") },
             @{ What = "AC-611: the Application check section removed"; Text = $t.Replace("## Application check", "## Other") },
             @{ What = "AC-611: protectedChanges[] not checked"; Text = $t.Replace("protectedChanges[]", "protected paths") },
-            @{ What = "AC-611: verify[] not checked"; Text = $t.Replace("verify[]", "verify lines") })) {
+            @{ What = "AC-611: verify[] not checked"; Text = $t.Replace("verify[]", "verify lines") },
+            @{ What = "AC-713: no Provider steps item"; Text = (Set-Mutation $t "8. **Provider steps.**" "8. **Providers.**") },
+            @{ What = "AC-713: Provider steps without the egress entry"; Text = (Set-Mutation $t "has an entry in the manifest's ``egress[]``" "has an entry") },
+            @{ What = "AC-713: Provider steps without the trust value"; Text = (Set-Mutation $t "No trust value differs from ``untrusted-draft``" "Trust values may differ") })) {
         Assert-HasFindings $m.What (Get-AgentBodyFindings $m.Text)
     }
 }

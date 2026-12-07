@@ -3,7 +3,9 @@
     Offline suite of Phase 7 package A: providers in the registry, the openai-compatible and
     anthropic transports, credentials and redaction, the FR-719 categories, the opt-in check
     and the hook refusal (AC-701, AC-702, AC-703, AC-707 HTTP part, AC-708 check part,
-    AC-713 hook and deny part).
+    AC-713 hook and deny part), and of package D: the claude-cli runner (AC-704, the CLI part
+    of AC-707, the claude-cli rows of AC-708 and AC-709) through a fake process host, with a
+    tripwire on the one real process start (NFR-705).
 
 .DESCRIPTION
     AC-701 runs one fake-transport 'develop' end to end in the engine fake host
@@ -416,6 +418,15 @@ try {
     . (Join-Path $scriptsDirectory "lib\providers.ps1")
     . (Join-Path $root "tests\lib\provider-fake-host.ps1")
 
+    # Package D (NFR-705): the one real process start of providers.ps1 is replaced by a
+    # tripwire, so no test can start claude.exe or taskkill.exe.
+    $script:ProviderCliTripwire = 0
+    function Start-ProviderCliOsProcess {
+        param([hashtable]$Spec)
+        $script:ProviderCliTripwire++
+        throw "tripwire: a real process start was reached"
+    }
+
     $script:canary = "p7canary-" + [guid]::NewGuid().ToString("N")
     $script:canaryBase64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($script:canary))
     $savedKeys = @{}
@@ -765,18 +776,31 @@ try {
         Assert-Equal "the provider record has responseHeaders" "failure,httpStatus,ok,response,responseHeaders" ((@($provider.PSObject.Properties.Name) | Sort-Object) -join ",")
     }
 
-    Test-Provider "AC-703 claude-cli is not started in package A: provider_unavailable after the opt-in, nothing sent" {
+    Test-Provider "AC-704 claude-cli through Invoke-AgentModel runs the claude-cli path after the opt-in (no claude on PATH: command_not_found, nothing sent); the default process host reaches only the tripwire" {
         $config = Get-BaseFixture
         $registry = ConvertTo-HarnessRegistry -Config $config
         $optInBefore = [System.IO.File]::ReadAllText($script:optInPath)
         Write-OptIn -Entries @((New-OptInEntry -Providers @("claude-plan")))
+        $empty = Join-Path $tempRoot "cli-empty-path"
+        [void][System.IO.Directory]::CreateDirectory($empty)
+        $pathBefore = $env:Path
+        $tripwireBefore = $script:ProviderCliTripwire
         try {
+            $env:Path = $empty
             $result = Invoke-ProviderCall -Profile "plan" -Registry $registry
+            $env:Path = $pathBefore
             Assert-Equal "category" "provider_unavailable" $result.error.category
-            Assert-Equal "detail" "claude_cli_runner_not_available" $result.error.detail
+            Assert-Equal "detail" "command_not_found" $result.error.detail
             Assert-Equal "requests" 0 $script:ProviderFake.Requests.Count
+            $run = Invoke-ProviderCliProcess -ProcessHost (New-ProviderCliProcessHost) -Spec @{ FilePath = "C:\none\claude.exe"; Arguments = @(); CommandLine = ""; WorkingDirectory = $empty; Environment = $null; StdinBytes = [byte[]]@() } -TimeoutSec 1
+            Assert-Equal "tripwire reached once" 1 ($script:ProviderCliTripwire - $tripwireBefore)
+            Assert-Equal "not started" "False|System.Management.Automation.RuntimeException" ("" + $run.started + "|" + $run.startError)
         }
-        finally { Write-OptIn -Raw $optInBefore }
+        finally {
+            $script:ProviderCliTripwire = $tripwireBefore
+            $env:Path = $pathBefore
+            Write-OptIn -Raw $optInBefore
+        }
     }
 
     # -----------------------------------------------------------------------
@@ -1183,6 +1207,396 @@ try {
     }
 
     Set-PriceTable -Models '{ "match": "claude-sonnet-5-5", "input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5 }, { "match": "gpt-test", "input": 1, "output": 4 }'
+    if (Test-Path -LiteralPath $script:ledgerFolder) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
+
+    # -----------------------------------------------------------------------
+    # Package D: the claude-cli runner (AC-704, the CLI part of AC-707, the claude-cli rows
+    # of AC-708 and AC-709). Every call goes through a fake process host (New-CliFakeHost),
+    # which records what the runner hands it and stands in for claude.exe and taskkill.exe;
+    # the real start is the tripwire above. The command is a temp file named claude.exe
+    # that is never run.
+    # -----------------------------------------------------------------------
+
+    $script:cliRunId = "p7d-run"
+    $script:cliLocal = Join-Path $tempRoot "localappdata"
+    $script:cliBin = Join-Path $tempRoot "cli-bin"
+    $script:cliOther = Join-Path $tempRoot "cli-bin-other"
+    $script:cliExe = Join-Path $script:cliBin "claude.exe"
+    foreach ($folder in @($script:cliLocal, $script:cliBin, $script:cliOther)) { [void][System.IO.Directory]::CreateDirectory($folder) }
+    foreach ($file in @($script:cliExe, (Join-Path $script:cliOther "claude.cmd"), (Join-Path $script:cliOther "claude.bat"), (Join-Path $script:cliOther "claude.ps1"))) { [System.IO.File]::WriteAllText($file, "not a program", $utf8NoBom) }
+    # FR-705, byte for byte, and its SHA-256 (UTF-8), both literal here.
+    $script:cliSettings = '{"disableAllHooks":true,"autoMemoryEnabled":false,"claudeMdExcludes":["**/CLAUDE.md","**/CLAUDE.local.md"]}'
+    $script:cliSettingsSha = "8becfd793d99d3a28631afd9046e94aeaf04e9373257721fbe4a495a572b4890"
+    $script:cliOk = '{"type":"result","subtype":"success","is_error":false,"result":"CLI ANSWER","session_id":"s1","total_cost_usd":0.0123,"usage":{"input_tokens":20,"output_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":4}}'
+    $cliRunBefore = $env:AI_HARNESS_RUN_ID
+    $cliOptInBefore = [System.IO.File]::ReadAllText($script:optInPath)
+    $env:AI_HARNESS_RUN_ID = $script:cliRunId
+    Set-PriceTable -Models '{ "match": "claude-sonnet-5-5", "input": 2, "output": 10 }'
+    Write-OptIn -Entries @((New-OptInEntry -Providers @("claude-api", "remote-oa", "claude-plan")))
+
+    # Modes: ok (exits at once), hang (only taskkill.exe ends it), hang-kill (only Kill()
+    # ends it), startfail (the start throws).
+    function New-CliFakeHost {
+        param([string]$Mode = "ok", [string]$Stdout = $script:cliOk, [string]$Stderr = "", [int]$ExitCode = 0)
+        $state = [pscustomobject]@{
+            Mode = $Mode; Stdout = $Stdout; Stderr = $Stderr; ExitCode = $ExitCode; Starts = 0; Spec = $null; FolderFiles = ""; SystemText = $null
+            ChildEnv = $null; TaskKills = (New-Object 'System.Collections.Generic.List[int]'); Kills = 0; Disposed = 0
+        }
+        return [pscustomobject]@{
+            State     = $state
+            Start     = {
+                param([hashtable]$Spec)
+                $state.Starts++
+                $state.Spec = $Spec
+                $state.FolderFiles = (@([System.IO.Directory]::GetFileSystemEntries([string]$Spec.WorkingDirectory) | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ",")
+                $state.SystemText = [System.IO.File]::ReadAllText((Join-Path ([string]$Spec.WorkingDirectory) "system-prompt.txt"))
+                $child = @{}
+                foreach ($pair in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $child[[string]$pair.Key] = [string]$pair.Value }
+                foreach ($name in @($Spec.Environment.Keys)) { if ($null -eq $Spec.Environment[$name]) { $child.Remove($name) } else { $child[$name] = [string]$Spec.Environment[$name] } }
+                $state.ChildEnv = $child
+                if ($state.Mode -ceq "startfail") { throw (New-Object System.ComponentModel.Win32Exception 2) }
+                return [pscustomobject]@{ Id = 4242 }
+            }.GetNewClosure()
+            WaitStdin = { param($Handle, [int]$Milliseconds) return $true }.GetNewClosure()
+            WaitExit  = {
+                param($Handle, [int]$Milliseconds)
+                if ($state.Mode -ceq "ok") { return $true }
+                if ($state.Mode -ceq "hang") { return ($state.TaskKills.Count -gt 0) }
+                return ($state.Kills -gt 0)
+            }.GetNewClosure()
+            HasExited = { param($Handle) return ($state.Mode -ceq "ok") }.GetNewClosure()
+            Kill      = { param($Handle) $state.Kills++ }.GetNewClosure()
+            ExitCode  = { param($Handle) return $state.ExitCode }.GetNewClosure()
+            ReadOutput = { param($Handle, [int]$Milliseconds) return [pscustomobject]@{ stdout = $(if ($state.Mode -ceq "ok") { $state.Stdout } else { "" }); stderr = $state.Stderr } }.GetNewClosure()
+            TaskKill  = { param([int]$ProcessId) $state.TaskKills.Add($ProcessId) }.GetNewClosure()
+            Dispose   = { param($Handle) $state.Disposed++ }.GetNewClosure()
+        }
+    }
+
+    function Invoke-CliCall {
+        param(
+            $FakeHost, [scriptblock]$Edit = $null, [string]$Prompt = "PROMPT TEXT", [string]$System = "SYSTEM TEXT", [string]$Local = $script:cliLocal,
+            [string]$Command = $script:cliExe, [switch]$NoCommand, [switch]$KeepLedger, [string]$Model = $null, [string]$Target = $script:p7Target
+        )
+        if (-not $KeepLedger -and (Test-Path -LiteralPath $script:ledgerFolder)) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
+        $config = Get-BaseFixture
+        if (-not $NoCommand) { Set-Member $config.providers."claude-plan" "command" $Command }
+        if ($null -ne $Edit) { & $Edit $config }
+        $registry = ConvertTo-HarnessRegistry -Config $config
+        $execution = Resolve-HarnessExecution -Agent "developer" -Registry $registry -Profile "plan"
+        if (-not [string]::IsNullOrEmpty($Model)) { $execution.model = $Model }
+        $arguments = @{
+            Execution = $execution; Registry = $registry; Provider = $registry.providers."claude-plan"; System = $System; Prompt = $Prompt; Parts = (Get-PartList)
+            Agent = "developer"; HarnessRoot = $harnessRoot; TargetRoot = $Target; ApplicationDataRoot = $script:p7AppData; LocalApplicationDataRoot = $Local
+        }
+        if ($null -ne $FakeHost) { $arguments.ProcessHost = $FakeHost }
+        return (Invoke-AgentProviderModel @arguments)
+    }
+
+    function Get-CliRecordPath {
+        param([string]$CallId, [string]$Suffix = ".json")
+        return (Join-Path $harnessRoot ("runs\" + $script:cliRunId + "\cli\" + $CallId + $Suffix))
+    }
+
+    Test-Provider "AC-704 claude-cli argument vector: the literal list of FR-705 in order, the settings literal byte for byte, the quoted command line" {
+        $fake = New-CliFakeHost
+        $result = Invoke-CliCall -FakeHost $fake
+        Assert-Equal "status" "ok" $result.status
+        Assert-Equal "text" "CLI ANSWER" $result.text
+        Assert-Equal "one start" 1 $fake.State.Starts
+        Assert-Equal "file" $script:cliExe $fake.State.Spec.FilePath
+        $folder = [System.IO.Path]::GetFullPath((Join-Path $script:cliLocal ("ai-harness\cli\" + $script:cliRunId + "\" + $result.meta.callId)))
+        $systemFile = Join-Path $folder "system-prompt.txt"
+        $expected = @("-p", "--output-format", "json", "--model", "claude-sonnet-5-5", "--system-prompt-file", $systemFile, "--settings", $script:cliSettings,
+            "--tools", "", "--disallowedTools", "mcp__*", "--strict-mcp-config", "--disable-slash-commands", "--permission-mode", "dontAsk", "--max-turns", "1",
+            "--no-session-persistence", "--max-budget-usd", "1.00")
+        $argv = @($fake.State.Spec.Arguments)
+        Assert-Equal "argument count" $expected.Count $argv.Count
+        for ($i = 0; $i -lt $expected.Count; $i++) { Assert-True "argument $i is '$($expected[$i])' (got '$($argv[$i])')" ([string]$argv[$i] -ceq [string]$expected[$i]) }
+        Assert-True "settings literal byte for byte" ([System.Linq.Enumerable]::SequenceEqual([byte[]][System.Text.Encoding]::UTF8.GetBytes([string]$argv[8]), [byte[]][System.Text.Encoding]::UTF8.GetBytes($script:cliSettings)))
+        $line = '-p --output-format json --model claude-sonnet-5-5 --system-prompt-file ' + $(if ($systemFile.Contains(" ")) { '"' + $systemFile + '"' } else { $systemFile }) +
+            ' --settings "{\"disableAllHooks\":true,\"autoMemoryEnabled\":false,\"claudeMdExcludes\":[\"**/CLAUDE.md\",\"**/CLAUDE.local.md\"]}" --tools "" --disallowedTools mcp__* --strict-mcp-config --disable-slash-commands --permission-mode dontAsk --max-turns 1 --no-session-persistence --max-budget-usd 1.00'
+        Assert-Equal "command line" $line $fake.State.Spec.CommandLine
+        Assert-Equal "transport" "process" $result.meta.transport
+    }
+
+    Test-Provider "AC-704 claude-cli call folder: under the fixture LocalApplicationData, outside the harness and the target, only the system prompt file at the start, deleted after the call; the record in runs\<id>\cli\" {
+        $fake = New-CliFakeHost
+        $result = Invoke-CliCall -FakeHost $fake
+        $folder = [string]$fake.State.Spec.WorkingDirectory
+        Assert-Equal "folder" ([System.IO.Path]::GetFullPath((Join-Path $script:cliLocal ("ai-harness\cli\" + $script:cliRunId + "\" + $result.meta.callId)))) $folder
+        Assert-True "outside the harness" (-not $folder.StartsWith($harnessRoot, [System.StringComparison]::OrdinalIgnoreCase))
+        Assert-True "outside the target" (-not $folder.StartsWith($script:p7Target, [System.StringComparison]::OrdinalIgnoreCase))
+        Assert-Equal "folder content at the start" "system-prompt.txt" $fake.State.FolderFiles
+        Assert-Equal "system prompt file" "SYSTEM TEXT" $fake.State.SystemText
+        Assert-True "folder deleted" (-not (Test-Path -LiteralPath $folder))
+        $record = [System.IO.File]::ReadAllText((Get-CliRecordPath -CallId $result.meta.callId)) | ConvertFrom-Json
+        Assert-Equal "record keys" "argv,exitCode,durationMs,callFolder,stdoutSha256,stderrHead" ((@($record.PSObject.Properties) | ForEach-Object { $_.Name }) -join ",")
+        Assert-Equal "record argv" ((@($fake.State.Spec.Arguments)) -join "|") ((@($record.argv)) -join "|")
+        Assert-Equal "record exit" 0 $record.exitCode
+        Assert-Equal "record folder" $folder $record.callFolder
+        Assert-Equal "record stdout hash" (Get-ProviderTextSha256 -Text $script:cliOk) $record.stdoutSha256
+        Assert-Equal "record stderr" "" $record.stderrHead
+        Assert-Equal "stdout file" $script:cliOk ([System.IO.File]::ReadAllText((Get-CliRecordPath -CallId $result.meta.callId -Suffix ".stdout.json")))
+        foreach ($mode in @("startfail", "hang")) {
+            $failing = New-CliFakeHost -Mode $mode
+            $failed = Invoke-CliCall -FakeHost $failing
+            Assert-True "$mode folder deleted" (-not (Test-Path -LiteralPath ([string]$failing.State.Spec.WorkingDirectory)))
+            Assert-True "$mode record written" (Test-Path -LiteralPath (Get-CliRecordPath -CallId $failed.meta.callId))
+        }
+    }
+
+    Test-Provider "AC-704 claude-cli: a LocalApplicationData with a .git above it, inside the harness or inside the target starts nothing (provider_unavailable, call_folder_in_repository) and reserves nothing" {
+        $repo = Join-Path $tempRoot "cli-repo"
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $repo ".git"))
+        foreach ($local in @((Join-Path $repo "local"), (Join-Path $harnessRoot "local"), (Join-Path $script:p7Target "local"))) {
+            $fake = New-CliFakeHost
+            $result = Invoke-CliCall -FakeHost $fake -Local $local
+            Assert-Equal "$local category" "provider_unavailable" $result.error.category
+            Assert-Equal "$local detail" "call_folder_in_repository" $result.error.detail
+            Assert-Equal "$local starts" 0 $fake.State.Starts
+            Assert-True "$local no ledger" (-not (Test-Path -LiteralPath $script:ledgerFolder))
+            Assert-True "$local no call folder" (-not (Test-Path -LiteralPath (Join-Path $local "ai-harness")))
+        }
+    }
+
+    Test-Provider "AC-704 claude-cli stdin: the prompt bytes exactly, UTF-8 without BOM; over 10,000,000 bytes is refused before the start (context_budget_exceeded), exactly 10,000,000 is sent" {
+        $prompt = "PROMPT " + [char]0x00FC + " " + [char]0x20AC + " " + [char]0x6F22
+        $fake = New-CliFakeHost
+        $null = Invoke-CliCall -FakeHost $fake -Prompt $prompt
+        $bytes = [byte[]]$fake.State.Spec.StdinBytes
+        Assert-Equal "stdin bytes" "UFJPTVBUIMO8IOKCrCDmvKI=" ([System.Convert]::ToBase64String($bytes))
+        $over = New-CliFakeHost
+        $refused = Invoke-CliCall -FakeHost $over -Prompt ("a" * 10000001)
+        Assert-Equal "over category" "context_budget_exceeded" $refused.error.category
+        Assert-Equal "over detail" "prompt 10000001 bytes, stdin cap 10000000 bytes" $refused.error.detail
+        Assert-Equal "over starts" 0 $over.State.Starts
+        $at = New-CliFakeHost
+        $made = Invoke-CliCall -FakeHost $at -Prompt ("a" * 10000000) -Edit { param($c) $c.spend.perRunUsd = 100; $c.spend.perDayUsd = 100 }
+        Assert-Equal "at the cap starts" 1 $at.State.Starts
+        Assert-Equal "at the cap bytes" 10000000 ([byte[]]$at.State.Spec.StdinBytes).Length
+        Assert-Equal "at the cap status" "ok" $made.status
+    }
+
+    Test-Provider "AC-704 claude-cli environment: ANTHROPIC_API_KEY removed, or set from apiKeyEnv with useApiKey; both CLAUDE_CODE_* are 1 even when the parent sets 0; a missing apiKeyEnv starts nothing" {
+        $names = @("ANTHROPIC_API_KEY", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        $saved = @{}
+        foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+        try {
+            [Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", $script:canary)
+            [Environment]::SetEnvironmentVariable("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+            [Environment]::SetEnvironmentVariable("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "0")
+            $plan = New-CliFakeHost
+            $result = Invoke-CliCall -FakeHost $plan
+            Assert-True "plan: no ANTHROPIC_API_KEY in the child" (-not $plan.State.ChildEnv.ContainsKey("ANTHROPIC_API_KEY"))
+            Assert-Equal "plan: auto memory" "1" $plan.State.ChildEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]
+            Assert-Equal "plan: traffic" "1" $plan.State.ChildEnv["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]
+            Assert-Equal "plan: envSet" "CLAUDE_CODE_DISABLE_AUTO_MEMORY,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" (@($result.meta.isolation.envSet) -join ",")
+
+            [Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", "parent-value-not-used")
+            $key = New-CliFakeHost
+            $keyed = Invoke-CliCall -FakeHost $key -Edit { param($c) Set-Member $c.providers."claude-plan" "useApiKey" $true; Set-Member $c.providers."claude-plan" "apiKeyEnv" $script:anthropicKeyVariable }
+            Assert-Equal "useApiKey: the key from apiKeyEnv" $script:canary $key.State.ChildEnv["ANTHROPIC_API_KEY"]
+            Assert-Equal "useApiKey: envSet" "ANTHROPIC_API_KEY,CLAUDE_CODE_DISABLE_AUTO_MEMORY,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" (@($keyed.meta.isolation.envSet) -join ",")
+            Assert-True "useApiKey: no key in the argument vector" (-not ((@($key.State.Spec.Arguments) -join " ").Contains($script:canary)))
+
+            $missing = New-CliFakeHost
+            $refused = Invoke-CliCall -FakeHost $missing -Edit { param($c) Set-Member $c.providers."claude-plan" "useApiKey" $true; Set-Member $c.providers."claude-plan" "apiKeyEnv" "P7D_MISSING_KEY_VARIABLE" }
+            Assert-Equal "missing: category" "credential_missing" $refused.error.category
+            Assert-Equal "missing: starts" 0 $missing.State.Starts
+        }
+        finally { foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) } }
+    }
+
+    Test-Provider "AC-704 claude-cli command: .cmd, .bat, .ps1 and a missing file are refused before the start; 'claude' resolves through PATH in folder order, so a claude.cmd first is refused" {
+        $rows = @(
+            @{ Command = (Join-Path $script:cliOther "claude.cmd"); Detail = "command_not_exe" },
+            @{ Command = (Join-Path $script:cliOther "claude.bat"); Detail = "command_not_exe" },
+            @{ Command = (Join-Path $script:cliOther "claude.ps1"); Detail = "command_not_exe" },
+            @{ Command = (Join-Path $script:cliOther "missing\claude.exe"); Detail = "command_not_found" }
+        )
+        foreach ($row in $rows) {
+            $fake = New-CliFakeHost
+            $result = Invoke-CliCall -FakeHost $fake -Command $row.Command
+            Assert-Equal "$($row.Command) category" "provider_unavailable" $result.error.category
+            Assert-Equal "$($row.Command) detail" $row.Detail $result.error.detail
+            Assert-Equal "$($row.Command) starts" 0 $fake.State.Starts
+        }
+        $pathBefore = $env:Path
+        try {
+            $env:Path = $script:cliOther + ";" + $script:cliBin
+            $first = New-CliFakeHost
+            $cmd = Invoke-CliCall -FakeHost $first -NoCommand
+            Assert-Equal "PATH .cmd first: detail" "command_not_exe" $cmd.error.detail
+            Assert-Equal "PATH .cmd first: starts" 0 $first.State.Starts
+            $env:Path = $script:cliBin + ";" + $script:cliOther
+            $second = New-CliFakeHost
+            $exe = Invoke-CliCall -FakeHost $second -NoCommand
+            Assert-Equal "PATH .exe first: status" "ok" $exe.status
+            Assert-True "PATH .exe first: file (PATHEXT spells .EXE)" ([string]::Equals($script:cliExe, [string]$second.State.Spec.FilePath, [System.StringComparison]::OrdinalIgnoreCase))
+            $env:Path = $script:cliLocal
+            $none = Invoke-CliCall -FakeHost (New-CliFakeHost) -NoCommand
+            Assert-Equal "not on PATH" "command_not_found" $none.error.detail
+            Assert-Equal "doctor resolution" ($script:cliExe + "|True") (((Resolve-ProviderCliCommand -Command $script:cliExe).path) + "|" + (Resolve-ProviderCliCommand -Command $script:cliExe).isExe)
+        }
+        finally { $env:Path = $pathBefore }
+        $bad = New-CliFakeHost
+        $badModel = Invoke-CliCall -FakeHost $bad -Model "claude sonnet;x"
+        Assert-Equal "model id: detail" "model_id_invalid" $badModel.error.detail
+        Assert-Equal "model id: starts" 0 $bad.State.Starts
+    }
+
+    Test-Provider "AC-704 claude-cli outputs: JSON result gives the text and the reported cost; is_error, exit 1, non-JSON, a missing result, a timeout (taskkill.exe /PID <n> /T /F, then Kill()) and a start failure give their categories" {
+        $ok = Invoke-CliCall -FakeHost (New-CliFakeHost)
+        Assert-Equal "ok text" "CLI ANSWER" $ok.text
+        Assert-Equal "ok cost" "0.0123" ([string]$ok.meta.spend.costUsd)
+        Assert-Equal "ok tokens" "20/5/3/4" ("" + $ok.meta.inputTokens + "/" + $ok.meta.outputTokens + "/" + $ok.meta.cacheReadTokens + "/" + $ok.meta.cacheWriteTokens)
+        $rows = @(
+            @{ Name = "is_error"; Host = (New-CliFakeHost -Stdout '{"is_error":true,"result":"budget reached","total_cost_usd":0.5}' -Stderr "err text"); Category = "provider_error"; Detail = "exit 0, is_error; stderr: err text" },
+            @{ Name = "exit 1"; Host = (New-CliFakeHost -ExitCode 1 -Stderr "boom"); Category = "provider_error"; Detail = "exit 1, exit_code; stderr: boom" },
+            @{ Name = "non-JSON"; Host = (New-CliFakeHost -Stdout "plain text"); Category = "provider_error"; Detail = "exit 0, stdout_not_json; stderr: " },
+            @{ Name = "no result"; Host = (New-CliFakeHost -Stdout '{"is_error":false}'); Category = "provider_error"; Detail = "exit 0, result_missing; stderr: " },
+            @{ Name = "timeout"; Host = (New-CliFakeHost -Mode "hang"); Category = "timeout"; Detail = "no answer within 600 s; the process tree was ended" },
+            @{ Name = "start"; Host = (New-CliFakeHost -Mode "startfail"); Category = "provider_unavailable"; Detail = "start_failed: System.ComponentModel.Win32Exception" }
+        )
+        foreach ($row in $rows) {
+            $result = Invoke-CliCall -FakeHost $row.Host
+            Assert-Equal "$($row.Name) status" "error" $result.status
+            Assert-Equal "$($row.Name) category" $row.Category $result.error.category
+            Assert-Equal "$($row.Name) detail" $row.Detail $result.error.detail
+            Assert-Equal "$($row.Name) text" "" $result.text
+        }
+        $hang = New-CliFakeHost -Mode "hang"
+        $null = Invoke-CliCall -FakeHost $hang
+        Assert-Equal "taskkill pid" "4242" ($hang.State.TaskKills -join ",")
+        Assert-Equal "no Kill() after taskkill ended it" 0 $hang.State.Kills
+        $stubborn = New-CliFakeHost -Mode "hang-kill"
+        $late = Invoke-CliCall -FakeHost $stubborn
+        Assert-Equal "stubborn taskkill" "4242" ($stubborn.State.TaskKills -join ",")
+        Assert-Equal "stubborn Kill()" 1 $stubborn.State.Kills
+        Assert-Equal "stubborn category" "timeout" $late.error.category
+        $default = New-ProviderCliProcessHost
+        Assert-True "the default taskkill is System32\taskkill.exe with /PID <n> /T /F" ($default.TaskKill.ToString().Contains("'System32', 'taskkill.exe'") -and $default.TaskKill.ToString().Contains("('/PID ' + `$ProcessId.ToString([System.Globalization.CultureInfo]::InvariantCulture) + ' /T /F')"))
+    }
+
+    Test-Provider "AC-707 CLI part: a claude-cli failure whose stderr and stdout echo the key keeps no key: [REDACTED] in the detail, stderrHead and the stdout file; no canary or Base64 under runs\<id>\cli or the ledger" {
+        $cliFolder = Join-Path $harnessRoot ("runs\" + $script:cliRunId + "\cli")
+        if (Test-Path -LiteralPath $cliFolder) { Remove-Item -LiteralPath $cliFolder -Recurse -Force }
+        $useKey = { param($c) Set-Member $c.providers."claude-plan" "useApiKey" $true; Set-Member $c.providers."claude-plan" "apiKeyEnv" $script:anthropicKeyVariable }
+        $failing = New-CliFakeHost -ExitCode 1 -Stdout ('{"is_error":true,"result":"echo ' + $script:canary + '"}') -Stderr ("auth failed for " + $script:canary)
+        $failed = Invoke-CliCall -FakeHost $failing -Edit $useKey
+        Assert-Equal "failure detail" "exit 1, exit_code; stderr: auth failed for [REDACTED]" $failed.error.detail
+        $record = [System.IO.File]::ReadAllText((Get-CliRecordPath -CallId $failed.meta.callId)) | ConvertFrom-Json
+        Assert-Equal "stderrHead" "auth failed for [REDACTED]" $record.stderrHead
+        Assert-Equal "stdout file" '{"is_error":true,"result":"echo [REDACTED]"}' ([System.IO.File]::ReadAllText((Get-CliRecordPath -CallId $failed.meta.callId -Suffix ".stdout.json")))
+        $echo = New-CliFakeHost -Stdout ('{"is_error":false,"result":"answer ' + $script:canary + '"}')
+        $answered = Invoke-CliCall -FakeHost $echo -Edit $useKey -KeepLedger
+        Assert-Equal "answer text" "answer [REDACTED]" $answered.text
+        $files = @(Get-ChildItem -LiteralPath $cliFolder -File) + @(Get-ChildItem -LiteralPath $script:ledgerFolder -File)
+        Assert-True "files searched" ($files.Count -ge 5)
+        foreach ($file in $files) {
+            $content = [System.IO.File]::ReadAllText($file.FullName)
+            Assert-True "no canary in $($file.Name)" (-not $content.Contains($script:canary))
+            Assert-True "no Base64 canary in $($file.Name)" (-not $content.Contains($script:canaryBase64))
+        }
+        foreach ($text in @(($failed | ConvertTo-Json -Depth 8), ($answered | ConvertTo-Json -Depth 8))) { Assert-True "no canary in the result" (-not $text.Contains($script:canary)) }
+    }
+
+    Test-Provider "AC-709 claude-cli rows: the reported total_cost_usd settles the ledger (provider-reported) in place of the estimate; usage alone gives price-table, nothing gives the estimate" {
+        $reported = Invoke-CliCall -FakeHost (New-CliFakeHost)
+        $records = @(Get-LedgerRecords)
+        Assert-Equal "kinds" "reserve,settle" (($records | ForEach-Object { $_.kind }) -join ",")
+        Assert-Equal "estimate (7 x 2 + 8192 x 10) / 1e6" "0.081934" ([string]$records[0].estimateUsd)
+        Assert-Equal "settle counted" "0.0123" ([string]$records[1].countedUsd)
+        Assert-Equal "settle reported" "0.0123" ([string]$records[1].reportedUsd)
+        Assert-Equal "settle source" "provider-reported" $records[1].costSource
+        Assert-Equal "step source" "provider-reported" $reported.meta.spend.costSource
+        Assert-Equal "step counted" "0.0123" ([string]$reported.meta.spend.countedUsd)
+        $usage = Invoke-CliCall -FakeHost (New-CliFakeHost -Stdout '{"is_error":false,"result":"A","usage":{"input_tokens":1000,"output_tokens":100}}')
+        Assert-Equal "usage only: source" "price-table" $usage.meta.spend.costSource
+        Assert-Equal "usage only: counted (1000 x 2 + 100 x 10) / 1e6" "0.003" ([string]$usage.meta.spend.countedUsd)
+        $bare = Invoke-CliCall -FakeHost (New-CliFakeHost -Stdout '{"is_error":false,"result":"A"}')
+        Assert-Equal "nothing: counted at the estimate" "0.081934" ([string]$bare.meta.spend.countedUsd)
+        $failed = Invoke-CliCall -FakeHost (New-CliFakeHost -Stdout '{"is_error":true,"result":"stopped","total_cost_usd":0.25}')
+        Assert-Equal "is_error with a cost: counted as reported" "0.25" ([string]$failed.meta.spend.countedUsd)
+    }
+
+    Test-Provider "AC-709 claude-cli --max-budget-usd carries the smaller of the run and day amounts left; yesterday's ledger does not count" {
+        $rows = @(
+            @{ Name = "nothing spent"; Today = @(); Yesterday = @(); Prior = 0; Budget = "1.00" },
+            @{ Name = "day smaller"; Today = @((New-SettleLine -RunId "other" -Usd 4.5)); Yesterday = @(); Prior = 0; Budget = "0.50" },
+            @{ Name = "run smaller"; Today = @((New-SettleLine -RunId "other" -Usd 4.5)); Yesterday = @(); Prior = 0.7; Budget = "0.30" },
+            @{ Name = "yesterday ignored"; Today = @(); Yesterday = @((New-SettleLine -RunId "other" -Usd 4.9)); Prior = 0; Budget = "1.00" },
+            @{ Name = "cut, not rounded"; Today = @((New-SettleLine -RunId "other" -Usd 4.1234567)); Yesterday = @(); Prior = 0; Budget = "0.876543" }
+        )
+        try {
+            foreach ($row in $rows) {
+                if (Test-Path -LiteralPath $script:ledgerFolder) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
+                if ($row.Today.Count -gt 0) { Write-LedgerLines -Lines $row.Today }
+                if ($row.Yesterday.Count -gt 0) { Write-LedgerLines -Lines $row.Yesterday -DaysAgo 1 }
+                $script:ProviderStepSpend = $null
+                if ($row.Prior -gt 0) { $script:ProviderStepSpend = [pscustomobject]@{ Context = [pscustomobject]@{ runId = $script:cliRunId; stage = "develop-generate"; attempt = 1; step = 4 }; PriorUsd = [decimal]$row.Prior; PriorSteps = 1 } }
+                $fake = New-CliFakeHost
+                $result = Invoke-CliCall -FakeHost $fake -KeepLedger
+                Assert-Equal "$($row.Name) status" "ok" $result.status
+                $argv = @($fake.State.Spec.Arguments)
+                Assert-Equal "$($row.Name) flag" "--max-budget-usd" $argv[$argv.Count - 2]
+                Assert-Equal "$($row.Name) amount" $row.Budget $argv[$argv.Count - 1]
+            }
+        }
+        finally { $script:ProviderStepSpend = $null }
+    }
+
+    Test-Provider "AC-708 claude-cli egress entry: isolation {settingsSha256 of the literal, envSet, callFolder}, notCovered of the type, endpointHost claude-cli, no content" {
+        $fake = New-CliFakeHost
+        $context = [pscustomobject]@{ path = (Join-Path $harnessRoot ("runs\" + $script:cliRunId + "\results\develop-generate-1.step4.json")); stage = "develop-generate"; attempt = 1; step = 4; runId = $script:cliRunId }
+        $config = Get-BaseFixture
+        Set-Member $config.providers."claude-plan" "command" $script:cliExe
+        $registry = ConvertTo-HarnessRegistry -Config $config
+        $provider = $registry.providers."claude-plan"
+        $execution = Resolve-HarnessExecution -Agent "developer" -Registry $registry -Profile "plan"
+        $step = [pscustomobject]@{ Context = $context; Provider = $provider; StartedAt = [datetime]::UtcNow; Watch = [System.Diagnostics.Stopwatch]::StartNew(); Written = $false }
+        $result = Invoke-CliCall -FakeHost $fake
+        Complete-AgentStep -Step $step -Status "ok" -Call $result -Execution $execution -System "SYSTEM TEXT" -Prompt "PROMPT TEXT" -Parts (Get-PartList)
+        $raw = [System.IO.File]::ReadAllText($context.path)
+        $egress = ($raw | ConvertFrom-Json).egress
+        Assert-Equal "isolation keys" "settingsSha256,envSet,callFolder" ((@($egress.isolation.PSObject.Properties) | ForEach-Object { $_.Name }) -join ",")
+        Assert-Equal "settingsSha256 (literal)" $script:cliSettingsSha $egress.isolation.settingsSha256
+        Assert-Equal "envSet" "CLAUDE_CODE_DISABLE_AUTO_MEMORY,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" (@($egress.isolation.envSet) -join ",")
+        Assert-Equal "callFolder" ([string]$fake.State.Spec.WorkingDirectory) $egress.isolation.callFolder
+        Assert-Equal "notCovered" "managed-policy-instructions,cli-own-traffic" (@($egress.notCovered) -join ",")
+        Assert-Equal "endpointHost" "claude-cli" $egress.endpointHost
+        Assert-Equal "systemSha256 (literal)" (Get-ProviderTextSha256 -Text "SYSTEM TEXT") $egress.systemSha256
+        foreach ($content in @("SYSTEM TEXT", "PROMPT TEXT", "CLI ANSWER")) { Assert-True "no '$content' in the step result" (-not $raw.Contains($content)) }
+    }
+
+    Test-Provider "AC-704 static: no forbidden flag of FR-705 in the code; --settings only next to the literal; one process start (Start-ProviderCliOsProcess); the literal is the constant" {
+        $path = Join-Path $scriptsDirectory "lib\providers.ps1"
+        $text = [System.IO.File]::ReadAllText($path)
+        $tokens = $null; $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+        $strings = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
+        foreach ($file in @("lib\providers.ps1", "lib\agent-exec.ps1", "lib\cli.ps1")) {
+            $code = [System.IO.File]::ReadAllText((Join-Path $scriptsDirectory $file))
+            foreach ($flag in @("--dangerously-skip-permissions", "bypassPermissions", "--allowedTools", "--add-dir", "--mcp-config", "--setting-sources", "--fallback-model", "--continue", "--resume")) {
+                Assert-True "$file has no $flag" ($code.IndexOf($flag, [System.StringComparison]::OrdinalIgnoreCase) -lt 0)
+            }
+        }
+        Assert-Equal "--settings string constants" 1 @($strings | Where-Object { $_ -ceq "--settings" }).Count
+        Assert-Equal "--settings next to the literal" 1 ([regex]::Matches($text, [regex]::Escape("'--settings', `$script:ProviderCliSettingsLiteral,"))).Count
+        Assert-Equal "the literal constant" 1 ([regex]::Matches($text, [regex]::Escape("`$script:ProviderCliSettingsLiteral = '" + $script:cliSettings + "'"))).Count
+        Assert-Equal "assignments of the literal" 1 ([regex]::Matches($text, [regex]::Escape("`$script:ProviderCliSettingsLiteral ="))).Count
+        $starts = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and [string]$n.Member.Value -ceq "Start" }, $true))
+        Assert-Equal "one .Start() call" 1 $starts.Count
+        $owner = $starts[0].Parent
+        while ($null -ne $owner -and $owner -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $owner = $owner.Parent }
+        Assert-Equal "inside" "Start-ProviderCliOsProcess" $owner.Name
+        Assert-Equal "callers of Start-ProviderCliOsProcess (the claude.exe host and taskkill.exe)" 2 @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and [string]$n.GetCommandName() -ceq "Start-ProviderCliOsProcess" }, $true)).Count
+        Assert-True "UseShellExecute is false" $text.Contains('$info.UseShellExecute = $false')
+    }
+
+    Write-OptIn -Raw $cliOptInBefore
+    $env:AI_HARNESS_RUN_ID = $cliRunBefore
     if (Test-Path -LiteralPath $script:ledgerFolder) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
 
     # -----------------------------------------------------------------------

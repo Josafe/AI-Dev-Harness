@@ -838,6 +838,7 @@ function New-ProviderSpendMeter {
         Warnings     = (New-Object 'System.Collections.Generic.List[string]')
         Stop         = $null
         LedgerBroken = $false
+        RemainingUsd = $null
     }
     if (-not $meter.Active) { return $meter }
 
@@ -937,6 +938,9 @@ function Request-ProviderSpendAttempt {
             }
         }
         if ($null -ne $stop) { $Meter.Stop = $stop; return $false }
+        # Package D (FR-705): the smaller of the run and day amounts left before this
+        # attempt, the claude-cli --max-budget-usd backstop.
+        $Meter.RemainingUsd = [math]::Min($Meter.PerRunUsd - $runTotal, $Meter.PerDayUsd - $day.countedUsd)
         if ($CheckOnly) { return $true }
 
         $reserve = [ordered]@{
@@ -1062,6 +1066,477 @@ function Get-ProviderSpendSummary {
 }
 
 # ---------------------------------------------------------------------------
+# The claude-cli provider (FR-705, package D): one call is one claude.exe process with a
+# fixed argument vector, a throwaway call folder outside every repository, a fixed
+# settings literal and a controlled environment. Nothing the process returns is run.
+# ---------------------------------------------------------------------------
+
+# The settings literal of FR-705 (F-02, D-701): a constant; no config value and no model
+# text enters it.
+$script:ProviderCliSettingsLiteral = '{"disableAllHooks":true,"autoMemoryEnabled":false,"claudeMdExcludes":["**/CLAUDE.md","**/CLAUDE.local.md"]}'
+# The model id rule of FR-705: the only config value that reaches the command line.
+$script:ProviderCliModelPattern = '\A[A-Za-z0-9._:-]{1,100}\z'
+# The documented stdin cap (DOC-01, A-701): a larger prompt is refused before the start.
+$script:ProviderCliStdinCapBytes = 10000000
+# The two variables the runner always sets to 1 (D-701, F-24).
+$script:ProviderCliFixedEnvironment = @('CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC')
+# The run id of the call folder and of runs\<id>\cli\ (the status rule of cli.ps1).
+$script:ProviderCliRunIdPattern = '\A[A-Za-z0-9][A-Za-z0-9._-]{0,68}\z'
+# How long the runner waits for the tree to end after taskkill.exe, then after Kill().
+$script:ProviderCliKillWaitMs = 5000
+
+# The command of a claude-cli provider resolved to a file, without starting it (FR-705,
+# F-15; also doctor, FR-716). An absolute path as is; 'claude' through PATH, each folder in
+# order, each PATHEXT extension in order (applications only). Returns { path, isExe,
+# detail }: detail command_not_found, or command_not_exe for a .cmd, .bat, .ps1 or any other
+# file that is not a .exe.
+function Resolve-ProviderCliCommand {
+    param([AllowNull()][string]$Command)
+
+    $name = $Command
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = 'claude' }
+    $path = $null
+    if ($name -ceq 'claude') {
+        $extensions = @(([string]$env:PATHEXT).Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($extensions.Count -eq 0) { $extensions = @('.COM', '.EXE', '.BAT', '.CMD') }
+        :search foreach ($folder in ([string]$env:Path).Split(';')) {
+            if ([string]::IsNullOrWhiteSpace($folder)) { continue }
+            $folderPath = $folder.Trim().Trim('"')
+            if (-not [System.IO.Path]::IsPathRooted($folderPath)) { continue }
+            foreach ($extension in $extensions) {
+                $candidate = $null
+                try { $candidate = [System.IO.Path]::Combine($folderPath, 'claude' + $extension.Trim()) } catch { $candidate = $null }
+                if ($null -ne $candidate -and [System.IO.File]::Exists($candidate)) { $path = $candidate; break search }
+            }
+        }
+    }
+    elseif ([System.IO.File]::Exists($name)) { $path = $name }
+
+    if ($null -eq $path) { return [pscustomobject][ordered]@{ path = $null; isExe = $false; detail = 'command_not_found' } }
+    $isExe = [string]::Equals([System.IO.Path]::GetExtension($path), '.exe', [System.StringComparison]::OrdinalIgnoreCase)
+    return [pscustomobject][ordered]@{ path = $path; isExe = $isExe; detail = $(if ($isExe) { $null } else { 'command_not_exe' }) }
+}
+
+# The call folder <LocalApplicationData>\ai-harness\cli\<runId>\<callId>\ (F-01): it must
+# lie outside the harness root and the target root, with no .git above it. Returns
+# { path, allowed }. -LocalApplicationDataRoot is a test seam.
+function Get-ProviderCliCallFolder {
+    param(
+        [Parameter(Mandatory = $true)][string]$RunId,
+        [Parameter(Mandatory = $true)][string]$CallId,
+        [AllowNull()][string]$HarnessRoot,
+        [AllowNull()][string]$TargetRoot,
+        [AllowNull()][string]$LocalApplicationDataRoot
+    )
+
+    $base = $LocalApplicationDataRoot
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = [Environment]::GetFolderPath('LocalApplicationData') }
+    $path = $null
+    if (-not [string]::IsNullOrWhiteSpace($base)) { $path = ConvertTo-ProviderRootKey -Path ([System.IO.Path]::Combine($base, 'ai-harness', 'cli', $RunId, $CallId)) }
+    if ($null -eq $path) { return [pscustomobject]@{ path = $null; allowed = $false } }
+    $allowed = -not (Test-ProviderPathInside -Path $path -Root $HarnessRoot) -and
+        -not (Test-ProviderPathInside -Path $path -Root $TargetRoot) -and
+        -not (Test-ProviderGitAncestor -Directory $path)
+    return [pscustomobject]@{ path = $path; allowed = $allowed }
+}
+
+# The --max-budget-usd value: fixed notation, invariant culture, cut (not rounded up) to
+# six decimals (D-725).
+function Format-ProviderCliBudget {
+    param([Parameter(Mandatory = $true)][decimal]$Value)
+    if ($Value -lt 0) { $Value = [decimal]0 }
+    $cut = [decimal]::Floor($Value * [decimal]1000000) / [decimal]1000000
+    return $cut.ToString('0.00####', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# The argument vector of FR-705, fixed and in this order. Only the model id (checked
+# against the pattern), the system prompt file path (in the call folder) and the budget
+# (a number) vary.
+function New-ProviderCliArguments {
+    param(
+        [Parameter(Mandatory = $true)][string]$Model,
+        [Parameter(Mandatory = $true)][string]$SystemPromptFile,
+        [Parameter(Mandatory = $true)][string]$MaxBudgetUsd
+    )
+
+    return [string[]]@(
+        '-p',
+        '--output-format', 'json',
+        '--model', $Model,
+        '--system-prompt-file', $SystemPromptFile,
+        '--settings', $script:ProviderCliSettingsLiteral,
+        '--tools', '',
+        '--disallowedTools', 'mcp__*',
+        '--strict-mcp-config',
+        '--disable-slash-commands',
+        '--permission-mode', 'dontAsk',
+        '--max-turns', '1',
+        '--no-session-persistence',
+        '--max-budget-usd', $MaxBudgetUsd
+    )
+}
+
+# One argument quoted by the rules of CommandLineToArgvW and the Microsoft C runtime: an
+# empty or blank argument, or one with a quote, becomes "..."; backslashes before a quote
+# (and before the closing quote) are doubled; a quote is escaped as \".
+function ConvertTo-ProviderCliQuotedArgument {
+    param([AllowEmptyString()][string]$Argument)
+
+    if ($Argument.Length -gt 0 -and $Argument.IndexOfAny([char[]]@(' ', "`t", "`n", [char]0x0B, '"')) -lt 0) { return $Argument }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $slashes = 0
+    foreach ($character in $Argument.ToCharArray()) {
+        if ($character -eq '\') { $slashes++; continue }
+        if ($character -eq '"') {
+            [void]$builder.Append('\', 2 * $slashes + 1)
+            [void]$builder.Append('"')
+        }
+        else {
+            if ($slashes -gt 0) { [void]$builder.Append('\', $slashes) }
+            [void]$builder.Append($character)
+        }
+        $slashes = 0
+    }
+    if ($slashes -gt 0) { [void]$builder.Append('\', 2 * $slashes) }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function ConvertTo-ProviderCliCommandLine {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Arguments)
+    return ((@($Arguments) | ForEach-Object { ConvertTo-ProviderCliQuotedArgument -Argument ([string]$_) }) -join ' ')
+}
+
+# The environment changes of FR-705 over a copy of the harness environment: an ordered map
+# of name -> value, where $null removes the variable. ANTHROPIC_API_KEY is removed unless
+# useApiKey is true (then it is the value of apiKeyEnv); the two CLAUDE_CODE_* variables are
+# set to 1. No other config value enters the environment.
+function Get-ProviderCliEnvironmentChanges {
+    param([Parameter(Mandatory = $true)]$Provider, [AllowNull()][string]$Secret)
+
+    $changes = [ordered]@{}
+    $useApiKey = ($null -ne $Provider.PSObject.Properties['useApiKey'] -and $Provider.useApiKey -eq $true)
+    if ($useApiKey) { $changes['ANTHROPIC_API_KEY'] = $Secret } else { $changes['ANTHROPIC_API_KEY'] = $null }
+    foreach ($name in $script:ProviderCliFixedEnvironment) { $changes[$name] = '1' }
+    return $changes
+}
+
+# The one function of this file that starts an operating-system process (NFR-703): the
+# claude.exe of a call, or taskkill.exe with a numeric process id. Tests replace it with a
+# tripwire. Returns a handle { Id, Process, StdinTask, StdoutTask, StderrTask }.
+function Start-ProviderCliOsProcess {
+    param([Parameter(Mandatory = $true)][hashtable]$Spec)
+
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = [string]$Spec.FilePath
+    $info.Arguments = [string]$Spec.CommandLine
+    if (-not [string]::IsNullOrEmpty([string]$Spec.WorkingDirectory)) { $info.WorkingDirectory = [string]$Spec.WorkingDirectory }
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $info.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+    if ($null -ne $Spec.Environment) {
+        foreach ($name in @($Spec.Environment.Keys)) {
+            if ($null -eq $Spec.Environment[$name]) { if ($info.EnvironmentVariables.ContainsKey($name)) { $info.EnvironmentVariables.Remove($name) } }
+            else { $info.EnvironmentVariables[$name] = [string]$Spec.Environment[$name] }
+        }
+    }
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $info
+    # .NET Framework writes the preamble of Console.InputEncoding to the child's stdin when
+    # it creates the writer: a BOM-free UTF-8 encoding is set for the start only.
+    $savedInput = $null
+    try { $savedInput = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { $savedInput = $null }
+    try { [void]$process.Start() }
+    finally { if ($null -ne $savedInput) { try { [Console]::InputEncoding = $savedInput } catch { $null = $_ } } }
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    $bytes = [byte[]]@()
+    if ($null -ne $Spec.StdinBytes) { $bytes = [byte[]]$Spec.StdinBytes }
+    $stdin = $process.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)
+    return [pscustomobject]@{ Id = [int]$process.Id; Process = $process; StdinTask = $stdin; StdoutTask = $stdout; StderrTask = $stderr }
+}
+
+# The default process host of the runner: the real process (Start-ProviderCliOsProcess) and
+# its operations. A test passes its own host with the same members (NFR-705).
+function New-ProviderCliProcessHost {
+    return [pscustomobject]@{
+        Start       = { param([hashtable]$Spec) Start-ProviderCliOsProcess -Spec $Spec }
+        WaitStdin   = {
+            param($Handle, [int]$Milliseconds)
+            # A child that exits without reading stdin faults the write: the exit wait decides.
+            $written = $true
+            try { $written = $Handle.StdinTask.Wait($Milliseconds) } catch { $written = $true }
+            if ($written) { try { $Handle.Process.StandardInput.Close() } catch { $null = $_ } }
+            return $written
+        }
+        WaitExit    = { param($Handle, [int]$Milliseconds) return $Handle.Process.WaitForExit($Milliseconds) }
+        HasExited   = { param($Handle) return $Handle.Process.HasExited }
+        Kill        = { param($Handle) $Handle.Process.Kill() }
+        ExitCode    = { param($Handle) return [int]$Handle.Process.ExitCode }
+        ReadOutput  = {
+            param($Handle, [int]$Milliseconds)
+            $out = ''; $err = ''
+            if ($Handle.StdoutTask.Wait($Milliseconds)) { $out = [string]$Handle.StdoutTask.Result }
+            if ($Handle.StderrTask.Wait($Milliseconds)) { $err = [string]$Handle.StderrTask.Result }
+            return [pscustomobject]@{ stdout = $out; stderr = $err }
+        }
+        TaskKill    = {
+            param([int]$ProcessId)
+            $taskkill = [System.IO.Path]::Combine([Environment]::GetFolderPath('Windows'), 'System32', 'taskkill.exe')
+            $killer = Start-ProviderCliOsProcess -Spec @{ FilePath = $taskkill; CommandLine = ('/PID ' + $ProcessId.ToString([System.Globalization.CultureInfo]::InvariantCulture) + ' /T /F'); WorkingDirectory = $null; Environment = $null; StdinBytes = [byte[]]@() }
+            [void]$killer.Process.WaitForExit(10000)
+        }
+        Dispose     = { param($Handle) if ($null -ne $Handle.Process) { $Handle.Process.Dispose() } }
+    }
+}
+
+# One process with the deadline of the profile's timeoutSec: stdin is written (async) and
+# closed, the process waited for; past the deadline the tree is ended with
+# taskkill.exe /PID <n> /T /F, then Kill() on the root if it still runs (DOC-04). Returns
+# { started, startError, timedOut, exitCode, stdout, stderr, durationMs }.
+function Invoke-ProviderCliProcess {
+    param([Parameter(Mandatory = $true)]$ProcessHost, [Parameter(Mandatory = $true)][hashtable]$Spec, [Parameter(Mandatory = $true)][int]$TimeoutSec)
+
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $result = [ordered]@{ started = $false; startError = $null; timedOut = $false; exitCode = $null; stdout = ''; stderr = ''; durationMs = 0 }
+    $handle = $null
+    try { $handle = & $ProcessHost.Start $Spec }
+    catch { $result.startError = $_.Exception.GetType().FullName; $handle = $null }
+    if ($null -eq $handle) {
+        $watch.Stop(); $result.durationMs = [long]$watch.ElapsedMilliseconds
+        return [pscustomobject]$result
+    }
+    $result.started = $true
+    try {
+        $deadlineMs = [long]$TimeoutSec * 1000
+        $remaining = { [int][math]::Max(0, [math]::Min([long][int]::MaxValue, $deadlineMs - $watch.ElapsedMilliseconds)) }
+        $finished = [bool](& $ProcessHost.WaitStdin $handle (& $remaining))
+        if ($finished) { $finished = [bool](& $ProcessHost.WaitExit $handle (& $remaining)) }
+        if (-not $finished) {
+            $result.timedOut = $true
+            try { & $ProcessHost.TaskKill ([int]$handle.Id) } catch { $null = $_ }
+            $ended = $false
+            try { $ended = [bool](& $ProcessHost.WaitExit $handle $script:ProviderCliKillWaitMs) } catch { $ended = $false }
+            if (-not $ended) {
+                try { if (-not [bool](& $ProcessHost.HasExited $handle)) { & $ProcessHost.Kill $handle } } catch { $null = $_ }
+                try { $null = & $ProcessHost.WaitExit $handle $script:ProviderCliKillWaitMs } catch { $null = $_ }
+            }
+        }
+        else {
+            $result.exitCode = [int](& $ProcessHost.ExitCode $handle)
+        }
+        $output = & $ProcessHost.ReadOutput $handle $script:ProviderCliKillWaitMs
+        if ($null -ne $output) { $result.stdout = [string]$output.stdout; $result.stderr = [string]$output.stderr }
+    }
+    finally {
+        try { & $ProcessHost.Dispose $handle } catch { $null = $_ }
+        $watch.Stop()
+        $result.durationMs = [long]$watch.ElapsedMilliseconds
+    }
+    return [pscustomobject]$result
+}
+
+# The stdout of a claude-cli call mapped to the engine (FR-705 Output, FR-702 table):
+# { ok, text, isError, reason, costUsd, inputTokens, outputTokens, cacheReadTokens,
+# cacheWriteTokens }. ok only for exit 0, one JSON object, a string result and is_error not
+# true. Nothing in it is run.
+function ConvertFrom-ProviderCliOutput {
+    param([AllowNull()]$ExitCode, [AllowNull()][string]$Stdout)
+
+    $mapped = [ordered]@{ ok = $false; text = ''; reason = $null; costUsd = $null; inputTokens = $null; outputTokens = $null; cacheReadTokens = $null; cacheWriteTokens = $null }
+    $json = $null
+    if (-not [string]::IsNullOrWhiteSpace($Stdout)) {
+        try { $json = $Stdout | ConvertFrom-Json } catch { $json = $null }
+    }
+    if ($null -ne $json -and $json -isnot [System.Management.Automation.PSCustomObject]) { $json = $null }
+    if ($null -ne $json) {
+        $cost = Get-ProviderMember $json 'total_cost_usd'
+        if ($cost -is [int] -or $cost -is [long] -or $cost -is [decimal] -or $cost -is [double]) { if ([double]$cost -ge 0) { $mapped.costUsd = [decimal]$cost } }
+        $usage = Get-ProviderMember $json 'usage'
+        $mapped.inputTokens = ConvertTo-ProviderCount (Get-ProviderMember $usage 'input_tokens')
+        $mapped.outputTokens = ConvertTo-ProviderCount (Get-ProviderMember $usage 'output_tokens')
+        $mapped.cacheReadTokens = ConvertTo-ProviderCount (Get-ProviderMember $usage 'cache_read_input_tokens')
+        $mapped.cacheWriteTokens = ConvertTo-ProviderCount (Get-ProviderMember $usage 'cache_creation_input_tokens')
+    }
+    $result = $null
+    if ($null -ne $json) { $result = Get-ProviderMember $json 'result' }
+    if ($null -eq $ExitCode -or [int]$ExitCode -ne 0) { $mapped.reason = 'exit_code' }
+    elseif ($null -eq $json) { $mapped.reason = 'stdout_not_json' }
+    elseif ((Get-ProviderMember $json 'is_error') -eq $true) { $mapped.reason = 'is_error' }
+    elseif ($result -isnot [string]) { $mapped.reason = 'result_missing' }
+    else { $mapped.ok = $true; $mapped.text = $result }
+    return [pscustomobject]$mapped
+}
+
+# The record of one call (FR-705): runs\<id>\cli\<callId>.json {argv, exitCode,
+# durationMs, callFolder, stdoutSha256, stderrHead} and the redacted stdout in
+# <callId>.stdout.json. No credential: the argv holds none, stdout and stderr are redacted
+# before they are kept. Returns $true when both files were written.
+function Write-ProviderCliCallRecord {
+    param(
+        [Parameter(Mandatory = $true)][string]$RunFolder,
+        [Parameter(Mandatory = $true)][string]$CallId,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Arguments,
+        [AllowNull()]$ExitCode,
+        [long]$DurationMs,
+        [AllowNull()][string]$CallFolder,
+        [AllowNull()][AllowEmptyString()][string]$Stdout,
+        [AllowNull()][AllowEmptyString()][string]$Stderr,
+        [AllowNull()][string]$Secret
+    )
+
+    $redactedStdout = Protect-ProviderText -Text ([string]$Stdout) -Secret $Secret
+    $record = [ordered]@{
+        argv         = @($Arguments)
+        exitCode     = $(if ($null -ne $ExitCode) { [int]$ExitCode } else { $null })
+        durationMs   = $DurationMs
+        callFolder   = $CallFolder
+        stdoutSha256 = (Get-ProviderTextSha256 -Text ([string]$Stdout))
+        stderrHead   = (Get-ProviderDetailText -Text ([string]$Stderr) -Secret $Secret)
+    }
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    try {
+        $folder = [System.IO.Path]::Combine($RunFolder, 'cli')
+        [void][System.IO.Directory]::CreateDirectory($folder)
+        [System.IO.File]::WriteAllText([System.IO.Path]::Combine($folder, $CallId + '.json'), (ConvertTo-Json -InputObject $record -Depth 4), $encoding)
+        [System.IO.File]::WriteAllText([System.IO.Path]::Combine($folder, $CallId + '.stdout.json'), $redactedStdout, $encoding)
+        return $true
+    }
+    catch { return $false }
+}
+
+# One claude-cli call (FR-705) after the opt-in, the credential and the price: the run
+# folder and the call folder are checked, the folder is made with the system prompt file
+# only, the spend reserve is written (FR-711), the process runs, the record is written, the
+# folder is deleted whatever the outcome, and the attempt is settled with the reported cost
+# when there is one. Returns { attempts, modelCalled, isolation, warnings, failure
+# ({category, detail} or $null), mapped (the FR-702 mapping of a success) }.
+function Invoke-ProviderCliCall {
+    param(
+        [Parameter(Mandatory = $true)]$Provider,
+        [Parameter(Mandatory = $true)][string]$Command,
+        [Parameter(Mandatory = $true)][string]$Model,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$System,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Prompt,
+        [AllowNull()][string]$Secret,
+        [Parameter(Mandatory = $true)]$Meter,
+        [Parameter(Mandatory = $true)][string]$CallId,
+        [AllowNull()][string]$HarnessRoot,
+        [AllowNull()][string]$TargetRoot,
+        [AllowNull()][string]$LocalApplicationDataRoot,
+        [int]$TimeoutSec = 600,
+        [AllowNull()]$ProcessHost = $null,
+        [bool]$StripThinking = $true
+    )
+
+    $outcome = [ordered]@{ attempts = 0; modelCalled = $false; isolation = $null; warnings = @(); failure = $null; mapped = $null }
+    $warnings = New-Object 'System.Collections.Generic.List[string]'
+    $fail = {
+        param($Category, $Detail)
+        $outcome.failure = [pscustomobject]@{ category = $Category; detail = $Detail }
+        $outcome.warnings = $warnings.ToArray()
+        return [pscustomobject]$outcome
+    }
+
+    # The run folder of the call record: the step's run, else the CLI's run id.
+    $runId = $null
+    if ($null -ne $script:ProviderStepSpend -and $null -ne $script:ProviderStepSpend.Context) { $runId = [string]$script:ProviderStepSpend.Context.runId }
+    if ([string]::IsNullOrEmpty($runId)) { $runId = [string]$env:AI_HARNESS_RUN_ID }
+    if ([string]::IsNullOrWhiteSpace($HarnessRoot) -or $runId -cnotmatch $script:ProviderCliRunIdPattern) { return (& $fail 'provider_unavailable' 'run_folder_unknown') }
+    $runFolder = [System.IO.Path]::Combine($HarnessRoot, 'runs', $runId)
+
+    $folder = Get-ProviderCliCallFolder -RunId $runId -CallId $CallId -HarnessRoot $HarnessRoot -TargetRoot $TargetRoot -LocalApplicationDataRoot $LocalApplicationDataRoot
+    if (-not $folder.allowed) { return (& $fail 'provider_unavailable' 'call_folder_in_repository') }
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    $systemFile = [System.IO.Path]::Combine($folder.path, 'system-prompt.txt')
+    $environment = Get-ProviderCliEnvironmentChanges -Provider $Provider -Secret $Secret
+    $envSet = @($environment.Keys | Where-Object { $null -ne $environment[$_] } | ForEach-Object { [string]$_ })
+    $host_ = $ProcessHost
+    if ($null -eq $host_) { $host_ = New-ProviderCliProcessHost }
+
+    $run = $null
+    $arguments = [string[]]@()
+    $created = $false
+    try {
+        # A new empty folder that holds only the system prompt file.
+        if ([System.IO.Directory]::Exists($folder.path)) { return (& $fail 'provider_unavailable' 'call_folder_in_repository') }
+        try {
+            [void][System.IO.Directory]::CreateDirectory($folder.path)
+            $created = $true
+            [System.IO.File]::WriteAllText($systemFile, $System, $encoding)
+        }
+        catch { return (& $fail 'provider_unavailable' 'call_folder_unwritable') }
+
+        # The reserve record before the process (FR-711 item 5); it also gives the amount
+        # left for --max-budget-usd.
+        if (-not (Request-ProviderSpendAttempt -Meter $Meter)) { return (& $fail 'spend_limit_exceeded' ([string]$Meter.Stop.message)) }
+        $outcome.attempts = 1
+        $remaining = $Meter.RemainingUsd
+        if ($null -eq $remaining) { $remaining = [decimal]0 }
+        $arguments = New-ProviderCliArguments -Model $Model -SystemPromptFile $systemFile -MaxBudgetUsd (Format-ProviderCliBudget -Value ([decimal]$remaining))
+        $outcome.isolation = [ordered]@{ settingsSha256 = (Get-ProviderTextSha256 -Text $script:ProviderCliSettingsLiteral); envSet = $envSet; callFolder = $folder.path }
+        $outcome.modelCalled = $true
+        $spec = @{
+            FilePath         = $Command
+            Arguments        = $arguments
+            CommandLine      = (ConvertTo-ProviderCliCommandLine -Arguments $arguments)
+            WorkingDirectory = $folder.path
+            Environment      = $environment
+            StdinBytes       = $encoding.GetBytes($Prompt)
+        }
+        $run = Invoke-ProviderCliProcess -ProcessHost $host_ -Spec $spec -TimeoutSec $TimeoutSec
+    }
+    finally {
+        if ($created) {
+            try { if ([System.IO.Directory]::Exists($folder.path)) { [System.IO.Directory]::Delete($folder.path, $true) } }
+            catch { $warnings.Add('cli_call_folder_not_deleted') }
+            # The run's folder too, once it is empty (non-recursive: a sibling call stays).
+            try { [System.IO.Directory]::Delete([System.IO.Path]::GetDirectoryName($folder.path), $false) } catch { $null = $_ }
+        }
+    }
+
+    $recorded = Write-ProviderCliCallRecord -RunFolder $runFolder -CallId $CallId -Arguments $arguments -ExitCode $run.exitCode -DurationMs $run.durationMs -CallFolder $folder.path -Stdout $run.stdout -Stderr $run.stderr -Secret $Secret
+    if (-not $recorded) { $warnings.Add('cli_record_unwritable') }
+
+    if (-not $run.started) {
+        Complete-ProviderSpendAttempt -Meter $Meter -Usage $null
+        return (& $fail 'provider_unavailable' ('start_failed: ' + [string]$run.startError))
+    }
+    if ($run.timedOut) {
+        Complete-ProviderSpendAttempt -Meter $Meter -Usage $null
+        return (& $fail 'timeout' ('no answer within ' + $TimeoutSec + ' s; the process tree was ended'))
+    }
+    $parsed = ConvertFrom-ProviderCliOutput -ExitCode $run.exitCode -Stdout $run.stdout
+    Complete-ProviderSpendAttempt -Meter $Meter -Usage $parsed -ReportedUsd $parsed.costUsd
+    if ($null -ne $Meter.Stop) { return (& $fail 'spend_limit_exceeded' ([string]$Meter.Stop.message)) }
+    if (-not $parsed.ok) {
+        $exitText = 'none'
+        if ($null -ne $run.exitCode) { $exitText = ([int]$run.exitCode).ToString([System.Globalization.CultureInfo]::InvariantCulture) }
+        return (& $fail 'provider_error' ('exit ' + $exitText + ', ' + $parsed.reason + '; stderr: ' + (Get-ProviderDetailText -Text ([string]$run.stderr) -Secret $Secret)))
+    }
+
+    $raw = [string]$parsed.text
+    $thinking = 0
+    if ($StripThinking) {
+        $stripped = Remove-ProviderThinkBlocks -Text $raw
+        $raw = $stripped.text
+        $thinking = $stripped.thinkingChars
+    }
+    $outcome.mapped = [pscustomobject][ordered]@{
+        text = $raw.Trim(); stopReason = ''; truncated = $false; refused = $false; toolUse = $false; contextExceeded = $false
+        thinkingChars = $thinking; inputTokens = $parsed.inputTokens; outputTokens = $parsed.outputTokens; reasoningTokens = $null
+        cacheReadTokens = $parsed.cacheReadTokens; cacheWriteTokens = $parsed.cacheWriteTokens
+    }
+    $outcome.warnings = $warnings.ToArray()
+    return [pscustomobject]$outcome
+}
+
+# ---------------------------------------------------------------------------
 # One provider call (FR-702), called by Invoke-AgentModel for a profile whose provider is
 # not the implicit ollama provider. Same result shape as the engine: { status, text, meta,
 # error }; it never throws for a provider, budget, opt-in or credential failure.
@@ -1083,10 +1558,15 @@ function Invoke-AgentProviderModel {
         [AllowNull()][string]$TargetRoot = $null,
         [AllowNull()][string]$HarnessRoot = $null,
         [AllowNull()][string]$ApplicationDataRoot = $null,
-        [AllowNull()]$NowUtc = $null
+        [AllowNull()]$NowUtc = $null,
+        [AllowNull()][string]$LocalApplicationDataRoot = $null,
+        [AllowNull()]$ProcessHost = $null
     )
 
     $providerType = [string]$Provider.type
+    $cliIsolation = $null
+    $callTransport = 'blocking'
+    if ($providerType -ceq 'claude-cli') { $callTransport = 'process' }
     $providerName = [string]$Provider.name
     $location = [string]$Provider.location
     $writeRecord = -not [string]::IsNullOrWhiteSpace($TelemetryRoot)
@@ -1149,10 +1629,23 @@ function Invoke-AgentProviderModel {
             }
         }
 
-        # 3. claude-cli is package D: nothing is started in package A.
+        # 3. claude-cli (package D): the checks that start nothing come first (FR-705).
+        $cliCommand = $null
         if ($providerType -ceq 'claude-cli') {
-            $errorInfo = & $named 'provider_unavailable' 'claude_cli_runner_not_available' $null 0
-            break call
+            $cliCommand = Resolve-ProviderCliCommand -Command $(if ($null -ne $Provider.PSObject.Properties['command']) { [string]$Provider.command } else { $null })
+            if ($null -ne $cliCommand.detail) {
+                $errorInfo = & $named 'provider_unavailable' ([string]$cliCommand.detail) $null 0
+                break call
+            }
+            if ($model -cnotmatch $script:ProviderCliModelPattern) {
+                $errorInfo = & $named 'provider_unavailable' 'model_id_invalid' $null 0
+                break call
+            }
+            $stdinBytes = (New-Object System.Text.UTF8Encoding($false)).GetByteCount($Prompt)
+            if ($stdinBytes -gt $script:ProviderCliStdinCapBytes) {
+                $errorInfo = & $named 'context_budget_exceeded' ("prompt " + $stdinBytes + " bytes, stdin cap " + $script:ProviderCliStdinCapBytes + " bytes") $null 0
+                break call
+            }
         }
 
         # 4. The credential, at the moment of the call (FR-706 items 1 and 3).
@@ -1171,6 +1664,21 @@ function Invoke-AgentProviderModel {
             $errorInfo = & $named 'spend_limit_exceeded' ([string]$meter.Stop.message) $null 0
             break call
         }
+
+        # 4c. claude-cli: one process for the call (FR-705), no retry.
+        if ($providerType -ceq 'claude-cli') {
+            $cli = Invoke-ProviderCliCall -Provider $Provider -Command $cliCommand.path -Model $model -System $System -Prompt $Prompt -Secret $secret -Meter $meter -CallId $callId -HarnessRoot $HarnessRoot -TargetRoot $TargetRoot -LocalApplicationDataRoot $LocalApplicationDataRoot -TimeoutSec $(if ($null -ne $Execution.timeoutSec) { [int]$Execution.timeoutSec } else { 600 }) -ProcessHost $ProcessHost -StripThinking ([bool]$Registry.defaults.stripThinking)
+            $attempts = $cli.attempts
+            $modelCalled = $cli.modelCalled
+            $cliIsolation = $cli.isolation
+            foreach ($code in @($cli.warnings)) { if (-not $warnings.Contains([string]$code)) { $warnings.Add([string]$code) } }
+            if ($null -ne $cli.failure) {
+                $errorInfo = & $named $cli.failure.category ([string]$cli.failure.detail) $null $attempts
+                break call
+            }
+            $mapped = $cli.mapped
+        }
+        else {
 
         # 5. The default transport (D-717): Invoke-OllamaHttp, which sends -Headers only for
         #    Purpose provider-call.
@@ -1244,6 +1752,7 @@ function Invoke-AgentProviderModel {
             $errorInfo = & $named $classification.category $classification.detail $classification.httpStatus $attempts
             break call
         }
+        }
 
         # 7. Interpretation (the mapping table of FR-702); $mapped was read in the loop.
         $stopReason = [string]$mapped.stopReason
@@ -1297,7 +1806,7 @@ function Invoke-AgentProviderModel {
             Status      = $(if ($null -eq $errorInfo) { 'success' } else { 'error' })
             Profile     = [string]$Execution.profile
             ModelSource = [string]$Execution.modelSource
-            Transport   = 'blocking'
+            Transport   = $callTransport
             ModelCalled = $modelCalled
             ThinkSent   = ''
             PromptChars = [long]$promptChars
@@ -1337,7 +1846,7 @@ function Invoke-AgentProviderModel {
         profile              = [string]$Execution.profile
         modelSource          = [string]$Execution.modelSource
         attempts             = $attempts
-        transport            = 'blocking'
+        transport            = $callTransport
         modelCalled          = $modelCalled
         thinkSent            = ''
         doneReason           = $stopReason
@@ -1364,6 +1873,7 @@ function Invoke-AgentProviderModel {
         cacheWriteTokens     = $(if ($null -ne $mapped) { $mapped.cacheWriteTokens } else { $null })
         optInSha256          = $(if ($null -ne $optIn) { $optIn.optInSha256 } else { $null })
         spend                = $spendSummary
+        isolation            = $cliIsolation
     }
     return [pscustomobject][ordered]@{
         status = $(if ($null -eq $errorInfo) { 'ok' } else { 'error' })
@@ -1603,7 +2113,8 @@ function New-ProviderEgressEntry {
         [AllowNull()][object[]]$Parts = $null,
         [AllowNull()][string]$OptInSha256 = $null,
         [Parameter(Mandatory = $true)][datetime]$SentAtUtc,
-        [AllowNull()]$Context = $null
+        [AllowNull()]$Context = $null,
+        [AllowNull()]$Isolation = $null
     )
 
     $type = [string]$Provider.type
@@ -1638,6 +2149,19 @@ function New-ProviderEgressEntry {
         contextFiles  = @()
         optInSha256   = $(if ([string]::IsNullOrEmpty($OptInSha256)) { $null } else { $OptInSha256 })
         notCovered    = $notCovered
+    }
+    # Package D (FR-714): a claude-cli entry also holds the isolation of the call: the hash
+    # of the settings literal, the variable names the runner set, and the call folder.
+    if ($type -ceq 'claude-cli') {
+        $settingsSha = Get-ProviderTextSha256 -Text $script:ProviderCliSettingsLiteral
+        $envSet = @($script:ProviderCliFixedEnvironment)
+        $callFolder = $null
+        if ($null -ne $Isolation) {
+            if ($null -ne $Isolation.settingsSha256) { $settingsSha = [string]$Isolation.settingsSha256 }
+            $envSet = @($Isolation.envSet | ForEach-Object { [string]$_ })
+            $callFolder = [string]$Isolation.callFolder
+        }
+        $entry.isolation = [ordered]@{ settingsSha256 = $settingsSha; envSet = $envSet; callFolder = $callFolder }
     }
     return $entry
 }
@@ -1682,7 +2206,7 @@ function Complete-AgentStep {
     }
     $egress = $null
     if ($location -cne 'local' -and $null -ne $meta -and (& $member $meta 'modelCalled') -eq $true -and $null -ne $Execution -and $null -ne $System -and $null -ne $Prompt) {
-        $egress = New-ProviderEgressEntry -Provider $provider -Model $model -System $System -Prompt $Prompt -Parts $Parts -OptInSha256 ([string](& $member $meta 'optInSha256')) -SentAtUtc $Step.StartedAt -Context $Step.Context
+        $egress = New-ProviderEgressEntry -Provider $provider -Model $model -System $System -Prompt $Prompt -Parts $Parts -OptInSha256 ([string](& $member $meta 'optInSha256')) -SentAtUtc $Step.StartedAt -Context $Step.Context -Isolation (& $member $meta 'isolation')
     }
     # Package C (FR-709, FR-711): what the step counted, its cost and the spend stop.
     $spend = & $member $meta 'spend'

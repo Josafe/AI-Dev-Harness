@@ -1495,6 +1495,8 @@ function Invoke-ProviderCliCall {
         if ($created) {
             try { if ([System.IO.Directory]::Exists($folder.path)) { [System.IO.Directory]::Delete($folder.path, $true) } }
             catch { $warnings.Add('cli_call_folder_not_deleted') }
+            # The run's folder too, once it is empty (non-recursive: a sibling call stays).
+            try { [System.IO.Directory]::Delete([System.IO.Path]::GetDirectoryName($folder.path), $false) } catch { $null = $_ }
         }
     }
 

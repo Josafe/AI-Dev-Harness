@@ -2149,11 +2149,42 @@ function New-ProviderEgressEntry {
         $uri = $null
         if ([System.Uri]::TryCreate([string]$Provider.endpoint, [System.UriKind]::Absolute, [ref]$uri)) { $endpointHost = $uri.Host }
     }
-    $partList = New-Object 'System.Collections.Generic.List[object]'
+    # FR-714 parts[]: one entry per part name, in the order first sent, for the names that
+    # hold text (as Get-ProviderPromptPartNames names them for the opt-in): the chars of the
+    # name's text and its hash. The callers pass the builders' breakdown {name, kind, chars}
+    # (see Test-AgentContextBudget), which holds no text: it covers System + Prompt in order,
+    # so each part's text is its slice of that string. A part with Text (New-AgentPromptPart)
+    # gives its text directly. A breakdown that does not cover System + Prompt exactly lists
+    # no part rather than a wrong hash.
+    $sent = $System + $Prompt
+    $offset = 0
+    $sliced = $false
+    $covered = $true
+    $order = New-Object 'System.Collections.Generic.List[string]'
+    $texts = @{}
     foreach ($part in @($Parts)) {
         if ($null -eq $part) { continue }
-        $partText = [string]$part.Text
-        $partList.Add([ordered]@{ name = [string]$part.Name; chars = [long]$partText.Length; sha256 = (Get-ProviderTextSha256 -Text $partText) })
+        if ($null -ne $part.PSObject.Properties['Text']) { $partText = [string]$part.Text }
+        else {
+            $sliced = $true
+            $length = [long]0
+            if ($null -ne $part.PSObject.Properties['chars']) { $length = [long]$part.chars }
+            if ($length -lt 0 -or $offset + $length -gt $sent.Length) { $covered = $false; break }
+            $partText = $sent.Substring($offset, [int]$length)
+        }
+        $offset += $partText.Length
+        $name = [string]$part.Name
+        if ($partText.Length -eq 0 -or $name.Length -eq 0) { continue }
+        if (-not $texts.ContainsKey($name)) { $order.Add($name); $texts[$name] = New-Object System.Text.StringBuilder }
+        [void]$texts[$name].Append($partText)
+    }
+    if ($sliced -and $offset -ne $sent.Length) { $covered = $false }
+    $partList = New-Object 'System.Collections.Generic.List[object]'
+    if ($covered) {
+        foreach ($name in $order) {
+            $nameText = $texts[$name].ToString()
+            $partList.Add([ordered]@{ name = $name; chars = [long]$nameText.Length; sha256 = (Get-ProviderTextSha256 -Text $nameText) })
+        }
     }
     $notCovered = @()
     if ($script:ProviderEgressNotCovered.ContainsKey($type)) { $notCovered = @($script:ProviderEgressNotCovered[$type]) }

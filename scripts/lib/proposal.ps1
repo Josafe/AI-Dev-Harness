@@ -70,32 +70,10 @@ $script:HarnessProposalDriveRegex = New-Object System.Text.RegularExpressions.Re
 $script:HarnessProposalShortNameRegex =New-Object System.Text.RegularExpressions.Regex('~[0-9]+\z')
 $script:HarnessProposalReservedChars = [char[]]@('<', '>', ':', '"', '|', '?', '*')
 
-# FR-502 rule 3: the directories scan-repository.ps1 skips (plus .git), any depth, any case.
-# test-proposal.ps1 checks that these lists equal the ones of scan-repository.ps1 and build-context.ps1.
-$script:HarnessProposalExcludedDirectories = @(
-    ".git", "node_modules", "vendor", "dist", "build", "coverage", ".next", ".nuxt", ".output",
-    ".venv", "venv", "__pycache__", "bin", "obj", "logs", ".aws", ".ssh", ".kube", ".azure"
-)
-$script:HarnessProposalAllowedExtensions = @(
-    ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".xml",
-    ".html", ".css", ".scss", ".js", ".jsx", ".ts", ".tsx",
-    ".vue", ".php", ".py", ".ps1", ".sh", ".sql", ".go",
-    ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
-    ".rb", ".swift", ".kt", ".dart"
-)
-$script:HarnessProposalAllowedSpecialNames = @(".gitignore", "Dockerfile", "Makefile")
-$script:HarnessProposalSensitivePatterns = @(
-    '(?i)^\.env(?:$|\.)',
-    '(?i).*\.(?:pem|key|p12|pfx|ppk)$',
-    '(?i)^(?:id_rsa|id_ed25519)(?:\.|$)',
-    '(?i).*\.(?:bak|backup|tmp|swp)$',
-    '(?i)^(?:credentials|secrets)(?:\..*)?$',
-    '(?i)^\.(?:npmrc|pypirc|netrc)$'
-)
-
-# D-520 protected tooling paths (OQ-520): first segment, and any segment. Any case.
-$script:HarnessProposalProtectedFirstSegments = @(".claude", ".github", ".vscode", ".devcontainer", ".husky")
-$script:HarnessProposalProtectedNames = @("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json", ".gitattributes", ".gitmodules")
+# FR-502 rule 3: the excluded directories (any depth, any case), the sensitive-name patterns,
+# the allowed extensions and special names, and the D-520 protected tooling paths (OQ-520:
+# first segment, and any segment; any case) are the shared file policy (Phase 8 FR-804),
+# lib\file-policy.ps1, dot-sourced by lib\cli.ps1 before this file. No copy is kept here.
 
 # FR-502 rule 8: comment prefixes (one is removed, longest first), trailing comment closers,
 # and the anchored placeholder patterns applied to the lower-cased remaining text with
@@ -607,7 +585,7 @@ function Test-HarnessProposalPathPolicy {
 
     $segments = $Path.Split('/')
     foreach ($segment in $segments) {
-        foreach ($dir in $script:HarnessProposalExcludedDirectories) {
+        foreach ($dir in @(Get-HarnessFilePolicyExcludedDirectories)) {
             if ([string]::Equals($segment, $dir, [System.StringComparison]::OrdinalIgnoreCase)) {
                 return (New-HarnessProposalPathIssue 'path_excluded' 'path is in an excluded directory')
             }
@@ -617,19 +595,19 @@ function Test-HarnessProposalPathPolicy {
         return (New-HarnessProposalPathIssue 'path_excluded' 'path is in the harness folder of the target')
     }
     $name = $segments[$segments.Count - 1]
-    foreach ($pattern in $script:HarnessProposalSensitivePatterns) {
+    foreach ($pattern in @(Get-HarnessFilePolicySensitivePatterns)) {
         if ([System.Text.RegularExpressions.Regex]::IsMatch($name, $pattern)) {
             return (New-HarnessProposalPathIssue 'path_excluded' 'sensitive file name')
         }
     }
     if (-not $SkipProtected) {
-        foreach ($first in $script:HarnessProposalProtectedFirstSegments) {
+        foreach ($first in @(Get-HarnessFilePolicyProtectedFirstSegments)) {
             if ([string]::Equals($segments[0], $first, [System.StringComparison]::OrdinalIgnoreCase)) {
                 return (New-HarnessProposalPathIssue 'path_protected' 'protected tooling path')
             }
         }
         foreach ($segment in $segments) {
-            foreach ($protected in $script:HarnessProposalProtectedNames) {
+            foreach ($protected in @(Get-HarnessFilePolicyProtectedNames)) {
                 if ([string]::Equals($segment, $protected, [System.StringComparison]::OrdinalIgnoreCase)) {
                     return (New-HarnessProposalPathIssue 'path_protected' 'protected tooling path')
                 }
@@ -638,10 +616,10 @@ function Test-HarnessProposalPathPolicy {
     }
     $extension = [System.IO.Path]::GetExtension($name)
     $allowed = $false
-    foreach ($e in $script:HarnessProposalAllowedExtensions) {
+    foreach ($e in @(Get-HarnessFilePolicyAllowedExtensions)) {
         if ([string]::Equals($extension, $e, [System.StringComparison]::OrdinalIgnoreCase)) { $allowed = $true }
     }
-    foreach ($special in $script:HarnessProposalAllowedSpecialNames) {
+    foreach ($special in @(Get-HarnessFilePolicyAllowedSpecialNames)) {
         if ([string]::Equals($name, $special, [System.StringComparison]::OrdinalIgnoreCase)) { $allowed = $true }
     }
     if (-not $allowed) { return (New-HarnessProposalPathIssue 'unsupported_extension' 'file type is not on the allowlist') }

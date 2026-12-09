@@ -53,29 +53,15 @@ if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
     throw "Output directory does not exist: $outputDirectory"
 }
 
-# 3. Supported text file types
-$allowedExtensions = @(
-    ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".xml",
-    ".html", ".css", ".scss", ".js", ".jsx", ".ts", ".tsx",
-    ".vue", ".php", ".py", ".ps1", ".sh", ".sql", ".go",
-    ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
-    ".rb", ".swift", ".kt", ".dart"
-)
+# 3. Supported text file types and sensitive names: the shared file policy
+#    (Phase 8 FR-804), lib\file-policy.ps1.
+. (Join-Path $PSScriptRoot 'lib\file-policy.ps1')
 
-$allowedSpecialNames = @(
-    ".gitignore",
-    "Dockerfile",
-    "Makefile"
-)
+$allowedExtensions = @(Get-HarnessFilePolicyAllowedExtensions)
 
-$excludedFilePatterns = @(
-    '(?i)^\.env(?:$|\.)',
-    '(?i).*\.(?:pem|key|p12|pfx|ppk)$',
-    '(?i)^(?:id_rsa|id_ed25519)(?:\.|$)',
-    '(?i).*\.(?:bak|backup|tmp|swp)$',
-    '(?i)^(?:credentials|secrets)(?:\..*)?$',
-    '(?i)^\.(?:npmrc|pypirc|netrc)$'
-)
+$allowedSpecialNames = @(Get-HarnessFilePolicyAllowedSpecialNames)
+
+$excludedFilePatterns = @(Get-HarnessFilePolicySensitivePatterns)
 
 # 4. Validate requested files against the manifest
 $manifestPaths = @{}

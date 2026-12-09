@@ -210,6 +210,23 @@ Test-Case "valid create-only" {
     Assert-Equal $p.files[0].currentSha256 $null "currentSha256 of a create"
 }
 
+Test-Case "AC-807 FR-810: a created package.json, requirements.txt, pyproject.toml or vite.config.ts is flagged and stays valid; two flags in one proposal; no flag without such a file" {
+    foreach ($entry in @(
+            @{ Path = "package.json"; Code = "dependency_file_changed" }, @{ Path = "requirements.txt"; Code = "dependency_file_changed" },
+            @{ Path = "pyproject.toml"; Code = "dependency_file_changed" }, @{ Path = "vite.config.ts"; Code = "build_config_changed" })) {
+        $p = Invoke-Proposal (New-Answer -Files @(@{ Path = $entry.Path; Body = "x = 1" }))
+        Assert-Outcome $p "valid" -Warnings @($entry.Code)
+        Assert-Equal $p.warnings.Count 1 ($entry.Path + " warnings")
+        Assert-Equal $p.warnings[0].path $entry.Path ($entry.Path + " warning path")
+    }
+    $p = Invoke-Proposal (New-Answer -Files @(@{ Path = "web/package.json"; Body = "x = 1" }, @{ Path = "Dockerfile"; Body = "x = 1" }, @{ Path = "src/generated.js"; Body = "x = 1" }))
+    Assert-Outcome $p "valid" -Warnings @("dependency_file_changed", "build_config_changed")
+    Assert-Equal $p.warnings.Count 2 "two flags"
+    $p = Invoke-Proposal (Read-Fixture "valid-create.md")
+    Assert-Outcome $p "valid"
+    Assert-Equal (@($p.warnings | Where-Object { $_.code -ceq "dependency_file_changed" -or $_.code -ceq "build_config_changed" }).Count) 0 "no flag without such a file"
+}
+
 Test-Case "valid replace (file in the target and in the context records)" {
     $p = Invoke-Proposal (Read-Fixture "valid-replace.md") @($ctxApp)
     Assert-Outcome $p "valid"
@@ -864,7 +881,8 @@ Test-Case "AC-803 static: no list literal of the file policy in scan-repository.
         @{ File = (Join-Path $PSScriptRoot "scan-repository.ps1"); Calls = @("Get-HarnessFilePolicyExcludedDirectories", "Get-HarnessFilePolicySensitivePatterns"); DotSource = $true },
         @{ File = (Join-Path $PSScriptRoot "build-context.ps1"); Calls = @("Get-HarnessFilePolicyAllowedExtensions", "Get-HarnessFilePolicyAllowedSpecialNames", "Get-HarnessFilePolicySensitivePatterns"); DotSource = $true },
         @{ File = (Join-Path $PSScriptRoot "lib\proposal.ps1"); Calls = @("Get-HarnessFilePolicyExcludedDirectories", "Get-HarnessFilePolicySensitivePatterns", "Get-HarnessFilePolicyAllowedExtensions",
-                "Get-HarnessFilePolicyAllowedSpecialNames", "Get-HarnessFilePolicyProtectedFirstSegments", "Get-HarnessFilePolicyProtectedNames"); DotSource = $false }
+                "Get-HarnessFilePolicyAllowedSpecialNames", "Get-HarnessFilePolicyProtectedFirstSegments", "Get-HarnessFilePolicyProtectedNames",
+                "Get-HarnessFilePolicyDependencyPatterns", "Get-HarnessFilePolicyBuildConfigPatterns"); DotSource = $false }
     )
     foreach ($item in $expected) {
         $hits = @(Get-FilePolicyListLiteralHits -Path $item.File)

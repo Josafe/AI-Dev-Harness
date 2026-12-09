@@ -18,6 +18,9 @@
 #   Get-HarnessFilePolicyProtectedNames          D-520 protected tooling paths: any segment
 #   Get-HarnessFilePolicySecretFormats           FR-807 secret formats { id, pattern } searched
 #                                                in the text of each context file
+#   Get-HarnessFilePolicyDependencyPatterns      FR-810 regexes on the file name: dependency manifests and
+#                                                lock files (a proposal path that matches is flagged)
+#   Get-HarnessFilePolicyBuildConfigPatterns     FR-810 regexes on the file name: build and test configuration
 #
 # XR-04: the policy may be extended but never weakened. test-file-policy.ps1 pins the
 # Phase 8 minimum lists: removing an excluded directory, a sensitive pattern or a
@@ -75,6 +78,29 @@ function Get-HarnessFilePolicyAllowedSpecialNames {
     return @(".gitignore", "Dockerfile", "Makefile",
         # Phase 8 FR-805 (D-805).
         "Procfile", ".dockerignore", ".editorconfig", ".nvmrc", ".python-version")
+}
+
+# Phase 8 FR-810 (D-808): generic file names that a proposal is flagged for, never refused
+# for. A proposed file whose name matches the first list gets the warning
+# dependency_file_changed, the second build_config_changed. The lists are regexes on the
+# file name (the last path segment), anchored, any case; a name with a wildcard in the
+# spec (requirements*.txt, docker-compose*.yml, jest.config.*) is written as a regex.
+function Get-HarnessFilePolicyDependencyPatterns {
+    return @(
+        '(?i)^package\.json$', '(?i)^package-lock\.json$', '(?i)^pnpm-lock\.yaml$', '(?i)^yarn\.lock$',
+        '(?i)^requirements.*\.txt$', '(?i)^pyproject\.toml$', '(?i)^poetry\.lock$',
+        '(?i)^Pipfile$', '(?i)^Pipfile\.lock$', '(?i)^composer\.json$', '(?i)^composer\.lock$',
+        '(?i)^Gemfile$', '(?i)^Gemfile\.lock$', '(?i)^go\.mod$', '(?i)^go\.sum$',
+        '(?i)^Cargo\.toml$', '(?i)^Cargo\.lock$'
+    )
+}
+
+function Get-HarnessFilePolicyBuildConfigPatterns {
+    return @(
+        '(?i)^Makefile$', '(?i)^Dockerfile$', '(?i)^docker-compose.*\.yml$', '(?i)^conftest\.py$',
+        '(?i)^pytest\.ini$', '(?i)^setup\.cfg$', '(?i)^tox\.ini$', '(?i)^jest\.config\..+$',
+        '(?i)^vitest\.config\..+$', '(?i)^vite\.config\..+$', '(?i)^webpack\.config\..+$'
+    )
 }
 
 function Get-HarnessFilePolicyProtectedFirstSegments {

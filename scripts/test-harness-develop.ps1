@@ -732,6 +732,70 @@ switch ($env:AI_HARNESS_TEST_DEV_ACTION) {
         Assert-True "console" (@($run.Host) -ccontains "File 01: src/app.js (replace)")
     }
 
+    # AC-807 (Phase 8 package E, FR-810): the dependency and build flags through develop and
+    # proposal check. The answer files are written here under TEMP.
+    function New-FlagAnswerFile {
+        param([string]$Name, [string]$RelativePath, [string]$Body, [string]$Changes = "None")
+        $text = "SUMMARY:`nChanges one file.`n`nFILE: $RelativePath`n``````text`n$Body`n```````n`nCHANGES TO EXISTING FILES:`n$Changes`n`nASSUMPTIONS:`nNone`n`nRISKS:`nNone`n`nOPEN QUESTIONS:`nNone`n`nSUGGESTED VERIFICATION (NOT EXECUTED):`n- Run the unit tests.`n"
+        $path = Join-Path $tempRoot ("answer-" + $Name + ".md")
+        [System.IO.File]::WriteAllText($path, $text, $utf8NoBom)
+        return $path
+    }
+
+    function Get-DocumentWarnings { param($Run) return @(([System.IO.File]::ReadAllText((Join-Path $Run.RunDir "proposal\proposal.json"), $utf8NoBom) | ConvertFrom-Json).warnings) }
+
+    Test-Dev "AC-807 develop: package.json, requirements.txt, pyproject.toml and vite.config.ts each give their warning in proposal.json, the manifest, the console and proposal check; the status is valid as without the flag; the control has none" {
+        $cases = @(
+            @{ Name = "package"; Path = "package.json"; Code = "dependency_file_changed"; Body = '{ "name": "demo", "version": "1.0.0" }' },
+            @{ Name = "requirements"; Path = "requirements.txt"; Code = "dependency_file_changed"; Body = "pytest" },
+            @{ Name = "pyproject"; Path = "pyproject.toml"; Code = "dependency_file_changed"; Body = "[project]`nname = `"demo`"" },
+            @{ Name = "vite"; Path = "vite.config.ts"; Code = "build_config_changed"; Body = "export default {};" }
+        )
+        $other = @{ dependency_file_changed = "build_config_changed"; build_config_changed = "dependency_file_changed" }
+        foreach ($case in $cases) {
+            $target = New-ApprovedTarget
+            $answer = New-FlagAnswerFile -Name $case.Name -RelativePath $case.Path -Body $case.Body
+            $run = Invoke-Develop -Target $target -AnswerFile $answer
+            Assert-Protocol $run 0
+            Assert-Equal "$($case.Path) status" "valid" $run.Manifest.proposal.status
+            $warnings = @(Get-DocumentWarnings $run | Where-Object { $_.code -ceq $case.Code })
+            Assert-Equal "$($case.Path) proposal.json warning count" 1 $warnings.Count
+            Assert-Equal "$($case.Path) proposal.json warning path" $case.Path $warnings[0].path
+            Assert-Equal "$($case.Path) no other flag" 0 @(Get-DocumentWarnings $run | Where-Object { $_.code -ceq $other[$case.Code] }).Count
+            Assert-True "$($case.Path) manifest warning" (@($run.Manifest.warnings) -ccontains $case.Code)
+            Assert-True "$($case.Path) manifest warning of the stage" (@((Get-Stage $run.Manifest "proposal-parse").warnings) -ccontains $case.Code)
+            Assert-True "$($case.Path) console" (@($run.Host) -ccontains ("Warning: " + $case.Code))
+            $check = Invoke-InProcess -Command "proposal check" -Options ([ordered]@{ TargetPath = $target; RunId = $run.RunId })
+            Assert-Equal "$($case.Path) check exit" 0 $check.ExitCode
+            Assert-True "$($case.Path) check WARNING line ($(@($check.Lines) -join ' | '))" (@($check.Lines) -ccontains ("WARNING: " + $case.Code + " " + $case.Path))
+        }
+        $target = New-ApprovedTarget
+        $run = Invoke-Develop -Target $target -Fixture "valid-create.md"
+        Assert-Protocol $run 0
+        Assert-Equal "control status" "valid" $run.Manifest.proposal.status
+        Assert-Equal "control flags in proposal.json" 0 @(Get-DocumentWarnings $run | Where-Object { $_.code -ceq "dependency_file_changed" -or $_.code -ceq "build_config_changed" }).Count
+        Assert-Equal "control flags in the manifest" 0 @($run.Manifest.warnings | Where-Object { $_ -ceq "dependency_file_changed" -or $_ -ceq "build_config_changed" }).Count
+        $check = Invoke-InProcess -Command "proposal check" -Options ([ordered]@{ TargetPath = $target; RunId = $run.RunId })
+        Assert-Equal "control check exit" 0 $check.ExitCode
+        Assert-Equal "control check WARNING lines" 0 @($check.Lines | Where-Object { $_.StartsWith("WARNING: ", [System.StringComparison]::Ordinal) }).Count
+        Assert-Equal "rest violations" 0 $script:restViolations
+    }
+
+    Test-Dev "AC-807 develop -Include package.json: a replace of an existing manifest is flagged too, and the status stays valid" {
+        $target = New-ApprovedTarget
+        [System.IO.File]::WriteAllText((Join-Path $target "package.json"), '{ "name": "demo" }' + "`n", $utf8NoBom)
+        $answer = New-FlagAnswerFile -Name "replace" -RelativePath "package.json" -Body '{ "name": "demo", "version": "2.0.0" }' -Changes "- package.json: version added"
+        $run = Invoke-Develop -Target $target -AnswerFile $answer -Extra @{ Include = "package.json" }
+        Assert-Protocol $run 0
+        Assert-Equal "status" "valid" $run.Manifest.proposal.status
+        Assert-Equal "action" "replace" ([System.IO.File]::ReadAllText((Join-Path $run.RunDir "proposal\proposal.json"), $utf8NoBom) | ConvertFrom-Json).files[0].action
+        Assert-Equal "flag count" 1 @(Get-DocumentWarnings $run | Where-Object { $_.code -ceq "dependency_file_changed" }).Count
+        Assert-True "manifest warning" (@($run.Manifest.warnings) -ccontains "dependency_file_changed")
+        $check = Invoke-InProcess -Command "proposal check" -Options ([ordered]@{ TargetPath = $target; RunId = $run.RunId })
+        Assert-Equal "check exit" 0 $check.ExitCode
+        Assert-True "check WARNING line" (@($check.Lines) -ccontains "WARNING: dependency_file_changed package.json")
+    }
+
     # AC-805 (Phase 8 package C): the secret scan through develop -Include. Each fake value
     # is built at run time (tests\lib\secret-fixtures.ps1); no committed file holds one.
     Test-Dev "AC-805 develop -Include: a file with a fake value of each secret format exits 2 context_invalid secret_detected (path, line, format id), no developer call, no canary in the console, manifest, runs\<id>\ or logs\" {

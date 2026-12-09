@@ -331,7 +331,31 @@
           "callDurationMs": { "type": ["integer", "null"], "minimum": 0 },
           "warnings": { "type": "array", "items": { "type": "string" } },
           "contextSha256": { "type": ["string", "null"], "pattern": "\\A[0-9a-f]{64}\\z" },
-          "verdict": { "type": ["string", "null"], "enum": ["PASS", "FAIL"] },
+          "limits": {
+            "$comment": "Phase 8 (FR-808 item 3), optional: the effective context and proposal limits of the registry, on the stages context and proposal-parse.",
+            "type": "object",
+            "required": ["context", "proposal"],
+            "properties": {
+              "context": {
+                "type": "object",
+                "required": ["maxTotalChars", "maxFileBytes"],
+                "properties": {
+                  "maxTotalChars": { "type": "integer", "minimum": 1, "maximum": 120000 },
+                  "maxFileBytes": { "type": "integer", "minimum": 1, "maximum": 60000 }
+                }
+              },
+              "proposal": {
+                "type": "object",
+                "required": ["maxFiles", "maxFileBytes", "maxTotalChars"],
+                "properties": {
+                  "maxFiles": { "type": "integer", "minimum": 1, "maximum": 10 },
+                  "maxFileBytes": { "type": "integer", "minimum": 1, "maximum": 60000 },
+                  "maxTotalChars": { "type": "integer", "minimum": 1, "maximum": 120000 }
+                }
+              }
+            }
+          },
+          "verdict":{ "type": ["string", "null"], "enum": ["PASS", "FAIL"] },
           "output": {
             "type": ["object", "null"],
             "required": ["path", "sha256"],

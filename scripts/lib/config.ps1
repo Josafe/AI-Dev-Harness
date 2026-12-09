@@ -353,6 +353,62 @@ function Assert-HarnessSpend {
     Add-HarnessUnknownKeys -Object $Spend -Known @("perRunUsd", "perDayUsd", "perRunRemoteCalls", "perDayRemoteCalls") -Path "spend" -Warnings $Warnings
 }
 
+# Phase 8 FR-808: the context and proposal limits. The defaults are today's (D-502, the
+# defaults of build-context.ps1); the maxima bound what the owner may raise them to.
+function Get-HarnessDefaultLimits {
+    return [pscustomobject][ordered]@{
+        context  = [pscustomobject][ordered]@{ maxTotalChars = 24000; maxFileBytes = 20000 }
+        proposal = [pscustomobject][ordered]@{ maxFiles = 5; maxFileBytes = 20000; maxTotalChars = 24000 }
+    }
+}
+
+function Get-HarnessLimitMaxima {
+    return @{
+        context  = [ordered]@{ maxTotalChars = 120000; maxFileBytes = 60000 }
+        proposal = [ordered]@{ maxFiles = 10; maxFileBytes = 60000; maxTotalChars = 120000 }
+    }
+}
+
+# The effective limits of a raw limits section ($null: the defaults). Validates nothing.
+function ConvertTo-HarnessLimits {
+    param($Raw)
+
+    $defaults = Get-HarnessDefaultLimits
+    $result = [ordered]@{}
+    foreach ($group in @("context", "proposal")) {
+        $rawGroup = Get-ConfigValue $Raw $group $null
+        $values = [ordered]@{}
+        foreach ($member in $defaults.$group.PSObject.Properties) {
+            $values[$member.Name] = [int](Get-ConfigValue $rawGroup $member.Name $member.Value)
+        }
+        $result[$group] = [pscustomobject]$values
+    }
+    return [pscustomobject]$result
+}
+
+# The limits section (FR-808 items 1 and 2): every value optional, an integer from 1 to its
+# maximum; a proposal file may not be larger than a context file (limits_inconsistent).
+function Assert-HarnessLimits {
+    param($Limits, $Warnings)
+
+    if ($null -eq $Limits) { return }
+    $maxima = Get-HarnessLimitMaxima
+    foreach ($group in @("context", "proposal")) {
+        $rawGroup = Get-ConfigValue $Limits $group $null
+        if ($null -eq $rawGroup) { continue }
+        if (-not (Test-HarnessObject $rawGroup)) { throw "registry_invalid: structure (limits.$group must be an object)" }
+        foreach ($name in @($maxima[$group].Keys)) {
+            Assert-HarnessOptionalInteger -Value (Get-ConfigValue $rawGroup $name $null) -Min 1 -Max $maxima[$group][$name] -Code "limits" -Where "limits.$group.$name"
+        }
+        Add-HarnessUnknownKeys -Object $rawGroup -Known @($maxima[$group].Keys) -Path "limits.$group" -Warnings $Warnings
+    }
+    $effective = ConvertTo-HarnessLimits -Raw $Limits
+    if ($effective.proposal.maxFileBytes -gt $effective.context.maxFileBytes) {
+        throw ("registry_invalid: limits_inconsistent (limits.proposal.maxFileBytes " + $effective.proposal.maxFileBytes + " must not be larger than limits.context.maxFileBytes " + $effective.context.maxFileBytes + ": a file that cannot be in the context cannot be replaced)")
+    }
+    Add-HarnessUnknownKeys -Object $Limits -Known @("context", "proposal") -Path "limits" -Warnings $Warnings
+}
+
 # Validates a v2 object. Throws "registry_invalid: <rule> (<name>)..." on the
 # first violated rule (FR-103) and adds warning codes to $Warnings.
 function Assert-HarnessRegistryV2 {
@@ -366,7 +422,7 @@ function Assert-HarnessRegistryV2 {
     # FR-706 item 2: before any other rule, so a credential is never processed further.
     Assert-HarnessNoCredentialKeys -Value $Config -Path ""
 
-    foreach ($section in @("ollama", "defaults", "profiles", "agents", "providers", "spend")) {
+    foreach ($section in @("ollama", "defaults", "profiles", "agents", "providers", "spend", "limits")) {
         $value = Get-ConfigValue $Config $section $null
         if ($null -ne $value -and -not (Test-HarnessObject $value)) {
             throw "registry_invalid: structure ($section must be an object)"
@@ -448,6 +504,7 @@ function Assert-HarnessRegistryV2 {
 
     $providerInfo = Assert-HarnessProviders -Providers (Get-ConfigValue $Config "providers" $null) -OllamaUrl (Get-ConfigValue $ollama "url" $null) -Warnings $Warnings
     Assert-HarnessSpend -Spend (Get-ConfigValue $Config "spend" $null) -Warnings $Warnings
+    Assert-HarnessLimits -Limits (Get-ConfigValue $Config "limits" $null) -Warnings $Warnings
     $usedProviders = New-Object 'System.Collections.Generic.HashSet[string]'
 
     if ($profiles) {
@@ -631,7 +688,7 @@ function Assert-HarnessRegistryV2 {
         if (-not $loopback) { $Warnings.Add("non_loopback_ollama_url") }
     }
 
-    Add-HarnessUnknownKeys -Object $Config -Known @("schemaVersion", "ollama", "defaults", "profiles", "agents", "providers", "spend") -Path "" -Warnings $Warnings
+    Add-HarnessUnknownKeys -Object $Config -Known @("schemaVersion", "ollama", "defaults", "profiles", "agents", "providers", "spend", "limits") -Path "" -Warnings $Warnings
     Add-HarnessUnknownKeys -Object $ollama -Known @("url", "healthTimeoutSec", "maxAttempts", "retryBackoffSec", "warmup") -Path "ollama" -Warnings $Warnings
     Add-HarnessUnknownKeys -Object $defaults -Known @("profile", "options", "timeoutSec", "safetyMarginRatio", "stripThinking", "charsPerToken", "budgetMode") -Path "defaults" -Warnings $Warnings
 }
@@ -822,6 +879,7 @@ function ConvertTo-HarnessRegistry {
         agents        = [pscustomobject]$agents
         providers     = (ConvertTo-HarnessProviderRecords -Raw (Get-ConfigValue $raw "providers" $null) -Ollama $ollamaRecord)
         spend         = $spend
+        limits        = (ConvertTo-HarnessLimits -Raw (Get-ConfigValue $raw "limits" $null))
         warnings      = $warnings.ToArray()
     }
     $registry.PSObject.TypeNames.Insert(0, "Harness.Registry")

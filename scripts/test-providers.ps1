@@ -46,11 +46,14 @@ function Test-Provider {
 # The keys that Phase 7 adds to a manifest as new optional keys (FR-709, FR-710, FR-714):
 # AC-701 compares apart from them.
 $phase7ManifestKeys = @("escalation", "spend", "egress", "producedBy")
+# Phase 8 AC-806 (FR-808 item 3): the stage key limits is a new optional key too; the golden
+# case checks its values separately (the defaults).
+$phase8ManifestKeys = @("limits")
 
 # Walks a parsed JSON value and returns a normalized copy (ordered dictionaries, arrays):
 # every *Utc value, *durationMs, the process id, callId and the harness git fields are
 # replaced by a placeholder; in strings the run id and the temp root become <runId> and <temp>; the
-# hashes listed in -VolatileHashes become <volatile-sha256>; the Phase 7 keys are dropped.
+# hashes listed in -VolatileHashes become <volatile-sha256>; the Phase 7 and Phase 8 keys are dropped.
 function ConvertTo-NormalizedManifestValue {
     param($Value, [string]$Key, [string]$Path, [string]$RunId, [string]$TempRoot, [string[]]$VolatileHashes)
 
@@ -58,7 +61,7 @@ function ConvertTo-NormalizedManifestValue {
     if ($Value -is [System.Management.Automation.PSCustomObject]) {
         $result = [ordered]@{}
         foreach ($property in $Value.PSObject.Properties) {
-            if ($phase7ManifestKeys -ccontains $property.Name) { continue }
+            if ($phase7ManifestKeys -ccontains $property.Name -or $phase8ManifestKeys -ccontains $property.Name) { continue }
             $childPath = "$Path.$($property.Name)"
             $result[$property.Name] = ConvertTo-NormalizedManifestValue -Value $property.Value -Key $property.Name -Path $childPath -RunId $RunId -TempRoot $TempRoot -VolatileHashes $VolatileHashes
         }
@@ -274,6 +277,11 @@ try {
                 Assert-Equal "exit" 0 $result.Run.ExitCode
                 $expected = ConvertTo-NormalizedManifestValue -Value $golden.manifests.($case.Label) -Key "" -Path "" -RunId "<none>" -TempRoot "<none>" -VolatileHashes @()
                 Assert-Equal "normalized manifest" (ConvertTo-CanonicalJson $expected) (ConvertTo-CanonicalJson $result.Normalized)
+                # Phase 8 AC-806: the only stage with limits is proposal-parse, with the defaults.
+                $limited = @($result.Manifest.stages | Where-Object { $null -ne $_.PSObject.Properties["limits"] })
+                Assert-Equal "stages with limits" "proposal-parse" (($limited | ForEach-Object { $_.id }) -join ",")
+                $l = $limited[0].limits
+                Assert-Equal "default limits" "24000,20000|5,20000,24000" ("{0},{1}|{2},{3},{4}" -f $l.context.maxTotalChars, $l.context.maxFileBytes, $l.proposal.maxFiles, $l.proposal.maxFileBytes, $l.proposal.maxTotalChars)
             }
         }
     }

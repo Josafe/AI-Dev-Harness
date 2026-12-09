@@ -85,7 +85,7 @@ Write-Host ""
 Write-Host "=== AI Development Harness ===" -ForegroundColor Cyan
 Write-Host "Agent : $Agent"
 Write-Host "Model : $Model"
-Write-Host "Server: $ollamaUrl"
+if ($null -eq $agentStep.Provider -or [string]$agentStep.Provider.type -ceq 'ollama') { Write-Host "Server: $ollamaUrl" }  # O-A1: no URL line for a remote step (AC-801)
 Write-Host ""
 
 # ---------- 4. Comprobar Ollama y el modelo ----------

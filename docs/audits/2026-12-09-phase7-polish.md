@@ -37,6 +37,7 @@ A paragraph at the end of "The `claude-cli` provider and its isolation": under t
 In the real-children case of `test-escalation.ps1` (the one with the generated key `fake-<guid>`), after the existing checks: the key, in plain text and in Base64 (of its UTF-8 bytes), is searched in `status -Json`, the `status` text, `doctor -Json`, the `doctor` text, the manifest and every file under the run folder. Both `-Json` outputs are also asserted non-empty, so an empty string cannot pass.
 
 - `doctor` exits 1 in that case (the fake lists another model, a missing model), so the test accepts 0 or 1; 2 would be a broken registry.
+- The first full `test-all` run failed `AC-712 doctor ...` (exit 1): `doctor` caches `/api/tags` per process (`$script:AgentExecState.Tags`), and the new `doctor` call of this case, made with other tags, left its answer for the later case. The new call now ends with `Reset-AgentExecState` (commit `fix(phase7-polish)`, after the m-1 commit). The suite passes whole (89 cases).
 - Only the Base64 form aligned at the start of the key is searched, as in `test-providers.ps1`. A Base64 of text that holds the key at another offset is not covered.
 - The sweep of the temp target, `ApplicationData`, `LocalApplicationData` and the console as one pass (the other half of the QA's m-1) is not added: out of the task's list.
 

@@ -853,7 +853,12 @@ try {
                 $doctorJson = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{ Json = $true })
                 $doctorText = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{})
             }
-            finally { $env:Path = $savedPath; $global:EscalationHttp.Violations = 0 }
+            finally {
+                $env:Path = $savedPath
+                $global:EscalationHttp.Violations = 0
+                # doctor caches /api/tags per process: a later case with other tags must not see this one's.
+                Reset-AgentExecState
+            }
             # 1 is the doctor's "a model is missing" (the fake lists another model); 2 would be a broken registry or server.
             Assert-True "doctor -Json exit is 0 or 1 (got $($doctorJson.ExitCode))" (@(0, 1) -contains $doctorJson.ExitCode)
             $outputs = [ordered]@{

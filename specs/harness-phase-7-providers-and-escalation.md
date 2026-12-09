@@ -740,3 +740,9 @@ Checks left to the packages, not to new decisions: the `deny` rule syntax for a 
 - Revision 1: no test, no model call, no `claude -p` call and no network call to a provider ran. How the validation of this revision ran is stated in the Revision 1 notes.
 - The external facts DOC-01 to DOC-04 were read from the official documentation on 2026-12-03, partly verbatim and partly from summaries of long pages; the UNCONFIRMED points are the assumptions A-701 to A-713 that are not withdrawn. Package A (HTTP types) and package D (`claude-cli`) re-check them before writing code.
 - The design of the step loop over the child scripts (FR-708) is from reading `workflow.ps1` and `cli.ps1`; how much of each workflow function changes is not tried. Whether `proposal check` ignores the `proposal\step<k>\` folders without a change is not tried (AC-705 checks it).
+
+## Status Notes
+
+Appended notes; the header `Status:` line above is the Revision 1 text and is not rewritten.
+
+- **2026-12-09 (Phase 7 polish):** the Phase 7 requirements are implemented in packages A to F and merged on master (`cea7e69`). The independent final QA (`docs/audits/2026-12-09-phase7-final-qa.md`, branch `claude/phase7-final-qa-8c67cf`) found no blocking finding. Only the `claude-cli` type was verified with a live call (AC-714); the `anthropic` and `openai-compatible` transports are verified offline only. The QA's minor findings m-1, m-2, m-3 and m-5 are handled in `docs/audits/2026-12-09-phase7-polish.md`; m-4 (the hook `if` filter) is left to the owner. The "ready for implementation once merged" wording of the `Status:` line is therefore historical.

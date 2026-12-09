@@ -7,10 +7,6 @@
     "retryBackoffSec": 5,
     "warmup": false
   },
-    "providers": {
-    "claude": { "type": "claude-cli" }
-  },
-  "spend": { "perRunUsd": 1.00, "perDayUsd": 2.00, "perRunRemoteCalls": 2, "perDayRemoteCalls": 5 },
   "defaults": {
     "profile": "fast",
     "options": {
@@ -45,14 +41,12 @@
         "temperature": 0.1,
         "seed": 42
       }
-    },
-    "missing": { "model": "p7f-not-installed:1b", "contextWindow": 16384, "timeoutSec": 300, "reservedOutputTokens": 2048, "think": "default" },
-    "cloud": { "provider": "claude", "model": "claude-haiku-5-5", "contextWindow": 200000, "timeoutSec": 600, "reservedOutputTokens": 4096, "charsPerToken": 4.0 }  
+    }
   },
   "agents": {
     "spec": { "profile": "fast" },
     "spec-reviewer": { "profile": "review" },
     "spec-reviser": { "profile": "deep" },
-    "developer": { "profile": "missing", "chain": ["missing", "cloud"] }
+    "developer": { "profile": "deep" }
   }
 }

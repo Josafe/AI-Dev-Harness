@@ -16,6 +16,8 @@
 #   Get-HarnessFilePolicyAllowedSpecialNames     file names accepted without an allowed extension
 #   Get-HarnessFilePolicyProtectedFirstSegments  D-520 protected tooling paths: first segment
 #   Get-HarnessFilePolicyProtectedNames          D-520 protected tooling paths: any segment
+#   Get-HarnessFilePolicySecretFormats           FR-807 secret formats { id, pattern } searched
+#                                                in the text of each context file
 #
 # XR-04: the policy may be extended but never weakened. test-file-policy.ps1 pins the
 # Phase 8 minimum lists: removing an excluded directory, a sensitive pattern or a
@@ -81,4 +83,37 @@ function Get-HarnessFilePolicyProtectedFirstSegments {
 
 function Get-HarnessFilePolicyProtectedNames {
     return @("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json", ".gitattributes", ".gitmodules")
+}
+
+# Phase 8 FR-807 (A-802, D-806): the high-confidence secret formats that the context stage
+# searches in the text of every selected file, before any model call. A match refuses the
+# run (context_invalid, secret_detected); the message names the file, the line and the
+# id, never the text. Each pattern is the provider's documented prefix (or PEM label)
+# followed by a minimum run of the token's characters, so a bare prefix in prose or code
+# does not match. Case-sensitive. Generic patterns (a "password =" assignment) are not
+# searched (FR-807 item 4). The sources and the date read are in
+# docs\audits\2026-12-09-phase8-c.md.
+#
+#   id        stable name, shown in the refusal
+#   pattern   .NET regex, searched in the whole text of the file
+function Get-HarnessFilePolicySecretFormats {
+    return @(
+        # RFC 7468 sections 10 and 11; OpenSSL PEM_read_bio_PrivateKey(3); OpenSSH sshkey.c.
+        @{ id = 'pem-private-key'; pattern = '-----BEGIN (?:RSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----' },
+        # AWS IAM unique ID prefixes AKIA (access key) and ASIA (temporary access key).
+        @{ id = 'aws-access-key-id'; pattern = '(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])' },
+        # GitHub token formats: ghp_, gho_, ghu_, ghs_, ghr_ and github_pat_.
+        @{ id = 'github-token'; pattern = '(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{36}' },
+        @{ id = 'github-fine-grained-pat'; pattern = '(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{36}' },
+        # GitLab token prefixes: glpat- (personal, project, group access tokens).
+        @{ id = 'gitlab-access-token'; pattern = '(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20}' },
+        # Stripe API keys: sk_ secret and rk_ restricted keys, live and test mode (a test
+        # key is still a credential); whsec_ webhook signing secrets.
+        @{ id = 'stripe-secret-key'; pattern = '(?<![A-Za-z0-9_])[rs]k_(?:live|test)_[A-Za-z0-9]{20}' },
+        @{ id = 'stripe-webhook-secret'; pattern = '(?<![A-Za-z0-9_])whsec_[A-Za-z0-9+/]{24}' },
+        # Anthropic Admin API keys (sk-ant-admin...).
+        @{ id = 'anthropic-admin-key'; pattern = '(?<![A-Za-z0-9_-])sk-ant-admin[A-Za-z0-9_-]{20}' },
+        # Slack bot (xoxb-), user (xoxp-) and app-level (xapp-) tokens.
+        @{ id = 'slack-token'; pattern = '(?<![A-Za-z0-9_-])x(?:oxb|oxp|app)-[A-Za-z0-9-]{20}' }
+    )
 }

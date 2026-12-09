@@ -193,7 +193,8 @@ Test-Case "FR-804 static: lib\file-policy.ps1 parses, is ASCII, has only functio
     }
     $names = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
     Assert-Equal ($names -join ",") ("Get-HarnessFilePolicyExcludedDirectories,Get-HarnessFilePolicySensitivePatterns,Get-HarnessFilePolicyAllowedExtensions," +
-        "Get-HarnessFilePolicyAllowedSpecialNames,Get-HarnessFilePolicyProtectedFirstSegments,Get-HarnessFilePolicyProtectedNames") "functions"
+        "Get-HarnessFilePolicyAllowedSpecialNames,Get-HarnessFilePolicyProtectedFirstSegments,Get-HarnessFilePolicyProtectedNames," +
+        "Get-HarnessFilePolicySecretFormats") "functions"
 }
 
 Test-Case "FR-804 each list is a non-empty list of distinct strings (any case), and each call returns a new array" {

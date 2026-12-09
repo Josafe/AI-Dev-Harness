@@ -636,6 +636,95 @@ try {
     }
 
     # -----------------------------------------------------------------------
+    # Phase 8 AC-806 (FR-808 item 3): the context stage takes the registry's limits
+    # -----------------------------------------------------------------------
+
+    # The base config with a limits section ($null: the base config as it is).
+    function Set-LimitsConfig {
+        param($Limits)
+        $config = $baseConfig | ConvertFrom-Json
+        if ($null -ne $Limits) { $config | Add-Member -NotePropertyName limits -NotePropertyValue $Limits }
+        [System.IO.File]::WriteAllText($harnessConfig, (ConvertTo-Json -InputObject $config -Depth 30), $utf8NoBom)
+    }
+
+    function Get-LimitsText {
+        param($Stage)
+        $c = $Stage.limits.context; $p = $Stage.limits.proposal
+        return ("{0},{1}|{2},{3},{4}" -f $c.maxTotalChars, $c.maxFileBytes, $p.maxFiles, $p.maxFileBytes, $p.maxTotalChars)
+    }
+
+    # Three files of 10000 characters: a context of more than 30000 characters.
+    function New-WideTarget {
+        $path = New-IncludeTarget
+        foreach ($n in 1..3) { Write-Bytes (Join-Path $path "wide$n.md") ([string]$n * 10000) }
+        return $path
+    }
+
+    Test-Case "AC-806 a 30,000-character context: refused with the default limits (context_invalid, no MaxTotalChars passed, the stage records 24000/20000), accepted with limits.context.maxTotalChars 40000 (passed to build-context.ps1, recorded on the stage)" {
+        $target = New-WideTarget
+        try {
+            Set-LimitsConfig $null
+            $refused = Invoke-Cmd "context" -Target $target -Options @{ Include = "wide1.md,wide2.md,wide3.md" }
+            Assert-Protocol $refused 2 "context_invalid"
+            Assert-True "the guard of build-context.ps1 refused it" ([string]$refused.Manifest.error.message).Contains("Context exceeds MaxTotalChars (24000)")
+            $call = @(Get-RecordsOf $refused "context")[0]
+            Assert-True "default: no MaxTotalChars" (-not $call.ContainsKey("MaxTotalChars"))
+            Assert-True "default: no MaxFileBytes" (-not $call.ContainsKey("MaxFileBytes"))
+            Assert-Equal "default limits on the stage" "24000,20000|5,20000,24000" (Get-LimitsText (Get-Stage $refused.Manifest "context"))
+
+            Set-LimitsConfig ([pscustomobject]@{ context = [pscustomobject]@{ maxTotalChars = 40000 }; proposal = [pscustomobject]@{ maxFiles = 7; maxTotalChars = 40000 } })
+            $accepted = Invoke-Cmd "context" -Target $target -Options @{ Include = "wide1.md,wide2.md,wide3.md" }
+            Assert-Protocol $accepted 0
+            Assert-Equal "stages" "scan/1/succeeded context/1/succeeded" (Get-StageSummary $accepted.Manifest)
+            $call = @(Get-RecordsOf $accepted "context")[0]
+            Assert-Equal "MaxTotalChars passed" "40000" $call.MaxTotalChars
+            Assert-True "MaxFileBytes keeps its default: not passed" (-not $call.ContainsKey("MaxFileBytes"))
+            Assert-True "context.chars over 30000" ([int]$accepted.Manifest.context.chars -gt 30000)
+            Assert-Equal "effective limits on the stage" "40000,20000|7,20000,40000" (Get-LimitsText (Get-Stage $accepted.Manifest "context"))
+            Assert-True "the scan stage has no limits" ($null -eq (Get-Stage $accepted.Manifest "scan").PSObject.Properties["limits"])
+        }
+        finally { [System.IO.File]::WriteAllText($harnessConfig, $baseConfig, $utf8NoBom) }
+    }
+
+    Test-Case "AC-806 limits.context.maxFileBytes 30000 admits a 20001-byte file that the default refuses; the value is passed to build-context.ps1" {
+        $target = New-IncludeTarget
+        try {
+            Set-LimitsConfig $null
+            $refused = Invoke-Cmd "context" -Target $target -Options @{ Include = "big.txt" }
+            Assert-Protocol $refused 2 "context_invalid"
+            Assert-True "the guard of build-context.ps1 refused it" ([string]$refused.Manifest.error.message).Contains("File exceeds MaxFileBytes (20000)")
+            Set-LimitsConfig ([pscustomobject]@{ context = [pscustomobject]@{ maxFileBytes = 30000 } })
+            $accepted = Invoke-Cmd "context" -Target $target -Options @{ Include = "big.txt" }
+            Assert-Protocol $accepted 0
+            $call = @(Get-RecordsOf $accepted "context")[0]
+            Assert-Equal "MaxFileBytes passed" "30000" $call.MaxFileBytes
+            Assert-True "MaxTotalChars keeps its default: not passed" (-not $call.ContainsKey("MaxTotalChars"))
+            Assert-Equal "effective limits on the stage" "24000,30000|5,20000,24000" (Get-LimitsText (Get-Stage $accepted.Manifest "context"))
+        }
+        finally { [System.IO.File]::WriteAllText($harnessConfig, $baseConfig, $utf8NoBom) }
+    }
+
+    Test-Case "AC-806 context with an out-of-range or inconsistent limit: registry_invalid with the key's path, exit 2, no scan or context call" {
+        $target = New-IncludeTarget
+        try {
+            $rows = @(
+                @{ Limits = [pscustomobject]@{ context = [pscustomobject]@{ maxTotalChars = 120001 } }; Text = "limits (limits.context.maxTotalChars must be an integer from 1 to 120000)" },
+                @{ Limits = [pscustomobject]@{ proposal = [pscustomobject]@{ maxFiles = 11 } }; Text = "limits (limits.proposal.maxFiles must be an integer from 1 to 10)" },
+                @{ Limits = [pscustomobject]@{ proposal = [pscustomobject]@{ maxFileBytes = 25000 } }; Text = "limits_inconsistent (limits.proposal.maxFileBytes 25000 must not be larger than limits.context.maxFileBytes 20000" }
+            )
+            foreach ($row in $rows) {
+                Set-LimitsConfig $row.Limits
+                $run = Invoke-Cmd "context" -Target $target -Options @{ Include = "a.md" }
+                Assert-Protocol $run 2 "registry_invalid"
+                Assert-True "message names the key ($($run.Manifest.error.message))" ([string]$run.Manifest.error.message).StartsWith($row.Text, [System.StringComparison]::Ordinal)
+                Assert-Equal "no stage call" "" (Get-RecordOrder $run)
+                Assert-Equal "stages" "scan/1/skipped context/1/skipped" (Get-StageSummary $run.Manifest)
+            }
+        }
+        finally { [System.IO.File]::WriteAllText($harnessConfig, $baseConfig, $utf8NoBom) }
+    }
+
+    # -----------------------------------------------------------------------
     # Part 3: rejections (AC-320)
     # -----------------------------------------------------------------------
 

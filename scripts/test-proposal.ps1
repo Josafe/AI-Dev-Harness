@@ -564,6 +564,30 @@ Test-Case "raw output at the limit is parsed" {
     Assert-Equal (Get-CodeSet $p.parseErrors) "" "parse errors"
 }
 
+Test-Case "AC-806 raised limits (the effective registry limits the CLI passes): a 7-file proposal of 29967 characters passes where the defaults refuse it, and the document records the limits" {
+    $files = @(1..7 | ForEach-Object { @{ Path = ("src/r" + $_ + ".txt"); Body = ("r" * 4280) } })
+    $answer = New-Answer -Files $files
+    $p = Invoke-Proposal $answer
+    Assert-Outcome $p "invalid" -Validation @("too_many_files", "proposal_too_large")
+    $raised = Get-HarnessProposalDefaultLimits
+    $raised.maxFiles = 7
+    $raised.maxTotalChars = 30000
+    $q = ConvertFrom-HarnessProposalText -Text $answer -Limits $raised
+    $q = Test-HarnessProposal -Proposal $q -TargetRoot $script:target -ContextFiles @()
+    Add-Details -Proposal $q
+    Assert-Outcome $q "valid"
+    Assert-Equal $q.files.Count 7 "files"
+    $document = New-HarnessProposalDocument -Proposal $q -RunId "p8-limits" -Spec $null -ContextSha256 $null -Model $null
+    Assert-Equal ("{0},{1},{2},{3}" -f $document.limits.maxFiles, $document.limits.maxFileBytes, $document.limits.maxTotalChars, $document.limits.maxRawChars) "7,20000,30000,64000" "document limits"
+    $big = Get-HarnessProposalDefaultLimits
+    $big.maxFileBytes = 30000
+    $r = ConvertFrom-HarnessProposalText -Text (New-Answer -Files @(@{ Path = "src/big30.txt"; Body = ("a" * 25000) })) -Limits $big
+    $r = Test-HarnessProposal -Proposal $r -TargetRoot $script:target -ContextFiles @()
+    Add-Details -Proposal $r
+    Assert-Outcome $r "invalid" -Validation @("proposal_too_large")
+    Assert-Equal (Get-CodeCount $r.validationErrors "file_too_large") 0 "a 25001-byte file is within a raised per-file limit"
+}
+
 Test-Case "NUL in content" {
     $p = Invoke-Proposal (New-Answer -Files @(@{ Path = "src/zero.txt"; Body = ("a" + [char]0 + "b") }))
     Assert-Outcome $p "invalid" -Validation @("content_binary")

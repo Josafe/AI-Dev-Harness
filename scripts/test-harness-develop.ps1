@@ -892,10 +892,12 @@ $mutex.ReleaseMutex()
     # -----------------------------------------------------------------------
 
     function Invoke-HarnessDevelop {
-        param([string]$Name, [string]$ConfigText, [string]$Target, [object[]]$Generate, [string]$RunId, [string]$TaskText = $task)
+        param([string]$Name, [string]$ConfigText, [string]$Target, [object[]]$Generate, [string]$RunId, [string]$TaskText = $task, [string]$Include = "")
         $config = Join-Path $harnessRoot ".ai\config.json"
         $before = Get-Listing $Target
-        $run = Invoke-Case -Name $Name -ConfigText $ConfigText -Script "harness.ps1" -ArgumentList @("develop", "-TargetPath", $Target, "-Name", "demo", "-Task", $TaskText, "-RunId", $RunId) -TagsSteps $tagsAlpha -GenerateSteps $Generate
+        $arguments = @("develop", "-TargetPath", $Target, "-Name", "demo", "-Task", $TaskText, "-RunId", $RunId)
+        if ($Include -ne "") { $arguments += @("-Include", $Include) }
+        $run = Invoke-Case -Name $Name -ConfigText $ConfigText -Script "harness.ps1" -ArgumentList $arguments -TagsSteps $tagsAlpha -GenerateSteps $Generate
         Assert-Guards $run
         Assert-Equal "AC-502 tripwire (end to end)" $before (Get-Listing $Target)
         $manifestPath = Join-Path $runsDirectory "$RunId\manifest.json"
@@ -957,6 +959,104 @@ $mutex.ReleaseMutex()
         foreach ($part in @($budget.parts)) { $sum += [long]$part.chars }
         Assert-Equal "estTokens = ceil(total chars / 3.5)" ([long][math]::Ceiling([decimal]$sum / [decimal]3.5)) $budget.estTokens
         Assert-Equal "registry file unchanged" $configSha (Get-Sha $harnessConfig)
+    }
+
+    # -----------------------------------------------------------------------
+    # Phase 8 AC-806 (FR-808, NFR-802): the limits of the registry, end to end
+    # -----------------------------------------------------------------------
+
+    # New-V2Config with a limits section added (the JSON text of -Limits).
+    function New-LimitsConfig {
+        param([int]$ContextWindow = 8192, [string]$Limits = "")
+        $text = New-V2Config -ContextWindow $ContextWindow
+        if ($Limits -eq "") { return $text }
+        $index = $text.LastIndexOf("}")
+        return ($text.Substring(0, $index).TrimEnd() + ",`n  ""limits"": " + $Limits + "`n}`n")
+    }
+
+    $raisedLimits = '{ "context": { "maxTotalChars": 40000 }, "proposal": { "maxFiles": 7, "maxTotalChars": 40000 } }'
+
+    # An approved target with three files of 10000 characters: a context of more than 30000.
+    function New-WideTarget {
+        $target = New-ApprovedTarget
+        foreach ($n in 1..3) { [System.IO.File]::WriteAllText((Join-Path $target "src\wide$n.js"), ("// " + ([string]$n * 9996) + "`n"), $utf8NoBom) }
+        return $target
+    }
+
+    # A valid answer with seven new files.
+    function New-SevenFileAnswer {
+        $nl = "`n"
+        $text = "SUMMARY:" + $nl + "Adds seven helpers." + $nl + $nl
+        foreach ($n in 1..7) { $text += "FILE: src/helper$n.js" + $nl + '```js' + $nl + "export const helper$n = $n;" + $nl + '```' + $nl + $nl }
+        $text += "CHANGES TO EXISTING FILES:" + $nl + "None" + $nl + $nl + "ASSUMPTIONS:" + $nl + "None" + $nl + $nl + "RISKS:" + $nl + "None" + $nl + $nl
+        $text += "OPEN QUESTIONS:" + $nl + "None" + $nl + $nl + "SUGGESTED VERIFICATION (NOT EXECUTED):" + $nl + "None" + $nl
+        return $text
+    }
+
+    function Get-LimitsText {
+        param($Limits)
+        $c = $Limits.context; $p = $Limits.proposal
+        return ("{0},{1}|{2},{3},{4}" -f $c.maxTotalChars, $c.maxFileBytes, $p.maxFiles, $p.maxFileBytes, $p.maxTotalChars)
+    }
+
+    Test-Dev "AC-806 without limits: a 30,000-character -Include context is context_invalid before any request (default 24000), and a 7-file answer is validation_failed (too_many_files); the stages record the default limits" {
+        $target = New-WideTarget
+        $run = Invoke-HarnessDevelop -Name "e2e-limits-default-context" -ConfigText (New-LimitsConfig -ContextWindow 16384) -Target $target -Generate @() -RunId "e2e-limits-default-context" -Include "src/wide1.js,src/wide2.js,src/wide3.js"
+        Assert-Equal "exit" 2 $run.ExitCode
+        Assert-Equal "run category" "context_invalid" $run.Manifest.error.category
+        Assert-True "the build-context.ps1 guard ($($run.Manifest.error.message))" ([string]$run.Manifest.error.message).Contains("Context exceeds MaxTotalChars (24000)")
+        Assert-Equal "requests" 0 @($run.Calls).Count
+        Assert-Equal "default limits on the context stage" "24000,20000|5,20000,24000" (Get-LimitsText (Get-Stage $run.Manifest "context").limits)
+
+        $target = New-ApprovedTarget
+        $run = Invoke-HarnessDevelop -Name "e2e-limits-default-seven" -ConfigText (New-LimitsConfig) -Target $target -Generate @((& $okReply (New-SevenFileAnswer))) -RunId "e2e-limits-default-seven"
+        Assert-Equal "exit" 1 $run.ExitCode
+        Assert-Equal "run category" "validation_failed" $run.Manifest.error.category
+        $document = [System.IO.File]::ReadAllText((Join-Path $runsDirectory "e2e-limits-default-seven\proposal\proposal.json")) | ConvertFrom-Json
+        Assert-Equal "validation codes" "too_many_files" ((@($document.validationErrors) | ForEach-Object { $_.code }) -join ",")
+        Assert-Equal "default limits on the proposal-parse stage" "24000,20000|5,20000,24000" (Get-LimitsText (Get-Stage $run.Manifest "proposal-parse").limits)
+    }
+
+    Test-Dev "AC-806 with limits (context 40000, proposal 7 files) and a window that fits: the 30,000-character context and a 7-file proposal pass; the manifest, proposal.json and config -Json show the effective values" {
+        $configText = New-LimitsConfig -ContextWindow 16384 -Limits $raisedLimits
+        $target = New-WideTarget
+        $run = Invoke-HarnessDevelop -Name "e2e-limits-raised" -ConfigText $configText -Target $target -Generate @((& $okReply (New-SevenFileAnswer))) -RunId "e2e-limits-raised" -Include "src/wide1.js,src/wide2.js,src/wide3.js"
+        Assert-Equal "exit ($($run.Protocol -join ' | '))" 0 $run.ExitCode
+        Assert-Equal "stages" "approval-check/succeeded scan/succeeded context/succeeded develop-generate/succeeded proposal-parse/succeeded" (Get-StageSummary $run.Manifest)
+        Assert-True "context.chars over 30000 ($($run.Manifest.context.chars))" ([int]$run.Manifest.context.chars -gt 30000)
+        Assert-Equal "generations" 1 @(Get-Generations $run).Count
+        Assert-Equal "proposal" "valid|7" ("$($run.Manifest.proposal.status)|$($run.Manifest.proposal.files)")
+        Assert-Equal "context stage limits" "40000,20000|7,20000,40000" (Get-LimitsText (Get-Stage $run.Manifest "context").limits)
+        Assert-Equal "proposal-parse stage limits" "40000,20000|7,20000,40000" (Get-LimitsText (Get-Stage $run.Manifest "proposal-parse").limits)
+        Assert-True "the generate stage has no limits" ($null -eq (Get-Stage $run.Manifest "develop-generate").PSObject.Properties["limits"])
+        $document = [System.IO.File]::ReadAllText((Join-Path $runsDirectory "e2e-limits-raised\proposal\proposal.json")) | ConvertFrom-Json
+        Assert-Equal "proposal.json limits" "7,20000,40000,64000" ("{0},{1},{2},{3}" -f $document.limits.maxFiles, $document.limits.maxFileBytes, $document.limits.maxTotalChars, $document.limits.maxRawChars)
+
+        $config = Invoke-InProcess -Command "config" -Options ([ordered]@{ Json = $true })
+        Assert-Equal "config exit" 0 $config.ExitCode
+        $json = $config.Lines[0] | ConvertFrom-Json
+        Assert-Equal "config -Json limits" "40000,20000|7,20000,40000" (Get-LimitsText $json.limits)
+        [System.IO.File]::WriteAllText($harnessConfig, (New-LimitsConfig), $utf8NoBom)
+        $json = (Invoke-InProcess -Command "config" -Options ([ordered]@{ Json = $true })).Lines[0] | ConvertFrom-Json
+        Assert-Equal "config -Json default limits" "24000,20000|5,20000,24000" (Get-LimitsText $json.limits)
+    }
+
+    Test-Dev "AC-806 XR-03 stays the final gate: a context that passes the raised limit but not the engine budget (window 8192) is refused before sending: exit 2 context_budget_exceeded, no generation request, one record with model_called false" {
+        $configText = New-LimitsConfig -ContextWindow 8192 -Limits $raisedLimits
+        $target = New-WideTarget
+        $run = Invoke-HarnessDevelop -Name "e2e-limits-budget" -ConfigText $configText -Target $target -Generate @() -RunId "e2e-limits-budget" -Include "src/wide1.js,src/wide2.js,src/wide3.js"
+        Assert-Equal "exit" 2 $run.ExitCode
+        Assert-True "ERROR line ($($run.Protocol[1]))" ($run.Protocol[1].StartsWith("ERROR: context_budget_exceeded: ", [System.StringComparison]::Ordinal))
+        Assert-Equal "context stage" "succeeded" (Get-Stage $run.Manifest "context").status
+        Assert-True "context.chars over 30000" ([int]$run.Manifest.context.chars -gt 30000)
+        Assert-Equal "generate requests" 0 @(Get-Route $run "generate").Count
+        Assert-Equal "generations" 0 @(Get-Generations $run).Count
+        Assert-Equal "telemetry records" 1 @($run.Telemetry).Count
+        Assert-Equal "model_called" "False" $run.Telemetry[0].model_called
+        Assert-Equal "error_category" "context_budget_exceeded" $run.Telemetry[0].error_category
+        Assert-Equal "run category" "context_budget_exceeded" $run.Manifest.error.category
+        Assert-Equal "withinBudget" "False" (Get-Stage $run.Manifest "develop-generate").budget.withinBudget
+        Assert-Equal "stages" "approval-check/succeeded scan/succeeded context/succeeded develop-generate/failed proposal-parse/skipped" (Get-StageSummary $run.Manifest)
     }
 }
 finally {

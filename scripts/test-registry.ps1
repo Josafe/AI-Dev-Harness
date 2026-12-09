@@ -720,6 +720,90 @@ try {
     Test-Case "AC-109 a v1 file resolves with think default" {
         Assert-Equal "think" "default" (Resolve-HarnessExecution -Agent "spec" -Registry ($golden | Where-Object { $_.Label -eq "v1" }).Registry).think
     }
+
+    # -----------------------------------------------------------------------
+    # Phase 8 AC-806 (FR-808 items 1 and 2): the limits section
+    # -----------------------------------------------------------------------
+
+    $limitsText = { param($Registry)
+        $c = $Registry.limits.context; $p = $Registry.limits.proposal
+        return ("{0},{1}|{2},{3},{4}" -f $c.maxTotalChars, $c.maxFileBytes, $p.maxFiles, $p.maxFileBytes, $p.maxTotalChars)
+    }
+    $limitsConfig = { param($Limits)
+        return [ordered]@{ schemaVersion = 2; profiles = [ordered]@{ alpha = [ordered]@{ model = "test-model-a" } }; limits = $Limits }
+    }
+
+    Test-Case "AC-806 without the section every limit is today's (v2 and v1): 24000, 20000 | 5, 20000, 24000" {
+        $v2 = Write-TempConfig "limits-absent.json" ([ordered]@{ schemaVersion = 2; profiles = [ordered]@{ alpha = [ordered]@{ model = "test-model-a" } } })
+        Assert-Equal "v2" "24000,20000|5,20000,24000" (& $limitsText (Get-HarnessRegistry -ConfigPath $v2))
+        $v1 = Write-TempText "limits-v1.json" '{ "defaultModel": "test-model-a" }'
+        Assert-Equal "v1" "24000,20000|5,20000,24000" (& $limitsText (Get-HarnessRegistry -ConfigPath $v1))
+        Assert-Equal "no warning" "" ((Get-HarnessRegistry -ConfigPath $v2).warnings -join ",")
+    }
+
+    Test-Case "AC-806 raised values and partial groups load; the others keep their defaults" {
+        $path = Write-TempConfig "limits-raised.json" (& $limitsConfig ([ordered]@{ context = [ordered]@{ maxTotalChars = 40000; maxFileBytes = 30000 }; proposal = [ordered]@{ maxFiles = 7; maxTotalChars = 40000 } }))
+        $registry = Get-HarnessRegistry -ConfigPath $path
+        Assert-Equal "effective" "40000,30000|7,20000,40000" (& $limitsText $registry)
+        Assert-Equal "no warning" "" ($registry.warnings -join ",")
+        $only = Write-TempConfig "limits-proposal-only.json" (& $limitsConfig ([ordered]@{ proposal = [ordered]@{ maxFiles = 10 } }))
+        Assert-Equal "proposal only" "24000,20000|10,20000,24000" (& $limitsText (Get-HarnessRegistry -ConfigPath $only))
+    }
+
+    Test-Case "AC-806 the bounds are accepted: 1 and each maximum" {
+        $low = Write-TempConfig "limits-low.json" (& $limitsConfig ([ordered]@{ context = [ordered]@{ maxTotalChars = 1; maxFileBytes = 1 }; proposal = [ordered]@{ maxFiles = 1; maxFileBytes = 1; maxTotalChars = 1 } }))
+        Assert-Equal "minimum" "1,1|1,1,1" (& $limitsText (Get-HarnessRegistry -ConfigPath $low))
+        $high = Write-TempConfig "limits-high.json" (& $limitsConfig ([ordered]@{ context = [ordered]@{ maxTotalChars = 120000; maxFileBytes = 60000 }; proposal = [ordered]@{ maxFiles = 10; maxFileBytes = 60000; maxTotalChars = 120000 } }))
+        Assert-Equal "maximum" "120000,60000|10,60000,120000" (& $limitsText (Get-HarnessRegistry -ConfigPath $high))
+    }
+
+    # Each key out of its range (0, maximum + 1, a fraction, a string, a boolean) is
+    # registry_invalid naming the key's path. The context file limit is raised with the
+    # proposal one so that only the value under test is wrong.
+    $limitRows = @(
+        @{ Group = "context"; Key = "maxTotalChars"; Max = 120000 },
+        @{ Group = "context"; Key = "maxFileBytes"; Max = 60000 },
+        @{ Group = "proposal"; Key = "maxFiles"; Max = 10 },
+        @{ Group = "proposal"; Key = "maxFileBytes"; Max = 60000 },
+        @{ Group = "proposal"; Key = "maxTotalChars"; Max = 120000 }
+    )
+    foreach ($row in $limitRows) {
+        Test-Case "AC-806 limits.$($row.Group).$($row.Key) out of range is registry_invalid with the key's path" {
+            $badValues = @(0, -1, ($row.Max + 1), 2.5, "7", $true)
+            $index = 0
+            foreach ($bad in $badValues) {
+                $index++
+                $group = [ordered]@{}
+                $group[$row.Key] = $bad
+                $limits = [ordered]@{}
+                $limits[$row.Group] = $group
+                $path = Write-TempConfig ("limits-bad-" + $row.Group + "-" + $row.Key + "-" + $index + ".json") (& $limitsConfig $limits)
+                Assert-Throws "value $bad" { Get-HarnessRegistry -ConfigPath $path } "registry_invalid: limits (" ("limits." + $row.Group + "." + $row.Key + " must be an integer from 1 to " + $row.Max + ")")
+            }
+        }
+    }
+
+    Test-Case "AC-806 limits_inconsistent: proposal.maxFileBytes larger than context.maxFileBytes (explicit or default) is registry_invalid; equal loads" {
+        $againstDefault = Write-TempConfig "limits-inconsistent-default.json" (& $limitsConfig ([ordered]@{ proposal = [ordered]@{ maxFileBytes = 20001 } }))
+        Assert-Throws "against the default 20000" { Get-HarnessRegistry -ConfigPath $againstDefault } "registry_invalid: limits_inconsistent (" "limits.proposal.maxFileBytes 20001 must not be larger than limits.context.maxFileBytes 20000"
+        $explicit = Write-TempConfig "limits-inconsistent-explicit.json" (& $limitsConfig ([ordered]@{ context = [ordered]@{ maxFileBytes = 30000 }; proposal = [ordered]@{ maxFileBytes = 40000 } }))
+        Assert-Throws "explicit 40000 > 30000" { Get-HarnessRegistry -ConfigPath $explicit } "registry_invalid: limits_inconsistent (" "limits.proposal.maxFileBytes 40000 must not be larger than limits.context.maxFileBytes 30000"
+        $lowered = Write-TempConfig "limits-inconsistent-lowered.json" (& $limitsConfig ([ordered]@{ context = [ordered]@{ maxFileBytes = 10000 } }))
+        Assert-Throws "context lowered below the default proposal limit" { Get-HarnessRegistry -ConfigPath $lowered } "registry_invalid: limits_inconsistent ("
+        $equal = Write-TempConfig "limits-equal.json" (& $limitsConfig ([ordered]@{ context = [ordered]@{ maxFileBytes = 30000 }; proposal = [ordered]@{ maxFileBytes = 30000 } }))
+        Assert-Equal "equal loads" "24000,30000|5,30000,24000" (& $limitsText (Get-HarnessRegistry -ConfigPath $equal))
+    }
+
+    Test-Case "AC-806 structure: limits, limits.context and limits.proposal must be objects; unknown keys are warnings" {
+        $notObject = Write-TempText "limits-string.json" '{ "schemaVersion": 2, "limits": "big" }'
+        Assert-Throws "limits a string" { Get-HarnessRegistry -ConfigPath $notObject } "registry_invalid: structure (limits must be an object)"
+        $groupNumber = Write-TempText "limits-group-number.json" '{ "schemaVersion": 2, "limits": { "proposal": 7 } }'
+        Assert-Throws "limits.proposal a number" { Get-HarnessRegistry -ConfigPath $groupNumber } "registry_invalid: structure (limits.proposal must be an object)"
+        $unknown = Write-TempText "limits-unknown.json" '{ "schemaVersion": 2, "limits": { "context": { "maxTotalChars": 30000, "maxLines": 9 }, "scan": {} } }'
+        $registry = Get-HarnessRegistry -ConfigPath $unknown
+        Assert-Equal "warnings" "unknown_key:limits.context.maxLines,unknown_key:limits.scan" ($registry.warnings -join ",")
+        Assert-Equal "effective" "30000,20000|5,20000,24000" (& $limitsText $registry)
+    }
 }
 finally {
     $env:AI_HARNESS_MODEL = $originalModelVariable

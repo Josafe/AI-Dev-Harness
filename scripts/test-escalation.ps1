@@ -800,6 +800,13 @@ try {
             Assert-Equal "systemSha256 is the hash of the sent system text" (Get-TextSha ([string]$body.system)) $entry.systemSha256
             Assert-Equal "promptSha256 is the hash of the sent prompt" (Get-TextSha $sentPrompt) $entry.promptSha256
             Assert-Equal "bytes" ($utf8NoBom.GetByteCount([string]$body.system) + $utf8NoBom.GetByteCount($sentPrompt)) $entry.bytes
+            # Phase 7 polish (QA m-5): literal values for this fixed fixture (the suite's fixture
+            # inputs, the approved minimal spec, the task above and the developer prompt template),
+            # so that a wrong hash function or a changed prompt cannot pass by comparing the code
+            # with itself. They change only when the template or a fixture changes.
+            Assert-Equal "systemSha256 (literal)" "f17c202d782eb006a5cc484d6afbd7b8f71fc0fa0c57a74188e6fe2034c325bc" $entry.systemSha256
+            Assert-Equal "promptSha256 (literal)" "40de4581b290ffb317ba5828336971ef784a27edea3c7fb58de103027ac18bca" $entry.promptSha256
+            Assert-Equal "bytes (literal)" 1668 $entry.bytes
             Assert-Equal "optInSha256" $optInSha $entry.optInSha256
             Assert-Equal "notCovered (HTTP type)" 0 @($entry.notCovered).Count
             Assert-Equal "contextFiles (no context in this run)" 0 @($entry.contextFiles).Count
@@ -833,6 +840,41 @@ try {
             Assert-Equal "status -Json spend" "0.00032||1|1|5" ("$($summary.spend.countedUsd)|$($summary.spend.reportedUsd)|$($summary.spend.remoteSteps)|$($summary.spend.perRunUsd)|$($summary.spend.perDayUsd)")
             $text = Invoke-SuiteCli -Command "status" -Options ([ordered]@{ RunId = $runId })
             Assert-True "text line" (@($text.Lines) -ccontains "escalation: 2 steps, 1 remote, 0.00032 USD counted")
+
+            # AC-707 breadth (Phase 7 polish, QA m-1): the key, in plain text and in Base64, is
+            # also absent from every run file, from status (-Json and text) and from doctor
+            # (-Json and text), the commands a person reads after a remote step.
+            $keyBase64 = [System.Convert]::ToBase64String($utf8NoBom.GetBytes($key))
+            $savedPath = $env:Path
+            $emptyBin = Join-Path $tempRoot "empty-bin"
+            [void][System.IO.Directory]::CreateDirectory($emptyBin)
+            try {
+                $env:Path = $emptyBin
+                $doctorJson = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{ Json = $true })
+                $doctorText = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{})
+            }
+            finally {
+                $env:Path = $savedPath
+                $global:EscalationHttp.Violations = 0
+                # doctor caches /api/tags per process: a later case with other tags must not see this one's.
+                Reset-AgentExecState
+            }
+            # 1 is the doctor's "a model is missing" (the fake lists another model); 2 would be a broken registry or server.
+            Assert-True "doctor -Json exit is 0 or 1 (got $($doctorJson.ExitCode))" (@(0, 1) -contains $doctorJson.ExitCode)
+            $outputs = [ordered]@{
+                "status -Json" = ($status.Lines -join "`n")
+                "status"       = ($text.Lines -join "`n")
+                "doctor -Json" = ($doctorJson.Lines -join "`n")
+                "doctor"       = ($doctorText.Lines -join "`n")
+                "manifest"     = $manifestText
+            }
+            foreach ($file in [System.IO.Directory]::GetFiles($run.RunDir, "*", [System.IO.SearchOption]::AllDirectories)) { $outputs[$file] = [System.IO.File]::ReadAllText($file) }
+            foreach ($name in $outputs.Keys) {
+                Assert-True "no plain key in $name" ($outputs[$name].IndexOf($key, [System.StringComparison]::Ordinal) -lt 0)
+                Assert-True "no Base64 key in $name" ($outputs[$name].IndexOf($keyBase64, [System.StringComparison]::Ordinal) -lt 0)
+            }
+            Assert-True "status -Json is searched (not empty)" ($outputs["status -Json"].Length -gt 20)
+            Assert-True "doctor -Json is searched (not empty)" ($outputs["doctor -Json"].Length -gt 20)
         }
         finally {
             [Environment]::SetEnvironmentVariable($script:keyVariable, $savedKeys[$script:keyVariable])
@@ -1020,6 +1062,25 @@ try {
             Assert-Equal "steps" "cloud:failed:0.04096:none|oa:skipped:0:none" (($steps | ForEach-Object { "$($_.profile):$($_.outcome):$($_.countedUsd):$($_.costSource)" }) -join "|")
             Assert-Equal "run spend" "0.04096|1" ("$($run.Manifest.spend.countedUsd)|$($run.Manifest.spend.remoteSteps)")
             Assert-Equal "anthropic requests" 1 (Get-AnthropicRequests)
+            $global:EscalationHttp.Violations = 0
+        }
+
+        # Phase 7 polish (QA m-3, FR-718): the console of a remote step names the provider, its
+        # type and its location, and never "Ollama".
+        Test-Escalation "m-3 the console of a remote step names the provider (type, location) in the sending line, and not Ollama" {
+            $run = Invoke-SpendDevelop -Label "console-ok" -Spend '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }'
+            Assert-Equal "exit ($(Get-ErrorLine $run))" 0 $run.ExitCode
+            Assert-Equal "anthropic requests" 1 (Get-AnthropicRequests)
+            Assert-True "the sending line names claude-api (anthropic, remote)" (@($run.Lines) -ccontains "Sending task to claude-api (anthropic, remote)...")
+            Assert-Equal "lines that name Ollama as the destination" "" ((@($run.Lines | Where-Object { $_ -cmatch 'Sending task to Ollama|OLLAMA ERROR' })) -join " | ")
+        }
+
+        Test-Escalation "m-3 the error frame of a failed remote step says PROVIDER ERROR, and not OLLAMA ERROR" {
+            $run = Invoke-SpendDevelop -Label "console-err" -Spend '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }' -Anthropic $null
+            Assert-True "the sending line names claude-api" (@($run.Lines) -ccontains "Sending task to claude-api (anthropic, remote)...")
+            Assert-True "frame start" (@($run.Lines) -ccontains "=== PROVIDER ERROR ===")
+            Assert-True "frame end" (@($run.Lines) -ccontains "=== END PROVIDER ERROR ===")
+            Assert-Equal "lines that name Ollama as the destination" "" ((@($run.Lines | Where-Object { $_ -cmatch 'Sending task to Ollama|OLLAMA ERROR' })) -join " | ")
             $global:EscalationHttp.Violations = 0
         }
 

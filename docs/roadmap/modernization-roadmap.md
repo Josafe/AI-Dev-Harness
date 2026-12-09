@@ -611,11 +611,38 @@ The addendum (section 9) adds Phase 2 candidates measured after the audit.
 **Depends on:** Phases 4 and 5.
 **Security:** no automatic application, commit, push or deploy.
 
+### Phase 8: pilot readiness
+
+**Spec:** [specs/harness-phase-8-pilot-readiness.md](../../specs/harness-phase-8-pilot-readiness.md) (Revision 1, owner decisions D-801 to D-814 recorded 2026-12-09). Phase 7 is closed (tag `phase7-done`, commit `3a4f864`).
+
+**Goal:** make the harness ready and safe for a first real web project (a pilot on the owner's own project, from January 2027) and then for client web projects, while it stays project-agnostic: no project, client, business domain or stack workflow in any harness file. Verification stays text, run by Claude Code (Phase 6), and the harness never runs a target command.
+
+**Packages** (one per session; each stops for review; nothing is pushed):
+
+- **A:** Phase 7 leftovers: the `Read` deny rule for the opt-in file and the remaining checks of AC-801 (the README gaps m-2, the console text m-3 and the canary breadth m-1 were done in the Phase 7 polish, `3f11145`).
+- **B:** one shared file policy (`scripts/lib/file-policy.ps1`, XR-04), the common web file types, more sensitive names and excluded folders.
+- **C:** secret scan of context file contents: refuse before any model call, local or remote, no override, never printing the secret.
+- **D:** a `limits` section in the registry for the context and proposal limits (defaults unchanged, bounded ranges).
+- **E:** flags for dependency and build files in a proposal; the approval request asks for an explicit "test services only" answer, else `-NotVerified`; installing dependencies is always the owner's step; the README part "Real projects" and one `CLAUDE.md` rule.
+- **F:** live checks with the owner present: the loopback `openai-compatible` type, two throwaway targets (Node and Python) end to end, the hook filter probe.
+- **G:** the pilot protocol and the report template (the FR-405 evidence; only runs on real projects count).
+- **QA:** an independent final QA, then the tag `phase8-done` (owner).
+
+**Minimal-path fallback:** if Phase 8 is not closed by the end of December, the pilot starts from packages A, E (documentation and approval request only, no flags), F and G; B, C and D follow before the first client project.
+
+**After the pilot (`[O]`):** `<target>\.ai-harness\project.json` (FR-814), `proposal diff` (FR-815), `list -TargetPath` (FR-816), the budget preview (FR-809); prompt changes and the promotion of the skill (O-17) are decided from the pilot's evidence.
+
+**Out of scope `[X]`:** project-specific code, templates or prompts; the harness running tests, installs or servers; containers or sandboxes run by the harness; changes to the agent prompts in Phase 8; `delete` or patch proposals; new provider types.
+
+**Depends on:** Phase 7.
+**Security:** the default is that no target content leaves the machine; remote providers with client code only as D-802 says; no verification against live external services without the owner's explicit "test only" answer.
+**Rollback:** revert packages G to A in reverse order; remove `limits` from the owner's config if added.
+
 ### Scope classification
 
 | Mandatory `[M]` | Optional later `[O]` | Out of scope `[X]` |
 |---|---|---|
-| Phase 0 fixes; registry v2 with v1 compatibility; shared library; budget enforcement; telemetry v2; CLI and manifests; background runs, `status` and `cancel`; artifact layout; `CLAUDE.md`, skill and read-only subagent; proposal parser; stale check, backup and record; model providers and escalation, text-only, with a per-target opt-in and spend limits (Phase 7, moved from `[X]` by D-708) | streaming transport and heartbeat (O-10); `num_predict`; `name:latest` normalization; secret-content scanning; run cleanup; queue or model lock; `format: json` proposals; local architect, QA or code-review agents; automatic retry with backoff; telemetry dashboard | MCP server; local agents with tools, file or exec access; harness auto-apply; commit, push or deploy automation; GUI; PowerShell 7 or cross-platform port; automatic context selection by embeddings |
+| Phase 0 fixes; registry v2 with v1 compatibility; shared library; budget enforcement; telemetry v2; CLI and manifests; background runs, `status` and `cancel`; artifact layout; `CLAUDE.md`, skill and read-only subagent; proposal parser; stale check, backup and record; model providers and escalation, text-only, with a per-target opt-in and spend limits (Phase 7, moved from `[X]` by D-708); pilot readiness (Phase 8, D-801): one shared file policy, secret-content scanning of context files (moved from `[O]` by D-806), registry limits, dependency and build flags, live checks, pilot protocol | streaming transport and heartbeat (O-10); `num_predict`; `name:latest` normalization; secret-content scanning (made `[M]` in Phase 8 by D-806); run cleanup; queue or model lock; `format: json` proposals; local architect, QA or code-review agents; automatic retry with backoff; telemetry dashboard | MCP server; local agents with tools, file or exec access; harness auto-apply; commit, push or deploy automation; GUI; PowerShell 7 or cross-platform port; automatic context selection by embeddings |
 
 ---
 

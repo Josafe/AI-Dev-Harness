@@ -65,4 +65,4 @@ All commands from the harness root of the worktree, offline.
 
 ## Full run
 
-(filled in after `scripts/test-all.ps1`)
+`scripts/test-all.ps1` at commit `14a2c0b`, the last run, in the background with nothing written meanwhile: 39 suites found, 38 executed, 37 PASS, 1 PASS WITH SKIPS (`test-harness-develop.ps1`, the symbolic-link case, no privilege), 0 FAIL, 1 skipped (`test-spec-integration.ps1`, live Ollama only). `STATUS: PASS WITH SKIPS`, exit 0. The run before the doctor cache fix had 1 FAIL (see m-1).

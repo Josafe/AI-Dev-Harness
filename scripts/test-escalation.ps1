@@ -1023,6 +1023,25 @@ try {
             $global:EscalationHttp.Violations = 0
         }
 
+        # Phase 7 polish (QA m-3, FR-718): the console of a remote step names the provider, its
+        # type and its location, and never "Ollama".
+        Test-Escalation "m-3 the console of a remote step names the provider (type, location) in the sending line, and not Ollama" {
+            $run = Invoke-SpendDevelop -Label "console-ok" -Spend '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }'
+            Assert-Equal "exit ($(Get-ErrorLine $run))" 0 $run.ExitCode
+            Assert-Equal "anthropic requests" 1 (Get-AnthropicRequests)
+            Assert-True "the sending line names claude-api (anthropic, remote)" (@($run.Lines) -ccontains "Sending task to claude-api (anthropic, remote)...")
+            Assert-Equal "lines that name Ollama as the destination" "" ((@($run.Lines | Where-Object { $_ -cmatch 'Sending task to Ollama|OLLAMA ERROR' })) -join " | ")
+        }
+
+        Test-Escalation "m-3 the error frame of a failed remote step says PROVIDER ERROR, and not OLLAMA ERROR" {
+            $run = Invoke-SpendDevelop -Label "console-err" -Spend '{ "perRunUsd": 1.0, "perDayUsd": 5.0, "perRunRemoteCalls": 4, "perDayRemoteCalls": 20 }' -Anthropic $null
+            Assert-True "the sending line names claude-api" (@($run.Lines) -ccontains "Sending task to claude-api (anthropic, remote)...")
+            Assert-True "frame start" (@($run.Lines) -ccontains "=== PROVIDER ERROR ===")
+            Assert-True "frame end" (@($run.Lines) -ccontains "=== END PROVIDER ERROR ===")
+            Assert-Equal "lines that name Ollama as the destination" "" ((@($run.Lines | Where-Object { $_ -cmatch 'Sending task to Ollama|OLLAMA ERROR' })) -join " | ")
+            $global:EscalationHttp.Violations = 0
+        }
+
         Test-Escalation "AC-712 stages -Json shows chain per agent stage; config -Json and text show providers, chains and spend without a credential value" {
             Set-SuiteConfig (Get-SuiteConfigText -DeveloperAgent '{ "profile": "p1", "chain": ["p1", "cloud"] }')
             $key = [Environment]::GetEnvironmentVariable($script:keyVariable)

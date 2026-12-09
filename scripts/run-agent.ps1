@@ -150,7 +150,8 @@ $built = New-RunAgentPrompt @promptArguments
 
 # ---------- 6. Llamada a Ollama ----------
 
-Write-Host "Sending task to Ollama..." -ForegroundColor Yellow
+$consoleLines = Get-AgentStepConsoleLines -Step $agentStep
+Write-Host $consoleLines.Sending -ForegroundColor Yellow
 Write-Host ""
 
 # One line before each retry wait, so that a retry never looks like a hang. The
@@ -212,7 +213,7 @@ if ($call.status -ne 'ok') {
         throw "Agent execution failed."
     }
 
-    Write-Host "=== OLLAMA ERROR ===" -ForegroundColor Red
+    Write-Host $consoleLines.ErrorStart -ForegroundColor Red
 
     if ($null -ne $failure.httpStatus) {
         Write-Host "Status: $([int]$failure.httpStatus)" -ForegroundColor Red
@@ -223,7 +224,7 @@ if ($call.status -ne 'ok') {
     Write-Host "Category: $($failure.category)" -ForegroundColor Red
     if (-not [string]::IsNullOrWhiteSpace($failure.hint)) { Write-Host "Hint: $($failure.hint)" -ForegroundColor Yellow }
 
-    Write-Host "=== END OLLAMA ERROR ===" -ForegroundColor Red
+    Write-Host $consoleLines.ErrorEnd -ForegroundColor Red
     throw "Agent execution failed."
 }
 

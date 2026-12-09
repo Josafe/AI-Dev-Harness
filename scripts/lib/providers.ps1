@@ -2126,6 +2126,24 @@ function Initialize-AgentStep {
     }
 }
 
+# The three console lines of a legacy script that name the provider of its step (Phase 7
+# polish, QA m-3): "Sending task to ...", and the two lines that frame an error. The
+# implicit ollama provider keeps its legacy lines byte for byte (FR-718); any other
+# provider is named with its type and location, so the line printed when data leaves the
+# machine says where it goes. Only the provider's own record is read: no content.
+function Get-AgentStepConsoleLines {
+    param([Parameter(Mandatory = $true)]$Step)
+
+    if ($Step.Implicit -or $null -eq $Step.Provider) {
+        return [pscustomobject][ordered]@{ Sending = 'Sending task to Ollama...'; ErrorStart = '=== OLLAMA ERROR ==='; ErrorEnd = '=== END OLLAMA ERROR ===' }
+    }
+    return [pscustomobject][ordered]@{
+        Sending    = "Sending task to $([string]$Step.Provider.name) ($([string]$Step.Provider.type), $([string]$Step.Provider.location))..."
+        ErrorStart = '=== PROVIDER ERROR ==='
+        ErrorEnd   = '=== END PROVIDER ERROR ==='
+    }
+}
+
 # One FR-714 egress entry of a remote step. No content and no credential: hashes, sizes,
 # the part names and the opt-in hash. contextFiles is filled by the CLI, which knows the
 # run's context files.

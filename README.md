@@ -152,7 +152,7 @@ A failure before the claim (a bad argument, a taken `-RunId`) prints only the `E
 `specify -Include "<paths>"` and `context -Include "<paths>"` add files of the target to the prompts of the spec agent, the reviewer and the reviser. The `scan` and `context` stages run first, then the file `runs\<id>\inputs\context.txt` is passed to each agent stage, and the manifest records its hash and the path, SHA-256 and size of each file.
 
 * `-Include` is ONE string: relative paths separated by commas, relative to `-TargetPath`. Entries are not trimmed (`a.md, b.md` is rejected because ` b.md` is not a file of the scan). A comma cannot be part of a path. An empty entry (a leading, trailing or doubled comma) is refused.
-* The rules of `build-context.ps1` decide: no absolute, drive-qualified or rooted path, no `..`, no duplicates, only files that the scan lists, no sensitive names (such as `.env` or `.pem`), only the allowed extensions, no reparse points, at most 24000 characters in total and 20000 bytes per file. Any rejection is `context_invalid` (exit 2) and no model is called.
+* The rules of `build-context.ps1` decide: no absolute, drive-qualified or rooted path, no `..`, no duplicates, only files that the scan lists, no sensitive names (such as `.env` or `.pem`), only the allowed extensions, no reparse points, at most 24000 characters in total and 20000 bytes per file by default (the registry's `limits.context`, below). Any rejection is `context_invalid` (exit 2) and no model is called.
 * The scan leaves out a top-level `.ai-harness\` folder (a folder of that name deeper in the tree is still scanned). A target that equals or contains the harness root is refused, so `runs\` is never scanned.
 * Without `-Include` no context stage runs and the prompts are the ones of the legacy scripts.
 
@@ -164,7 +164,16 @@ A failure before the claim (a bad argument, a taken `-RunId`) prints only the `E
 2. `develop -TargetPath <t> -Name <n> -Task <text>` first checks the record (`approval-check`): it exists, matches the file's current hash and was written by an `approve` run of this harness. A missing, stale or unbound record is `needs_human_input` (exit 3) before any model call. Then it runs `develop-generate` (the agent; the request is refused before sending when the prompt does not fit the context window) and `proposal-parse`.
 3. Outcome of `proposal-parse`: parse errors exit 1 (`invalid_output_format`); validation errors exit 1 (`validation_failed`); open questions exit 3 (`needs_human_input`); otherwise exit 0.
 
-The proposal is in `runs\<id>\proposal\`: `raw.md` (the answer), `proposal.json` (status `valid`, `invalid` or `needs_input`, the files with content and SHA-256, changes, assumptions, risks, open questions, suggested verification, errors) and `files\NN.txt` (one file per proposed file). `develop` writes nothing in the target, and nothing in this folder is run: suggested verification is stored as text with `executed: false`. A proposal has at most 5 files; a path outside the target, a protected tooling path (such as `.claude` or `AGENTS.md`), a placeholder line or a stale file is a validation error.
+The proposal is in `runs\<id>\proposal\`: `raw.md` (the answer), `proposal.json` (status `valid`, `invalid` or `needs_input`, the files with content and SHA-256, changes, assumptions, risks, open questions, suggested verification, errors) and `files\NN.txt` (one file per proposed file). `develop` writes nothing in the target, and nothing in this folder is run: suggested verification is stored as text with `executed: false`. A proposal has at most 5 files by default (the registry's `limits.proposal`, below); a path outside the target, a protected tooling path (such as `.claude` or `AGENTS.md`), a placeholder line or a stale file is a validation error.
+
+### Context and proposal limits
+
+The optional registry section `limits` raises the limits of `build-context.ps1` and of `proposal-parse` (Phase 8 FR-808). Every value is an integer from 1 to its maximum; a value outside it is `registry_invalid` with the key's path:
+
+* `limits.context`: `maxTotalChars` (default 24000, at most 120000), `maxFileBytes` (20000, at most 60000).
+* `limits.proposal`: `maxFiles` (5, at most 10), `maxFileBytes` (20000, at most 60000), `maxTotalChars` (24000, at most 120000). `proposal.maxFileBytes` larger than `context.maxFileBytes` is `registry_invalid` (`limits_inconsistent`): a file that cannot be in the context cannot be replaced. The raw answer stays capped at 64000 characters.
+
+The manifest records the effective values on the `context` and `proposal-parse` stages (`limits`), and `config -Json` shows them. Raising a limit never bypasses the context-window budget: `develop` still refuses a prompt that does not fit the profile's `contextWindow` before sending it, so a larger context usually needs a larger `contextWindow` too (check it with `doctor -LoadCheck`).
 
 ### Applying a proposal
 

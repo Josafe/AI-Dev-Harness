@@ -1245,6 +1245,31 @@ function Get-HarnessCliSpendLimits {
     return $limits
 }
 
+# Phase 8 FR-808: the effective context and proposal limits of a registry ($null, or a
+# registry without the section: the defaults), as the manifest and config -Json show them.
+function Get-HarnessCliEffectiveLimits {
+    param([AllowNull()]$Registry)
+
+    $limits = Get-HarnessDefaultLimits
+    if ($null -ne $Registry -and $null -ne $Registry.PSObject.Properties['limits'] -and $null -ne $Registry.limits) { $limits = $Registry.limits }
+    return [ordered]@{
+        context  = [ordered]@{ maxTotalChars = [int]$limits.context.maxTotalChars; maxFileBytes = [int]$limits.context.maxFileBytes }
+        proposal = [ordered]@{ maxFiles = [int]$limits.proposal.maxFiles; maxFileBytes = [int]$limits.proposal.maxFileBytes; maxTotalChars = [int]$limits.proposal.maxTotalChars }
+    }
+}
+
+# The limits object of lib\proposal.ps1 for the effective proposal limits: maxRawChars
+# (the raw answer guard of D-502) is not a registry key and keeps its default.
+function Get-HarnessCliProposalLimits {
+    param([Parameter(Mandatory = $true)]$Limits)
+
+    $parseLimits = Get-HarnessProposalDefaultLimits
+    $parseLimits.maxFiles = [int]$Limits.proposal.maxFiles
+    $parseLimits.maxFileBytes = [int]$Limits.proposal.maxFileBytes
+    $parseLimits.maxTotalChars = [int]$Limits.proposal.maxTotalChars
+    return $parseLimits
+}
+
 # FR-711 item 5: today's counted remote spend from the ledger (the sum of the settles and
 # of the reserves without a settle), read under the telemetry lock; $null when the ledger
 # cannot be read. Nothing is written (no folder is created).
@@ -1306,7 +1331,8 @@ function Invoke-HarnessCommandConfig {
     $providerList = @(Get-HarnessCliProviderList -Registry $registry)
     $spendLimits = Get-HarnessCliSpendLimits -Registry $registry
     if ($Options.Contains('Json')) {
-        Write-Output (ConvertTo-HarnessCliJson -Value ([ordered]@{ agents = @($records.ToArray()); warnings = @($registry.warnings); providers = $providerList; spend = $spendLimits }))
+        # Phase 8 (FR-808 item 3): the effective context and proposal limits.
+        Write-Output (ConvertTo-HarnessCliJson -Value ([ordered]@{ agents = @($records.ToArray()); warnings = @($registry.warnings); providers = $providerList; spend = $spendLimits; limits = (Get-HarnessCliEffectiveLimits -Registry $registry) }))
     }
     else {
         foreach ($record in $records) {
@@ -2119,7 +2145,9 @@ function Invoke-HarnessCliProposalStepCheck {
     try { $stepResult = [System.IO.File]::ReadAllText($resultPath, (New-Object System.Text.UTF8Encoding($false))) | ConvertFrom-Json } catch { $stepResult = $null }
     $truncated = ($null -ne $stepResult -and @($stepResult.warnings) -ccontains 'output_truncated')
     $rawText = [System.IO.File]::ReadAllText($OutputPath, (New-Object System.Text.UTF8Encoding($false)))
-    $proposal = ConvertFrom-HarnessProposalText -Text $rawText -OutputTruncated:$truncated
+    # Phase 8 FR-808 item 3: the effective proposal limits of the run's registry.
+    $parseLimits = Get-HarnessCliProposalLimits -Limits (Get-HarnessCliEffectiveLimits -Registry $Run.Registry)
+    $proposal = ConvertFrom-HarnessProposalText -Text $rawText -OutputTruncated:$truncated -Limits $parseLimits
     $contextFiles = @()
     if ($null -ne $Run.Manifest.context) { $contextFiles = @($Run.Manifest.context.files) }
     [void](Test-HarnessProposal -Proposal $proposal -TargetRoot $Run.TargetPath -ContextFiles $contextFiles)
@@ -3143,8 +3171,9 @@ function Invoke-HarnessCommandList {
 # AC-320, RN-11)
 #
 #   'scan' runs scan-repository.ps1 on the target into runs\<id>\inputs\scan.json;
-#   'context' runs it and then build-context.ps1 (its default limits, 24000 characters
-#   and 20000 bytes per file, and all of its guards) into runs\<id>\inputs\context.txt.
+#   'context' runs it and then build-context.ps1 (the effective limits of the registry,
+#   Phase 8 FR-808: by default 24000 characters and 20000 bytes per file; and all of its
+#   guards) into runs\<id>\inputs\context.txt.
 #   Both write only under runs\<id>\, have their own manifest stages (scan, context) and
 #   never take the artifact lock (RN-11). 'specify -Include' runs the same two stages
 #   after its lock and before any model call (Invoke-HarnessCliSpecifyRun), then passes
@@ -3212,6 +3241,16 @@ function Invoke-HarnessCliIncludeStages {
     }
     if ($ScanOnly) { $Outcome.ok = $true; return }
 
+    # Phase 8 FR-808 item 3: the effective limits of the run's registry, recorded on the
+    # stage. build-context.ps1 gets a limit only when it differs from its own default, so a
+    # registry without the section makes the same call as before (NFR-802).
+    $registry = $null
+    if ($Run.ContainsKey('Registry')) { $registry = $Run.Registry }
+    $limits = Get-HarnessCliEffectiveLimits -Registry $registry
+    $contextStage = Find-HarnessCliStage -Run $Run -Id 'context'
+    if ($null -ne $contextStage) { $contextStage['limits'] = $limits }
+    $defaultLimits = Get-HarnessCliEffectiveLimits -Registry $null
+
     # The include list: an empty entry is refused here (the context stage fails without a
     # call); every other rule is a guard of build-context.ps1.
     $entries = @(Get-HarnessCliIncludeEntries -Include $Include)
@@ -3225,8 +3264,11 @@ function Invoke-HarnessCliIncludeStages {
         return
     }
 
+    $contextArguments = @{ ManifestFile = $scanFile; Include = [string[]]$entries; OutputFile = $contextPath }
+    if ($limits.context.maxTotalChars -ne $defaultLimits.context.maxTotalChars) { $contextArguments.MaxTotalChars = [int]$limits.context.maxTotalChars }
+    if ($limits.context.maxFileBytes -ne $defaultLimits.context.maxFileBytes) { $contextArguments.MaxFileBytes = [int]$limits.context.maxFileBytes }
     $state = @{}
-    Invoke-HarnessFileStage -Id 'context' -Script ([string]$scripts['context']) -Arguments @{ ManifestFile = $scanFile; Include = [string[]]$entries; OutputFile = $contextPath } -OutputPath $contextPath -Hook $hook -State $state
+    Invoke-HarnessFileStage -Id 'context' -Script ([string]$scripts['context']) -Arguments $contextArguments -OutputPath $contextPath -Hook $hook -State $state
     if ($state.hookFailed) { throw ("internal_error: the stage hook failed at " + [string]$state.hookEvent + " of stage 'context'.") }
     if ($state.status -cne 'succeeded') {
         $detail = [string]$state.message
@@ -3266,6 +3308,16 @@ function Invoke-HarnessCliScanRun {
     $Run.Stages.Add((New-HarnessCliStage -Id 'scan' -Kind 'deterministic'))
     if ($Command -ceq 'context') { $Run.Stages.Add((New-HarnessCliStage -Id 'context' -Kind 'deterministic')) }
     Save-HarnessCliRun -Run $Run
+
+    # Phase 8 FR-808: 'context' takes its limits from the registry. Without a config file
+    # the defaults apply, as before; a config that does not load is registry_invalid.
+    if ($Command -ceq 'context' -and [System.IO.File]::Exists((Join-Path (Join-Path $Run.Root '.ai') 'config.json'))) {
+        try { $Run.Registry = Get-HarnessCliRegistry -HarnessRoot $Run.Root }
+        catch {
+            Stop-HarnessCliSpecifyRun -Run $Run -Category 'registry_invalid' -Message (Get-HarnessCliTokenText -Message ([string]$_.Exception.Message) -Token 'registry_invalid')
+            return
+        }
+    }
 
     $outcome = @{}
     if ($Command -ceq 'context') { Invoke-HarnessCliIncludeStages -Run $Run -Context $Context -Include $include -Outcome $outcome }
@@ -3762,6 +3814,10 @@ function Invoke-HarnessCliProposalParse {
     )
 
     Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_begin' -Data @{ id = 'proposal-parse'; kind = 'deterministic'; agent = $null; attempt = 1 }
+    # Phase 8 FR-808 item 3: the effective limits, recorded on the stage; the parse uses the
+    # proposal limits.
+    $limits = Get-HarnessCliEffectiveLimits -Registry $Run.Registry
+    $Run.Current['limits'] = $limits
     $proposalDirectory = Join-Path $Run.RunPath 'proposal'
     $rawPath = Join-Path $proposalDirectory 'raw.md'
     $generate = Find-HarnessCliStage -Run $Run -Id 'develop-generate'
@@ -3789,7 +3845,7 @@ function Invoke-HarnessCliProposalParse {
     else {
     $truncated = ($null -ne $generate -and @($generate.warnings) -ccontains 'output_truncated')
     $rawText = [System.IO.File]::ReadAllText($rawPath, (New-Object System.Text.UTF8Encoding($false)))
-    $proposal = ConvertFrom-HarnessProposalText -Text $rawText -OutputTruncated:$truncated
+    $proposal = ConvertFrom-HarnessProposalText -Text $rawText -OutputTruncated:$truncated -Limits (Get-HarnessCliProposalLimits -Limits $limits)
     $contextFiles = @()
     if ($null -ne $Run.Manifest.context) { $contextFiles = @($Run.Manifest.context.files) }
     [void](Test-HarnessProposal -Proposal $proposal -TargetRoot $Run.TargetPath -ContextFiles $contextFiles)

@@ -907,6 +907,23 @@ function Get-SkillBodyFindings {
     }
     if (-not ($step7 -replace "\s+", " ").Contains("A remote PASS is not verification")) { $found.Add("skill step 7 lacks 'A remote PASS is not verification' (FR-717)") }
 
+    # Phase 8 AC-808 (FR-811 item 1, D-808, D-809): the approval request of step 8 states the
+    # dependency and build warnings, that installing is the owner's step, the "test only"
+    # question, and the -NotVerified fallback.
+    $step8Sentences = @([regex]::Split(([string]$stepTexts[8] -replace "\s+", " "), '(?<=[.!?])\s+'))
+    if (@($step8Sentences | Where-Object { $_ -match '\(a\)' -and $_ -match 'dependency_file_changed' -and $_ -match 'build_config_changed' -and $_ -match 'warning' }).Count -eq 0) {
+        $found.Add("skill approval request lacks item (a): every dependency_file_changed and build_config_changed warning (FR-811)")
+    }
+    if (@($step8Sentences | Where-Object { $_ -match '\(b\)' -and $_ -match 'installing or updating dependencies' -and $_ -match "owner's own step" -and $_ -match 'never an approved verification line' }).Count -eq 0) {
+        $found.Add("skill approval request lacks item (b): installing or updating dependencies is the owner's own step, never an approved verification line (D-808)")
+    }
+    if (@($step8Sentences | Where-Object { $_ -match '\(c\)' -and $_ -match 'question' -and $_ -match 'test or sandbox services and credentials' }).Count -eq 0) {
+        $found.Add("skill approval request lacks item (c): the question whether the environment uses only test or sandbox services and credentials (D-809)")
+    }
+    if (@($step8Sentences | Where-Object { $_ -match '"test only"' -and $_ -match '`-NotVerified`' -and $_ -match 'run no verification line' }).Count -eq 0) {
+        $found.Add("skill approval request lacks the fallback: without the explicit 'test only' answer, -NotVerified and no verification line (D-809)")
+    }
+
     $readOnlySeen = 0
     foreach ($m in [regex]::Matches($Text, 'powershell\.exe[^`\r\n]*')) {
         $line = $m.Value.TrimEnd()
@@ -949,6 +966,54 @@ function Get-ReadmeFindings {
     if (@($sentences | Where-Object { $_ -match '\b3\b' -and $_ -match '\b2\b' -and $_ -match 'workflows' -and $_ -match 'target projects' }).Count -eq 0) {
         $found.Add("README section Claude Code lacks the promotion sentence with 3 workflows and 2 target projects")
     }
+    return @($found.ToArray())
+}
+
+# Phase 8 AC-808 (FR-811 item 2): the README part "## Real projects" with each topic. Each entry
+# is a topic and a phrase of the part that states it; the phrase is searched in that part only.
+$realProjectsTopics = @(
+    @{ Topic = "default: nothing leaves the machine"; Phrase = "Nothing leaves the machine by default" },
+    @{ Topic = "remote policy for client code (D-802): own project with the opt-in"; Phrase = "On your own project a remote provider is allowed with the opt-in" },
+    @{ Topic = "remote policy for client code (D-802): a client's project local only, written agreement"; Phrase = "agreed in writing that its code may be sent to that provider" },
+    @{ Topic = "what runs\ keeps and its deletion (D-811)"; Phrase = 'What `runs\` keeps' },
+    @{ Topic = "the owner deletes a client's run folders"; Phrase = "delete that project's run folders yourself when the work ends" },
+    @{ Topic = ".ai-harness in a client repository (D-811)"; Phrase = '`.git/info/exclude`' },
+    @{ Topic = "sandbox credentials"; Phrase = "Sandbox credentials" },
+    @{ Topic = "the -NotVerified fallback without a test-only answer"; Phrase = '`-NotVerified`' },
+    @{ Topic = "dependency and build flags"; Phrase = '`dependency_file_changed` or `build_config_changed`' },
+    @{ Topic = "installing dependencies is the owner's step (D-808)"; Phrase = "Installing or updating dependencies is always your own step" },
+    @{ Topic = "slicing a feature into specs"; Phrase = "Slice a feature into specs" },
+    @{ Topic = "the limits section and the contextWindow ceiling (package D)"; Phrase = 'the model''s `contextWindow` is the real ceiling' },
+    @{ Topic = "the target's conventions through -Include"; Phrase = 'the target''s README or contributing file with `-Include`' },
+    @{ Topic = "the harness's AGENTS.md is generic (Q-06)"; Phrase = 'The harness''s `AGENTS.md`' },
+    @{ Topic = "upload and personal-data folders out of -Include (FR-806)"; Phrase = '`uploads`, `media` and `storage`' },
+    @{ Topic = "the secret scan refusal (O-C5)"; Phrase = '`secret_detected`' }
+)
+
+function Get-ReadmeRealProjectsFindings {
+    param([string]$Text)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    $lines = $Text -split "\r?\n"
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## Real projects[ \t]*$') { $start = $i; break } }
+    if ($start -lt 0) { $found.Add("README has no part '## Real projects'"); return @($found.ToArray()) }
+    $end = $lines.Count
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## ') { $end = $i; break } }
+    $section = ($lines[$start..($end - 1)]) -join "`n"
+    foreach ($t in $realProjectsTopics) {
+        if (-not $section.Contains([string]$t.Phrase)) { $found.Add("README part Real projects lacks the topic: " + $t.Topic) }
+    }
+    return @($found.ToArray())
+}
+
+# Phase 8 AC-808 (FR-811 item 3, NFR-807): the one new rule of CLAUDE.md and its size.
+function Get-ClaudeRuleFindings {
+    param([string]$Text, [int]$ByteCount)
+    $found = New-Object 'System.Collections.Generic.List[string]'
+    if (-not $Text.Contains("Never run a verification line against live external services; ask the owner.")) { $found.Add("CLAUDE.md lacks the rule: never run a verification line against live external services") }
+    if ($ByteCount -gt 8192) { $found.Add("CLAUDE.md has $ByteCount bytes (limit 8192)") }
+    $lineCount = @($Text -split "\r?\n").Count
+    if ($lineCount -gt 121) { $found.Add("CLAUDE.md has $lineCount lines (limit 120)") }
     return @($found.ToArray())
 }
 
@@ -1533,6 +1598,10 @@ Test-Case "AC-407 mutations of the skill body: swapped titles, a removed step, a
             @{ What = "AC-713: step 4 reads no egress"; Text = (Set-Mutation $t ' and `egress` (one entry' ' and the entries (one entry') },
             @{ What = "AC-713: step 4 reads no escalation"; Text = (Set-Mutation $t 'read the run keys `escalation` (' 'read the run keys (') },
             @{ What = "AC-713: step 6 reports no cost"; Text = (Set-Mutation $t "each step's provider, model, outcome and cost" "each step's provider and model") },
+            @{ What = "AC-808: approval request item (a) removed"; Text = (Set-Mutation $t '(a) every `dependency_file_changed` and `build_config_changed` warning' '(a) every warning') },
+            @{ What = "AC-808: approval request item (b) removed"; Text = (Set-Mutation $t "installing or updating dependencies is the owner's own step and never an approved verification line" "installing dependencies is a verification line") },
+            @{ What = "AC-808: approval request item (c) removed"; Text = (Set-Mutation $t "(c) the question whether the target's environment for the verification lines uses only test or sandbox services and credentials" "(c) nothing more") },
+            @{ What = "AC-808: the -NotVerified fallback removed"; Text = (Set-Mutation $t 'propose the application with `-NotVerified` and run no verification line' 'run the verification lines') },
             @{ What = "AC-713: no remote PASS rule"; Text = (Set-Mutation $t "A remote PASS is not verification either" "A remote PASS counts") },            @{ What = "doctor -LoadCheck line"; Text = (Set-Mutation $t "$canon doctor`n" "$canon doctor -LoadCheck`n") })) {
         if ($m.What -ceq "doctor -LoadCheck line") {
             # a -LoadCheck line is not read-only: it must not get allow, and it does not (no finding)
@@ -1635,6 +1704,37 @@ Test-Case "AC-411 mutations: no section, no 'Add folder', 'three' for 3, no phas
     Assert-HasFindings "no phase4-promotion" (Get-ReadmeFindings $t.Replace("phase4-promotion", "phase4-x"))
     $moved = (Set-Mutation $t "## Claude Code`n" "## Claude Code`n`n## Moved`n")
     Assert-HasFindings "content outside the section" (Get-ReadmeFindings $moved)
+}
+
+Write-Host ""
+Write-Host "=== AC-808: the README part Real projects and the CLAUDE.md rule ===" -ForegroundColor Cyan
+
+Test-Case "AC-808 README has the part '## Real projects' with each topic of FR-811 item 2 and of the package E additions" {
+    Assert-True "README was read" ($null -ne $readmeText)
+    Assert-NoFindings "README Real projects" (Get-ReadmeRealProjectsFindings $readmeText)
+}
+
+Test-Case "AC-808 mutations: no part, and each topic removed from the part, fails; a topic only outside the part fails" {
+    Assert-True "README was read" ($null -ne $readmeText)
+    $t = $readmeText -replace "\r\n", "`n"
+    Assert-HasFindings "no part" (Get-ReadmeRealProjectsFindings (Set-Mutation $t "## Real projects`n" "## Real project`n"))
+    foreach ($topic in $realProjectsTopics) {
+        $mutated = Set-Mutation $t ([string]$topic.Phrase) "removed"
+        Assert-HasFindings ("topic removed: " + $topic.Topic) (Get-ReadmeRealProjectsFindings $mutated)
+    }
+    $partStart = $t.IndexOf("## Real projects`n")
+    $partEnd = $t.IndexOf("`n## ", $partStart + 5)
+    $part = $t.Substring($partStart, $partEnd - $partStart)
+    $moved = $t.Replace($part, "## Real projects`n`nEmpty.`n") + "`n" + $part.Replace("## Real projects", "### Elsewhere")
+    Assert-HasFindings "topics only outside the part" (Get-ReadmeRealProjectsFindings $moved)
+}
+
+Test-Case "AC-808 CLAUDE.md has the rule 'Never run a verification line against live external services; ask the owner.' and is at most 8192 bytes and 120 lines; removing the rule or growing it past 8192 bytes fails" {
+    Assert-True "CLAUDE.md was read" ($null -ne $claudeParts)
+    Assert-NoFindings "CLAUDE.md" (Get-ClaudeRuleFindings $claudeParts.Text $claudeParts.Bytes.Length)
+    $t = $claudeParts.Text
+    Assert-HasFindings "rule removed" (Get-ClaudeRuleFindings (Set-Mutation $t "Never run a verification line against live external services; ask the owner." "") $claudeParts.Bytes.Length)
+    Assert-HasFindings "8193 bytes" (Get-ClaudeRuleFindings $t 8193)
 }
 
 Write-Host ""

@@ -3888,6 +3888,15 @@ function Invoke-HarnessCliProposalParse {
     if ($status -ceq 'invalid') { $stageStatus = 'failed' }
     Invoke-HarnessCliSpecifyEvent -Run $Run -EventName 'stage_end' -Data @{ id = 'proposal-parse'; status = $stageStatus; exitCode = $null; outputPath = $null; verdict = $null; reason = $reason }
     $stage = Find-HarnessCliStage -Run $Run -Id 'proposal-parse'
+    # Phase 8 FR-810: the dependency and build flags also go to the manifest (stage and
+    # top-level warnings); the status stays what the parse and validation decided.
+    $flagCodes = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($flagCode in @('dependency_file_changed', 'build_config_changed')) {
+        foreach ($proposalWarning in @($document.warnings)) {
+            if (([string]$proposalWarning.code) -ceq $flagCode) { $flagCodes.Add($flagCode); break }
+        }
+    }
+    if ($flagCodes.Count -gt 0) { Add-HarnessCliStageWarning -Stage $stage -Codes @($flagCodes.ToArray()) }
 
     # The outcome table (OQ-510) and the fixed ERROR wording (review F-09): codes and
     # counts only, never a path or other model text.
@@ -4394,7 +4403,14 @@ function Invoke-HarnessCliApplyCheckSteps {
                 if (([string]$rules.issue.fixed) -ceq 'invalid path (unreadable)') { throw 'read_failure' }
                 Add-HarnessCliCheckConflict -State $State -Code 'path_rule' -SubCode ([string]$rules.issue.code) -Path $item.path
             }
-            else { $item.state = $rules.state }
+            else {
+                $item.state = $rules.state
+                # Phase 8 FR-810: repeat the dependency and build flags, so the approval request can name them.
+                if (([string]$item.kind) -ceq 'file') {
+                    $flagCode = Get-HarnessProposalFlagCode -Path ([string]$item.path)
+                    if ($null -ne $flagCode) { Add-HarnessCliCheckWarning -State $State -Code $flagCode -Path $item.path }
+                }
+            }
         }
         if ($State.conflicts.Count -gt 0) { return }
 

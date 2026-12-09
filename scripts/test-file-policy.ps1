@@ -203,13 +203,15 @@ Test-Case "FR-804 static: lib\file-policy.ps1 parses, is ASCII, has only functio
     }
     $names = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
     Assert-Equal ($names -join ",") ("Get-HarnessFilePolicyExcludedDirectories,Get-HarnessFilePolicySensitivePatterns,Get-HarnessFilePolicyAllowedExtensions," +
-        "Get-HarnessFilePolicyAllowedSpecialNames,Get-HarnessFilePolicyProtectedFirstSegments,Get-HarnessFilePolicyProtectedNames," +
+        "Get-HarnessFilePolicyAllowedSpecialNames,Get-HarnessFilePolicyDependencyPatterns,Get-HarnessFilePolicyBuildConfigPatterns," +
+        "Get-HarnessFilePolicyProtectedFirstSegments,Get-HarnessFilePolicyProtectedNames," +
         "Get-HarnessFilePolicySecretFormats") "functions"
 }
 
 Test-Case "FR-804 each list is a non-empty list of distinct strings (any case), and each call returns a new array" {
     foreach ($fn in @("Get-HarnessFilePolicyExcludedDirectories", "Get-HarnessFilePolicySensitivePatterns", "Get-HarnessFilePolicyAllowedExtensions",
-            "Get-HarnessFilePolicyAllowedSpecialNames", "Get-HarnessFilePolicyProtectedFirstSegments", "Get-HarnessFilePolicyProtectedNames")) {
+            "Get-HarnessFilePolicyAllowedSpecialNames", "Get-HarnessFilePolicyDependencyPatterns", "Get-HarnessFilePolicyBuildConfigPatterns",
+            "Get-HarnessFilePolicyProtectedFirstSegments", "Get-HarnessFilePolicyProtectedNames")) {
         $list = @(& $fn)
         Assert-True ($list.Count -gt 0) ($fn + " is empty")
         $seen = @{}
@@ -223,7 +225,7 @@ Test-Case "FR-804 each list is a non-empty list of distinct strings (any case), 
         $first[0] = "changed-by-a-caller"
         Assert-True ((@(& $fn))[0] -cne "changed-by-a-caller") ($fn + " returns a shared array")
     }
-    foreach ($pattern in @(Get-HarnessFilePolicySensitivePatterns)) {
+    foreach ($pattern in @(Get-HarnessFilePolicySensitivePatterns) + @(Get-HarnessFilePolicyDependencyPatterns) + @(Get-HarnessFilePolicyBuildConfigPatterns)) {
         [void](New-Object System.Text.RegularExpressions.Regex($pattern))
         Assert-True ($pattern.StartsWith("(?i)", [System.StringComparison]::Ordinal)) ("pattern without (?i): " + $pattern)
     }
@@ -260,6 +262,48 @@ Test-Case "AC-804 pin: the FR-805 types and names are allowed; lock and data fil
     $firstGroup = @($newExtensions | ForEach-Object { "file" + $_ }) + $newSpecialNames
     $sensitive = @($firstGroup | Where-Object { Test-SensitiveName $_ })
     Assert-True ($sensitive.Count -eq 0) ("sensitive: " + ($sensitive -join " "))
+}
+
+# FR-810 (package E): the names of the spec, one sample each (wildcards with a middle part).
+$pinDependencySamples = @("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt", "requirements-dev.txt", "pyproject.toml",
+    "poetry.lock", "Pipfile", "Pipfile.lock", "composer.json", "composer.lock", "Gemfile", "Gemfile.lock", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock")
+$pinBuildSamples = @("Makefile", "Dockerfile", "docker-compose.yml", "docker-compose.override.yml", "conftest.py", "pytest.ini", "setup.cfg", "tox.ini",
+    "jest.config.js", "vitest.config.ts", "vite.config.ts", "webpack.config.js")
+$notFlaggedSamples = @("app.json", "package.jsonx", "my-package.json", "requirements.md", "main.py", "index.ts", "config.ts", "vite.ts", "Dockerfile.md", "cargo.txt")
+
+function Test-NameMatchesAny {
+    param([string]$Name, [string[]]$Patterns)
+    foreach ($pattern in $Patterns) { if ([regex]::IsMatch($Name, $pattern)) { return $true } }
+    return $false
+}
+
+Test-Case "FR-810 pin: every dependency and build name of the spec matches its list and not the other; look-alike names match neither" {
+    $dependency = @(Get-HarnessFilePolicyDependencyPatterns)
+    $build = @(Get-HarnessFilePolicyBuildConfigPatterns)
+    $problems = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in $pinDependencySamples) {
+        if (-not (Test-NameMatchesAny -Name $name -Patterns $dependency)) { $problems.Add("not a dependency name: " + $name) }
+        if (Test-NameMatchesAny -Name $name -Patterns $build) { $problems.Add("also a build name: " + $name) }
+    }
+    foreach ($name in $pinBuildSamples) {
+        if (-not (Test-NameMatchesAny -Name $name -Patterns $build)) { $problems.Add("not a build name: " + $name) }
+        if (Test-NameMatchesAny -Name $name -Patterns $dependency) { $problems.Add("also a dependency name: " + $name) }
+    }
+    foreach ($name in $notFlaggedSamples) {
+        if ((Test-NameMatchesAny -Name $name -Patterns $dependency) -or (Test-NameMatchesAny -Name $name -Patterns $build)) { $problems.Add("flagged: " + $name) }
+    }
+    Assert-True ($problems.Count -eq 0) ($problems -join "; ")
+}
+
+Test-Case "FR-810 Get-HarnessProposalFlagCode: the code by file name at any depth and any case; a backslash path works; empty is none" {
+    Assert-Equal (Get-HarnessProposalFlagCode -Path "package.json") "dependency_file_changed" "package.json"
+    Assert-Equal (Get-HarnessProposalFlagCode -Path "apps/web/Package.JSON") "dependency_file_changed" "nested, any case"
+    Assert-Equal (Get-HarnessProposalFlagCode -Path ("apps" + [char]92 + "api" + [char]92 + "go.sum")) "dependency_file_changed" "backslashes"
+    Assert-Equal (Get-HarnessProposalFlagCode -Path "src/vite.config.ts") "build_config_changed" "vite.config.ts"
+    Assert-Equal (Get-HarnessProposalFlagCode -Path "docker/Dockerfile") "build_config_changed" "Dockerfile"
+    Assert-True ($null -eq (Get-HarnessProposalFlagCode -Path "src/package/index.js")) "a folder named like a manifest is not a flag"
+    Assert-True ($null -eq (Get-HarnessProposalFlagCode -Path "src/app.js")) "app.js"
+    Assert-True ($null -eq (Get-HarnessProposalFlagCode -Path "")) "empty"
 }
 
 # ---------------------------------------------------------------------------

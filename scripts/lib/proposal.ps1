@@ -734,6 +734,25 @@ function Get-HarnessProposalLineEndings {
 # FR-502 validator
 # ---------------------------------------------------------------------------
 
+# Phase 8 FR-810 (D-808): the flag of a proposed path, by the file name only: the code
+# dependency_file_changed, build_config_changed or $null. The name lists are the shared
+# file policy. Pure; the status of a proposal never depends on it.
+function Get-HarnessProposalFlagCode {
+    param([AllowNull()][string]$Path)
+
+    if ([string]::IsNullOrEmpty($Path)) { return $null }
+    $name = $Path.Replace('\', '/')
+    $slash = $name.LastIndexOf('/')
+    if ($slash -ge 0) { $name = $name.Substring($slash + 1) }
+    foreach ($pattern in @(Get-HarnessFilePolicyDependencyPatterns)) {
+        if ([regex]::IsMatch($name, $pattern)) { return 'dependency_file_changed' }
+    }
+    foreach ($pattern in @(Get-HarnessFilePolicyBuildConfigPatterns)) {
+        if ([regex]::IsMatch($name, $pattern)) { return 'build_config_changed' }
+    }
+    return $null
+}
+
 # Adds validationErrors[], actions, hashes and warnings to a parsed proposal and returns it.
 # -ContextFiles: the run's context.files[] records { path, sha256 }. Reads the target only
 # for paths that passed rules 1 and 2; never writes, never creates a directory.
@@ -776,6 +795,17 @@ function Test-HarnessProposal {
             Add-HarnessProposalValidationError -Proposal $Proposal -Code $check.issue.code -Path $file.path -Fixed $check.issue.fixed
         }
         else { $fileStates[$file.index] = $check.state }
+    }
+
+    # Phase 8 FR-810: a proposed dependency or build file is flagged, never refused.
+    foreach ($file in $Proposal.files) {
+        $flag = Get-HarnessProposalFlagCode -Path $file.path
+        if ($flag -ceq 'dependency_file_changed') {
+            Add-HarnessProposalWarning -Target $Proposal -Code $flag -Path $file.path -Fixed 'a dependency manifest or lock file is proposed'
+        }
+        elseif ($flag -ceq 'build_config_changed') {
+            Add-HarnessProposalWarning -Target $Proposal -Code $flag -Path $file.path -Fixed 'a build or test configuration file is proposed'
+        }
     }
 
     $changeStates = [System.Collections.Generic.List[object]]::new()

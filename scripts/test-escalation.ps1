@@ -833,6 +833,36 @@ try {
             Assert-Equal "status -Json spend" "0.00032||1|1|5" ("$($summary.spend.countedUsd)|$($summary.spend.reportedUsd)|$($summary.spend.remoteSteps)|$($summary.spend.perRunUsd)|$($summary.spend.perDayUsd)")
             $text = Invoke-SuiteCli -Command "status" -Options ([ordered]@{ RunId = $runId })
             Assert-True "text line" (@($text.Lines) -ccontains "escalation: 2 steps, 1 remote, 0.00032 USD counted")
+
+            # AC-707 breadth (Phase 7 polish, QA m-1): the key, in plain text and in Base64, is
+            # also absent from every run file, from status (-Json and text) and from doctor
+            # (-Json and text), the commands a person reads after a remote step.
+            $keyBase64 = [System.Convert]::ToBase64String($utf8NoBom.GetBytes($key))
+            $savedPath = $env:Path
+            $emptyBin = Join-Path $tempRoot "empty-bin"
+            [void][System.IO.Directory]::CreateDirectory($emptyBin)
+            try {
+                $env:Path = $emptyBin
+                $doctorJson = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{ Json = $true })
+                $doctorText = Invoke-SuiteCli -Command "doctor" -Options ([ordered]@{})
+            }
+            finally { $env:Path = $savedPath; $global:EscalationHttp.Violations = 0 }
+            # 1 is the doctor's "a model is missing" (the fake lists another model); 2 would be a broken registry or server.
+            Assert-True "doctor -Json exit is 0 or 1 (got $($doctorJson.ExitCode))" (@(0, 1) -contains $doctorJson.ExitCode)
+            $outputs = [ordered]@{
+                "status -Json" = ($status.Lines -join "`n")
+                "status"       = ($text.Lines -join "`n")
+                "doctor -Json" = ($doctorJson.Lines -join "`n")
+                "doctor"       = ($doctorText.Lines -join "`n")
+                "manifest"     = $manifestText
+            }
+            foreach ($file in [System.IO.Directory]::GetFiles($run.RunDir, "*", [System.IO.SearchOption]::AllDirectories)) { $outputs[$file] = [System.IO.File]::ReadAllText($file) }
+            foreach ($name in $outputs.Keys) {
+                Assert-True "no plain key in $name" ($outputs[$name].IndexOf($key, [System.StringComparison]::Ordinal) -lt 0)
+                Assert-True "no Base64 key in $name" ($outputs[$name].IndexOf($keyBase64, [System.StringComparison]::Ordinal) -lt 0)
+            }
+            Assert-True "status -Json is searched (not empty)" ($outputs["status -Json"].Length -gt 20)
+            Assert-True "doctor -Json is searched (not empty)" ($outputs["doctor -Json"].Length -gt 20)
         }
         finally {
             [Environment]::SetEnvironmentVariable($script:keyVariable, $savedKeys[$script:keyVariable])

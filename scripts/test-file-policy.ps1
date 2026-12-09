@@ -23,6 +23,15 @@
         path of the first group is accepted and a sensitive or excluded one is
         path_excluded; a new-type file with a NUL byte is refused by both.
 
+    Package C (FR-807, AC-805, NFR-806): the secret formats (distinct ids, case-sensitive
+    patterns, the A-802 list pinned); a runtime fake value of each format
+    (tests\lib\secret-fixtures.ps1) matches that format alone; no committed file of the
+    repository holds a full match of any format; through 'context -Include' each fake
+    value is refused (exit 2, context_invalid, secret_detected, path, line, format id) and
+    a canary search of the console, the manifest, runs\<id>\ and logs\ finds neither the
+    value nor its line; the look-alike file passes. The develop -Include cases are in
+    test-harness-develop.ps1.
+
     The test of the static part of AC-803 (no list literal left in the three scripts) is
     in test-proposal.ps1, where it replaced the list-equality check (FR-804 item 2).
 
@@ -42,6 +51,7 @@ foreach ($path in @($policyPath, (Join-Path $scriptsDirectory "lib\proposal.ps1"
 
 . $policyPath
 . (Join-Path $scriptsDirectory "lib\proposal.ps1")
+. (Join-Path $scriptsDirectory "..\tests\lib\secret-fixtures.ps1")
 
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $script:passed = 0
@@ -193,7 +203,8 @@ Test-Case "FR-804 static: lib\file-policy.ps1 parses, is ASCII, has only functio
     }
     $names = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
     Assert-Equal ($names -join ",") ("Get-HarnessFilePolicyExcludedDirectories,Get-HarnessFilePolicySensitivePatterns,Get-HarnessFilePolicyAllowedExtensions," +
-        "Get-HarnessFilePolicyAllowedSpecialNames,Get-HarnessFilePolicyProtectedFirstSegments,Get-HarnessFilePolicyProtectedNames") "functions"
+        "Get-HarnessFilePolicyAllowedSpecialNames,Get-HarnessFilePolicyProtectedFirstSegments,Get-HarnessFilePolicyProtectedNames," +
+        "Get-HarnessFilePolicySecretFormats") "functions"
 }
 
 Test-Case "FR-804 each list is a non-empty list of distinct strings (any case), and each call returns a new array" {
@@ -249,6 +260,85 @@ Test-Case "AC-804 pin: the FR-805 types and names are allowed; lock and data fil
     $firstGroup = @($newExtensions | ForEach-Object { "file" + $_ }) + $newSpecialNames
     $sensitive = @($firstGroup | Where-Object { Test-SensitiveName $_ })
     Assert-True ($sensitive.Count -eq 0) ("sensitive: " + ($sensitive -join " "))
+}
+
+# ---------------------------------------------------------------------------
+Write-Host "=== FR-807 the secret formats (A-802) and the repository (AC-805 static part) ===" -ForegroundColor Cyan
+# ---------------------------------------------------------------------------
+
+# The Phase 8 package C formats (A-802). XR-04: a later edit may add one, never drop one.
+$pinSecretFormatIds = @('pem-private-key', 'aws-access-key-id', 'github-token', 'github-fine-grained-pat', 'gitlab-access-token',
+    'stripe-secret-key', 'stripe-webhook-secret', 'anthropic-admin-key', 'slack-token')
+
+# "<path> line <n> <id>" of every match of every format in a text (never the text itself).
+function Get-SecretHits {
+    param([string]$Text, [string]$Label)
+    $hits = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($format in @(Get-HarnessFilePolicySecretFormats)) {
+        foreach ($match in [regex]::Matches($Text, [string]$format.pattern)) {
+            $hits.Add($Label + " line " + $Text.Substring(0, $match.Index).Split([char]10).Count + " " + $format.id)
+        }
+    }
+    return @($hits)
+}
+
+Test-Case "FR-807 the secret formats: distinct kebab-case ids, each pattern a case-sensitive .NET regex, each call a new array; every A-802 format is still listed (pin)" {
+    $formats = @(Get-HarnessFilePolicySecretFormats)
+    Assert-True ($formats.Count -gt 0) "no format"
+    $seen = @{}
+    foreach ($format in $formats) {
+        Assert-True ($format -is [hashtable]) "a format is not a hashtable"
+        Assert-Equal ((@($format.Keys) | Sort-Object) -join ",") "id,pattern" "keys of a format"
+        $id = [string]$format.id
+        Assert-True ($id -cmatch '\A[a-z0-9]+(?:-[a-z0-9]+)*\z') ("id not kebab-case: " + $id)
+        Assert-True (-not $seen.ContainsKey($id)) ("id twice: " + $id)
+        $seen[$id] = $true
+        [void](New-Object System.Text.RegularExpressions.Regex([string]$format.pattern))
+        Assert-True (-not ([string]$format.pattern).Contains("(?i")) ("case-insensitive pattern: " + $id)
+    }
+    $first = Get-HarnessFilePolicySecretFormats
+    $first[0].pattern = "changed-by-a-caller"
+    Assert-True ((@(Get-HarnessFilePolicySecretFormats))[0].pattern -cne "changed-by-a-caller") "the formats are shared between calls"
+    $missing = @(Get-Missing -Required $pinSecretFormatIds -Actual @($formats | ForEach-Object { [string]$_.id }))
+    Assert-True ($missing.Count -eq 0) ("formats dropped: " + ($missing -join " "))
+}
+
+Test-Case "AC-805 every format has a runtime fake value (tests\lib\secret-fixtures.ps1) that matches it alone at its line; the look-alike text matches none" {
+    $ids = @(@(Get-HarnessFilePolicySecretFormats) | ForEach-Object { [string]$_.id })
+    Assert-Equal (@(Get-FakeSecretFormatIds) -join ",") ($ids -join ",") "fixture ids"
+    foreach ($id in $ids) {
+        $fixture = New-FakeSecretFixture -Id $id
+        Assert-Equal ((Get-SecretHits -Text $fixture.Text -Label "f") -join ";") ("f line " + $fixture.LineNumber + " " + $id) ($id + ": hits")
+    }
+    Assert-Equal ((Get-SecretHits -Text (New-FakeSecretLookAlikeText) -Label "look-alike") -join ";") "" "look-alike hits"
+}
+
+Test-Case "AC-805 static: no committed file of the repository holds a full match of any secret format" {
+    $repositoryRoot = Split-Path -Parent $scriptsDirectory
+    # The committed files (git ls-files, read-only); without git, the four committed folders.
+    $files = $null
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try { $listed = & git -C $repositoryRoot --no-optional-locks ls-files -z --cached 2>$null; $gitExit = $LASTEXITCODE }
+        finally { $ErrorActionPreference = $previous }
+        if ($gitExit -eq 0) {
+            $files = @(($listed -join '') -split "`0" | Where-Object { $_ } | ForEach-Object { Join-Path $repositoryRoot $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+        }
+    }
+    if ($null -eq $files) {
+        $files = @()
+        foreach ($folder in @("scripts", "tests", "docs", "specs")) {
+            $directory = Join-Path $repositoryRoot $folder
+            if (Test-Path -LiteralPath $directory) { $files += @(Get-ChildItem -LiteralPath $directory -File -Recurse | ForEach-Object { $_.FullName }) }
+        }
+    }
+    Assert-True ($files.Count -gt 0) "no file listed"
+    $hits = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($file in $files) {
+        foreach ($hit in @(Get-SecretHits -Text ([System.IO.File]::ReadAllText($file)) -Label $file.Substring($repositoryRoot.Length + 1))) { $hits.Add($hit) }
+    }
+    Assert-True ($hits.Count -eq 0) ("full matches: " + ($hits -join "; "))
 }
 
 # ---------------------------------------------------------------------------
@@ -433,6 +523,98 @@ try {
         $p = New-ProbeProposal "new/web/binary.mjs" ("export const a = 1;" + [char]0)
         Assert-Equal (Get-Codes $p.validationErrors) "content_binary" "validation errors"
         Assert-Equal (Get-HarnessProposalStatus -Proposal $p) "invalid" "status"
+    }
+
+    # -----------------------------------------------------------------------
+    # AC-805: a second target with one file per secret format (a fake value built at run
+    # time) and one look-alike file, through 'context -Include'.
+    # -----------------------------------------------------------------------
+
+    $secretTarget = Join-Path $tempRoot "secret-target"
+    $secretFixtures = @(Get-FakeSecretFormatIds | ForEach-Object { New-FakeSecretFixture -Id $_ })
+    foreach ($fixture in $secretFixtures) {
+        $full = Join-Path $secretTarget ("src\secret-" + $fixture.Id + ".js")
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($full))
+        [System.IO.File]::WriteAllText($full, $fixture.Text, $utf8)
+    }
+    $lookAlikeText = New-FakeSecretLookAlikeText
+    [System.IO.File]::WriteAllText((Join-Path $secretTarget "src\lookalike.js"), $lookAlikeText, $utf8)
+    $logsDirectory = Join-Path $harnessRoot "logs"
+
+    # One command in process with every output stream captured (the console text).
+    function Invoke-CliConsole {
+        param([string]$Command, [hashtable]$Options)
+        $result = @{}
+        $all = @(Invoke-HarnessCli -Command $Command -Options $Options -Result $result *>&1)
+        $console = @($all | ForEach-Object { if ($_ -is [System.Management.Automation.InformationRecord]) { [string]$_.MessageData } else { [string]$_ } })
+        $lines = @($all | Where-Object { $_ -is [string] } | ForEach-Object { [string]$_ })
+        $run = [pscustomobject]@{ ExitCode = $result.exitCode; Lines = $lines; Console = ($console -join "`n"); RunPath = $null; Manifest = $null; ManifestText = "" }
+        if ($lines.Count -gt 0 -and $lines[$lines.Count - 1].StartsWith("MANIFEST: ", [System.StringComparison]::Ordinal)) {
+            $manifestPath = $lines[$lines.Count - 1].Substring(10)
+            $run.RunPath = [System.IO.Path]::GetDirectoryName($manifestPath)
+            $run.ManifestText = [System.IO.File]::ReadAllText($manifestPath)
+            $run.Manifest = $run.ManifestText | ConvertFrom-Json
+        }
+        return $run
+    }
+
+    # The canary search of AC-805: the console, the manifest, every file of runs\<id>\ and
+    # every file of logs\ hold none of the fixture's canaries (the value, its line).
+    function Assert-NoCanary {
+        param($Run, $Fixture)
+        $places = New-Object 'System.Collections.Generic.List[object]'
+        $places.Add(@("console", $Run.Console))
+        $places.Add(@("manifest", $Run.ManifestText))
+        foreach ($directory in @($Run.RunPath, $logsDirectory)) {
+            if ([string]::IsNullOrEmpty($directory) -or -not [System.IO.Directory]::Exists($directory)) { continue }
+            foreach ($file in @(Get-ChildItem -LiteralPath $directory -Recurse -Force -File)) { $places.Add(@($file.FullName, [System.IO.File]::ReadAllText($file.FullName))) }
+        }
+        foreach ($place in $places) {
+            $i = 0
+            foreach ($canary in @($Fixture.Canaries)) {
+                $i++
+                Assert-True (-not ([string]$place[1]).Contains([string]$canary)) ($Fixture.Id + ": canary " + $i + " found in " + $place[0])
+            }
+        }
+    }
+
+    function Assert-SecretRefused {
+        param($Run, $Fixture, [string]$Relative)
+        $what = $Fixture.Id
+        Assert-Equal $Run.ExitCode 2 ($what + ": exit code")
+        $expected = "secret_detected: " + $Relative + " line " + $Fixture.LineNumber + " matches the secret format '" + $Fixture.Id + "'"
+        $errors = @($Run.Lines | Where-Object { $_.StartsWith("ERROR: ", [System.StringComparison]::Ordinal) })
+        Assert-Equal $errors.Count 1 ($what + ": ERROR lines")
+        Assert-True ($errors[0].StartsWith("ERROR: context_invalid: " + $expected, [System.StringComparison]::Ordinal)) ($what + ": ERROR line '" + $errors[0] + "'")
+        Assert-Equal $Run.Manifest.error.category "context_invalid" ($what + ": manifest error category")
+        Assert-True (([string]$Run.Manifest.error.message).StartsWith($expected, [System.StringComparison]::Ordinal)) ($what + ": manifest error message")
+        $stage = @($Run.Manifest.stages | Where-Object { $_.id -ceq "context" })
+        Assert-Equal $stage[0].status "failed" ($what + ": context stage status")
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $Run.RunPath "inputs\context.txt"))) ($what + ": a context.txt was written")
+    }
+
+    Test-Case "AC-805 context -Include: a file with a fake value of each format exits 2 context_invalid secret_detected with the path, line and format id; no canary in the console, manifest, runs\<id>\ or logs\" {
+        foreach ($fixture in $secretFixtures) {
+            $relative = "src/secret-" + $fixture.Id + ".js"
+            $run = Invoke-CliConsole "context" @{ TargetPath = $secretTarget; Include = $relative }
+            Assert-SecretRefused $run $fixture $relative
+            Assert-NoCanary $run $fixture
+        }
+    }
+
+    Test-Case "AC-805 context -Include: a clean file first does not hide a secret in the next file" {
+        $fixture = $secretFixtures[2]
+        $relative = "src/secret-" + $fixture.Id + ".js"
+        $run = Invoke-CliConsole "context" @{ TargetPath = $secretTarget; Include = ("src/lookalike.js," + $relative) }
+        Assert-SecretRefused $run $fixture $relative
+        Assert-NoCanary $run $fixture
+    }
+
+    Test-Case "AC-805 context -Include: the look-alike file (prefixes without the full format) passes" {
+        $run = Invoke-CliConsole "context" @{ TargetPath = $secretTarget; Include = "src/lookalike.js" }
+        Assert-Equal $run.ExitCode 0 ("look-alike exit code (" + ($run.Lines -join " | ") + ")")
+        $context = [System.IO.File]::ReadAllText((Join-Path $run.RunPath "inputs\context.txt"), $utf8)
+        Assert-True ($context.Contains($lookAlikeText.TrimEnd())) "the look-alike text is in context.txt"
     }
 
     Test-Case "AC-804 in-process cases never reached the network (Invoke-RestMethod shadow)" {

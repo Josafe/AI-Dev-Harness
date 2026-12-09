@@ -2,7 +2,8 @@
 .SYNOPSIS
     Offline suite for 'harness approve' and 'harness develop' (Phase 5 package C):
     AC-502 (CLI part), AC-504, AC-505, AC-506 (manifest part), AC-509, plus the AC-503
-    static scan of the develop functions and the canary through a develop run.
+    static scan of the develop functions and the canary through a develop run; and the
+    Phase 8 AC-805 cases of the secret scan through develop -Include.
 
 .DESCRIPTION
     One temporary harness from the engine fake host (tests\lib\engine-fake-host.ps1, its
@@ -28,6 +29,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptsDirectory = $PSScriptRoot
 . (Join-Path $scriptsDirectory "..\tests\lib\engine-fake-host.ps1")
+. (Join-Path $scriptsDirectory "..\tests\lib\secret-fixtures.ps1")
 
 # In-process guard: no case of this suite may reach the network from the test process.
 $script:restViolations = 0
@@ -728,6 +730,47 @@ switch ($env:AI_HARNESS_TEST_DEV_ACTION) {
         $parts = @((Get-Stage $run.Manifest "develop-generate").budget.parts | ForEach-Object { $_.name }) -join ","
         Assert-Equal "budget.parts names" "template,project-instructions,agent-contract,agent-role,approved-specification,repository-context,task" $parts
         Assert-True "console" (@($run.Host) -ccontains "File 01: src/app.js (replace)")
+    }
+
+    # AC-805 (Phase 8 package C): the secret scan through develop -Include. Each fake value
+    # is built at run time (tests\lib\secret-fixtures.ps1); no committed file holds one.
+    Test-Dev "AC-805 develop -Include: a file with a fake value of each secret format exits 2 context_invalid secret_detected (path, line, format id), no developer call, no canary in the console, manifest, runs\<id>\ or logs\" {
+        $target = New-ApprovedTarget
+        $fixtures = @(Get-FakeSecretFormatIds | ForEach-Object { New-FakeSecretFixture -Id $_ })
+        foreach ($fixture in $fixtures) { [System.IO.File]::WriteAllText((Join-Path $target ("src\secret-" + $fixture.Id + ".js")), $fixture.Text, $utf8NoBom) }
+        foreach ($fixture in $fixtures) {
+            $relative = "src/secret-" + $fixture.Id + ".js"
+            $run = Invoke-Develop -Target $target -Extra @{ Include = $relative }
+            Assert-Protocol $run 2 "context_invalid"
+            $expected = "secret_detected: " + $relative + " line " + $fixture.LineNumber + " matches the secret format '" + $fixture.Id + "'"
+            Assert-True "$($fixture.Id): ERROR line ($(Get-ErrorLine $run))" (Get-ErrorLine $run).StartsWith("ERROR: context_invalid: " + $expected, [System.StringComparison]::Ordinal)
+            Assert-Equal "$($fixture.Id): developer calls" 0 @(Get-DeveloperCalls $run).Count
+            Assert-Equal "$($fixture.Id): stages" "approval-check/succeeded scan/succeeded context/failed develop-generate/skipped proposal-parse/skipped" (Get-StageSummary $run.Manifest)
+            Assert-True "$($fixture.Id): no context.txt" (-not (Test-Path -LiteralPath (Join-Path $run.RunDir "inputs\context.txt")))
+            Assert-True "$($fixture.Id): no proposal folder" (-not (Test-Path -LiteralPath (Join-Path $run.RunDir "proposal")))
+            $places = New-Object 'System.Collections.Generic.List[object]'
+            $places.Add(@("console", ((@($run.Lines) + @($run.Host)) -join "`n")))
+            $places.Add(@("manifest", $run.ManifestText))
+            foreach ($directory in @($run.RunDir, (Join-Path $harnessRoot "logs"))) {
+                if (-not [System.IO.Directory]::Exists($directory)) { continue }
+                foreach ($file in @(Get-ChildItem -LiteralPath $directory -Recurse -Force -File)) { $places.Add(@($file.FullName, [System.IO.File]::ReadAllText($file.FullName))) }
+            }
+            foreach ($place in $places) {
+                $i = 0
+                foreach ($canary in @($fixture.Canaries)) { $i++; Assert-True "$($fixture.Id): canary $i found in $($place[0])" (-not ([string]$place[1]).Contains([string]$canary)) }
+            }
+        }
+        Assert-Equal "rest violations" 0 $script:restViolations
+    }
+
+    Test-Dev "AC-805 develop -Include: a look-alike file (prefixes without the full format) passes: exit 0, one developer call that sees it" {
+        $target = New-ApprovedTarget
+        $lookAlikeText = New-FakeSecretLookAlikeText
+        [System.IO.File]::WriteAllText((Join-Path $target "src\lookalike.js"), $lookAlikeText, $utf8NoBom)
+        $run = Invoke-Develop -Target $target -Extra @{ Include = "src/lookalike.js" }
+        Assert-Protocol $run 0
+        Assert-Equal "developer calls" 1 @(Get-DeveloperCalls $run).Count
+        Assert-True "the developer stage saw the look-alike text" ([System.IO.File]::ReadAllText($seenFile, $utf8NoBom).Contains($lookAlikeText.TrimEnd()))
     }
 
     Test-Dev "AC-505 develop: a model failure exits 2 with proposal-parse skipped (timeout, empty output from thinking_budget_exhausted, a throw, a missing answer)" {

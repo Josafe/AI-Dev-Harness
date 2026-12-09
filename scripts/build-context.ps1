@@ -63,6 +63,8 @@ $allowedSpecialNames = @(Get-HarnessFilePolicyAllowedSpecialNames)
 
 $excludedFilePatterns = @(Get-HarnessFilePolicySensitivePatterns)
 
+$secretFormats = @(Get-HarnessFilePolicySecretFormats)
+
 # 4. Validate requested files against the manifest
 $manifestPaths = @{}
 
@@ -186,6 +188,25 @@ foreach ($file in $selectedFiles) {
 
     if ($content.IndexOf([char]0) -ge 0) {
         throw "Binary content detected in selected file: $($file.relativePath)"
+    }
+
+    # Phase 8 FR-807 (D-806): the secret scan, before any model call and for local and
+    # remote steps alike, with no override. The earliest match of any format refuses the
+    # run; the message names the file, the line and the format id, never the matched
+    # text or the line (NFR-806).
+    $firstIndex = -1
+    $firstId = $null
+    foreach ($format in $secretFormats) {
+        $match = [regex]::Match($content, [string]$format.pattern)
+        if ($match.Success -and ($firstIndex -lt 0 -or $match.Index -lt $firstIndex)) {
+            $firstIndex = $match.Index
+            $firstId = [string]$format.id
+        }
+    }
+    if ($firstIndex -ge 0) {
+        $lineNumber = $content.Substring(0, $firstIndex).Split([char]10).Count
+        throw ("secret_detected: " + $file.relativePath + " line " + $lineNumber + " matches the secret format '" + $firstId +
+            "'; remove the secret from the file or leave the file out of -Include.")
     }
 
     [void]$contextBuilder.AppendLine(

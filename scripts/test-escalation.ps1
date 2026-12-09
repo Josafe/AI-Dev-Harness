@@ -1103,7 +1103,25 @@ try {
             Set-SuiteConfig $configText
             Set-SuitePriceTable -Models ($script:spendModels + ', { "match": "claude-cli-test-model", "input": 1, "output": 5 }')
             Clear-SuiteLedger
-            $target = Get-ApprovedTarget
+            # The egress fix (2026-12-08): a known fixture prompt, so that parts[] is asserted
+            # against literals. The three harness inputs of the copy hold literal texts for this
+            # case (restored below) and the target's spec is the fixture with LF line ends, so
+            # the literals do not depend on the checkout's line endings.
+            $fixtureInputs = [ordered]@{
+                "AGENTS.md"                  = "# Fixture project instructions`n"
+                ".ai\rules\agent-contract.md" = "# Fixture agent contract`n"
+                ".ai\agents\developer.md"    = "# Fixture developer role`n"
+            }
+            $savedInputs = @{}
+            foreach ($relative in @($fixtureInputs.Keys)) {
+                $inputPath = Join-Path $harnessRoot $relative
+                $savedInputs[$relative] = [System.IO.File]::ReadAllBytes($inputPath)
+                [System.IO.File]::WriteAllText($inputPath, $fixtureInputs[$relative], $utf8NoBom)
+            }
+            $savedSpecText = $script:specText
+            $script:specText = $savedSpecText.Replace("`r`n", "`n")
+            try { $target = New-ApprovedTarget }
+            finally { $script:specText = $savedSpecText }
             Write-SuiteOptIn -Target $target -Providers @("claude-plan")
             $global:EscalationHttp.Requests.Clear()
 
@@ -1123,7 +1141,10 @@ try {
             try {
                 $run = Invoke-SuiteCli -Command "develop" -Options ([ordered]@{ TargetPath = $target; Name = "demo"; Task = "Implement the slug helper."; RunId = (New-RunId "cli-d727") })
             }
-            finally { $global:EscalationCliHost = $null }
+            finally {
+                $global:EscalationCliHost = $null
+                foreach ($relative in @($savedInputs.Keys)) { [System.IO.File]::WriteAllBytes((Join-Path $harnessRoot $relative), $savedInputs[$relative]) }
+            }
             Assert-Equal "exit ($(Get-ProtocolErrorLine $run))" 0 $run.ExitCode
             Assert-Equal "one start of the fake host" 1 $state.Starts
             Assert-Equal "the resolved command" $cliExe ([string]$state.Spec.FilePath)
@@ -1145,6 +1166,20 @@ try {
             Assert-Equal "isolation.callFolder is the folder of the call" ([string]$state.Spec.WorkingDirectory) ([string]$egress[0].isolation.callFolder)
             Assert-True "the call folder is deleted" (-not [System.IO.Directory]::Exists([string]$egress[0].isolation.callFolder))
             Assert-Equal "notCovered" "managed-policy-instructions,cli-own-traffic" (@($egress[0].notCovered) -join ",")
+            # FR-714 parts[] of the fixture prompt: one entry per part name in the order sent
+            # (template once, its text merged), the real chars and the hash of the part text.
+            $expectedParts = @(
+                "template|511|284e02bbafb141c885e14609df533d488b390553aa2cd4432ff90803ce2f4de4",
+                "project-instructions|31|9e9e4468774f11b7d98aacf318eb8a607a121e06c0992a419e3336cebf299f24",
+                "agent-contract|25|1e8424561512d5abf6b03b7ed5cdcdb92c5ddeea646991a7589a455d6288602d",
+                "agent-role|25|96336cb7366ba5e969ec42607904ccc3b63dbf6c083b26a48621abaf80531a86",
+                "approved-specification|619|df738032caa3061b76f240bf69e45f16ad683894ce676f50e750eb0e485ed93a",
+                "task|26|2988697aa851c3cf12e587b06b26bc31ecbd66df8132428edc790514b72f8d0f"
+            )
+            Assert-Equal "egress parts (name|chars|sha256)" ($expectedParts -join ";") ((@($egress[0].parts) | ForEach-Object { "$($_.name)|$($_.chars)|$($_.sha256)" }) -join ";")
+            Assert-Equal "egress part keys" "name,chars,sha256" ((@(@($egress[0].parts)[0].PSObject.Properties) | ForEach-Object { $_.Name }) -join ",")
+            $manifestText = [System.IO.File]::ReadAllText((Join-Path $run.RunDir "manifest.json"))
+            foreach ($text in @($fixtureInputs.Values) + @("Implement the slug helper.")) { Assert-True "no content in the manifest: $($text.Trim())" (-not $manifestText.Contains($text.Trim())) }
             $check = Test-HarnessManifest -Manifest $run.Manifest
             Assert-True "the manifest validates against the schema ($(@($check.errors) -join ', '))" $check.valid
             Set-SuiteConfig (Get-SuiteConfigText)

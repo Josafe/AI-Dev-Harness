@@ -93,7 +93,8 @@
       "Edit(//**/.ai-harness/approvals/**)",
       "Edit(**/.ai-harness/changes/**)",
       "Edit(//**/.ai-harness/changes/**)",
-      "Edit(~/AppData/Roaming/ai-harness/remote-optin.json)"
+      "Edit(~/AppData/Roaming/ai-harness/remote-optin.json)",
+      "Read(~/AppData/Roaming/ai-harness/remote-optin.json)"
     ]
   },
   "hooks": {

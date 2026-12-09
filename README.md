@@ -224,7 +224,7 @@ Before each attempt the harness estimates the cost (input tokens x input price +
 
 ### The opt-in: data leaving the machine
 
-No remote step is made without the owner's opt-in file `%APPDATA%\ai-harness\remote-optin.json` (`[Environment]::GetFolderPath('ApplicationData')`), outside every repository. Only you write it, by hand, outside Claude Code; the harness only reads it. Claude Code may not read, write or name it: a `PreToolUse` hook refuses any shell command that names it, and a `deny` rule blocks editing it. A copy at the harness root, in `.ai\`, at the target root or in `<target>\.ai-harness\` is ignored with the warning `optin_copy_ignored`.
+No remote step is made without the owner's opt-in file `%APPDATA%\ai-harness\remote-optin.json` (`[Environment]::GetFolderPath('ApplicationData')`), outside every repository. Only you write it, by hand, outside Claude Code; the harness only reads it. Claude Code may not read, write or name it: a `PreToolUse` hook refuses any shell command that names it, and two `deny` rules block reading and editing it. A copy at the harness root, in `.ai\`, at the target root or in `<target>\.ai-harness\` is ignored with the warning `optin_copy_ignored`.
 
 ```json
 { "schemaVersion": 1, "targets": [ { "root": "C:\\work\\my-project", "providers": ["claude"], "parts": ["template", "project-instructions", "agent-contract", "agent-role", "task", "approved-specification", "repository-context"], "approvedBy": "owner", "approvedAtUtc": "2026-12-07T10:00:00Z", "expiresAtUtc": null } ] }
@@ -288,7 +288,7 @@ Each command rule exists for the Bash tool and for the PowerShell tool.
 |---|---|
 | allow (no prompt) | `status`, `list`, `stages`, `config`, `validate`, `doctor`, `doctor -Json` |
 | ask | `specify`, `review`, `revise`, `scan`, `context`, `architecture`, `plan`, `qa`, `code-review`, `develop`, `approve`, `proposal check`, `record`; `git push` |
-| deny | reading `.env*`, `*.pem`, `*.key`, `.credentials.json`, `*.p12`, `*.pfx`, `*.ppk`, `id_rsa*`, `id_ed25519*`, `credentials`, `credentials.*`, `secrets`, `secrets.*`, `.npmrc`, `.pypirc`, `.netrc` (as `**/` and `//**/`); editing `runs/`, `logs/`, `.ai-harness/approvals/` and `.ai-harness/changes/` (Claude's own file tools cannot write an approval or an application record) |
+| deny | reading `.env*`, `*.pem`, `*.key`, `.credentials.json`, `*.p12`, `*.pfx`, `*.ppk`, `id_rsa*`, `id_ed25519*`, `credentials`, `credentials.*`, `secrets`, `secrets.*`, `.npmrc`, `.pypirc`, `.netrc` (as `**/` and `//**/`); editing `runs/`, `logs/`, `.ai-harness/approvals/` and `.ai-harness/changes/` (Claude's own file tools cannot write an approval or an application record); reading and editing the opt-in file (`~/AppData/Roaming/ai-harness/...`: one `Read` and one `Edit` rule, Phase 8 FR-802) |
 
 The ask rules give a prompt only in permission mode `default`; in `auto` a classifier decides and no prompt appears. Workflow runs that need the prompts must use `default` (CLI: `--permission-mode default`; desktop app: the mode picker).
 

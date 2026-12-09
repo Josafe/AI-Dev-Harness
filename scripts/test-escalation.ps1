@@ -22,6 +22,10 @@
     Get-ProviderOptInPath, so that the suite never reads or writes the real
     %APPDATA%\ai-harness\remote-optin.json. The tracked file is not changed.
 
+    Phase 8 package A adds the AC-801 cases: static checks of the README items and of the
+    console lines of propose-change.ps1 and run-agent.ps1 (each with its mutations), and a
+    remote anthropic step of the real run-agent.ps1 through specify on the fake transport.
+
     -Only <text> runs only the cases whose name contains the text (mutation proofs).
 #>
 param([string]$Only = "")
@@ -1082,6 +1086,189 @@ try {
             Assert-True "frame end" (@($run.Lines) -ccontains "=== END PROVIDER ERROR ===")
             Assert-Equal "lines that name Ollama as the destination" "" ((@($run.Lines | Where-Object { $_ -cmatch 'Sending task to Ollama|OLLAMA ERROR' })) -join " | ")
             $global:EscalationHttp.Violations = 0
+        }
+
+        # Phase 8 package A (AC-801): run-agent.ps1 with a remote step. Called directly, the
+        # script has no step context and Invoke-AgentModel refuses the remote profile
+        # (egress_not_allowed, the AC-708 case above). Through the CLI it gets -ResultFile, so
+        # the spec-generate step of specify is a real run-agent.ps1 step on the fake transport.
+        Test-Escalation "AC-801 run-agent.ps1 through specify: a remote anthropic step prints the provider name, type and remote; no Ollama line, no remote URL, no key name or key" {
+            Set-SuiteConfig (Get-SuiteConfigText -SpecAgent '{ "profile": "cloud" }')
+            Set-SuitePriceTable
+            Clear-SuiteLedger
+            Reset-Mock @{ "(none)" = @{ Output = $reviewPass } }
+            $target = New-SuiteTarget
+            Write-SuiteOptIn -Target $target
+            $global:EscalationHttp.Requests.Clear()
+            $global:EscalationHttp.Violations = 0
+            $answer = [ordered]@{ id = "msg_1"; type = "message"; role = "assistant"; content = @([ordered]@{ type = "text"; text = $goodSpec }); stop_reason = "end_turn"; usage = [ordered]@{ input_tokens = 120; output_tokens = 40 } }
+            $global:EscalationHttp.Anthropic = ConvertTo-Json -InputObject $answer -Depth 6
+            $key = [Environment]::GetEnvironmentVariable($script:keyVariable)
+            try {
+                $run = Invoke-SuiteCli -Command "specify" -Options ([ordered]@{ TargetPath = $target; Name = "fresh"; Task = "Specify the slug helper."; Mode = "requirements"; RunId = (New-RunId "console-spec") }) -Scripts @{ validator = $script:mockValidator; reviewer = $script:mockAgent; reviser = $script:mockAgent }
+                Assert-Equal "exit ($(Get-ErrorLine $run))" 0 $run.ExitCode
+                Assert-Equal "fake violations" 0 $global:EscalationHttp.Violations
+                Assert-Equal "anthropic requests" 1 (Get-AnthropicRequests)
+                $steps = @(Get-Steps $run.Manifest "spec-generate")
+                Assert-Equal "the spec-generate step is the remote one" "1|cloud|claude-api|anthropic|remote|succeeded|True" ("$($steps.Count)|$($steps[0].profile)|$($steps[0].provider)|$($steps[0].providerType)|$($steps[0].location)|$($steps[0].outcome)|$($steps[0].egress)")
+                Assert-True "the sending line names claude-api (anthropic, remote)" (@($run.Lines) -ccontains "Sending task to claude-api (anthropic, remote)...")
+                Assert-Equal "lines that name Ollama" "" ((@($run.Lines | Where-Object { $_ -cmatch 'Ollama|OLLAMA' })) -join " | ")
+                Assert-Equal "lines with the remote endpoint" "" ((@($run.Lines | Where-Object { $_.Contains("https://") -or $_.Contains("api.anthropic.com") })) -join " | ")
+                Assert-Equal "lines with the key variable's name" "" ((@($run.Lines | Where-Object { $_.Contains($script:keyVariable) -or $_.Contains("apiKeyEnv") })) -join " | ")
+                Assert-Equal "lines with the key" "" ((@($run.Lines | Where-Object { $_.Contains($key) })) -join " | ")
+                # What the code does today, recorded and not changed (package A report, open
+                # point): run-agent.ps1 still prints its legacy "Server:" line, the local Ollama
+                # URL of the registry, for every step. It is the only URL in the output.
+                Assert-Equal "the only line with a URL is the legacy Server line" "Server: $fakeUrl" ((@($run.Lines | Where-Object { $_ -cmatch '[a-z]+://' })) -join " | ")
+            }
+            finally {
+                $global:EscalationHttp.Anthropic = $null
+                $global:EscalationHttp.Violations = 0
+                Set-SuiteConfig (Get-SuiteConfigText)
+            }
+        }
+
+        # Phase 8 package A (AC-801): static checks of the README items of FR-801 item 1.
+        # Expected values are literal; a text is passed in, so the mutations below use the
+        # same function.
+        function Get-Ac801ReadmeFindings {
+            param([string]$Text)
+            $found = New-Object 'System.Collections.Generic.List[string]'
+            $lines = @($Text -split "\r?\n")
+            # The lines of the section that starts with the heading line $Heading, up to the next
+            # heading of the same or a higher level.
+            $section = {
+                param([string]$Heading)
+                $level = ($Heading -split ' ')[0].Length
+                $start = [array]::IndexOf($lines, $Heading)
+                if ($start -lt 0) { return $null }
+                $out = New-Object 'System.Collections.Generic.List[string]'
+                for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+                    if ($lines[$i] -match '^(#+) ' -and $Matches[1].Length -le $level) { break }
+                    $out.Add($lines[$i])
+                }
+                return @($out.ToArray())
+            }
+            $commands = & $section "### Commands"
+            if ($null -eq $commands) { $found.Add("README has no section '### Commands'") }
+            else {
+                foreach ($command in @("specify", "revise", "develop")) {
+                    $rows = @($commands | Where-Object { $_.StartsWith("| ``$command`` |", [System.StringComparison]::Ordinal) })
+                    if ($rows.Count -ne 1) { $found.Add("Commands table: $($rows.Count) rows for $command") }
+                    elseif (-not $rows[0].Contains("-NoEscalation")) { $found.Add("Commands table: the $command row lacks -NoEscalation") }
+                }
+                $switches = @($lines | Where-Object { $_ -cmatch '^An option is ' -and $_.Contains(" are switches.") })
+                if ($switches.Count -ne 1 -or -not $switches[0].Contains("``-NoEscalation``")) { $found.Add("the switch sentence lacks -NoEscalation") }
+            }
+            $exits = & $section "### Exit codes, categories and output lines"
+            if ($null -eq $exits) { $found.Add("README has no section '### Exit codes, categories and output lines'") }
+            else {
+                $list = @($exits | Where-Object { $_.StartsWith("``manifest.exitCode`` equals the process exit code. A failure has one category", [System.StringComparison]::Ordinal) })
+                if ($list.Count -ne 1) { $found.Add("the category list paragraph was found $($list.Count) times") }
+                else {
+                    foreach ($category in @("auth_failed", "rate_limited", "provider_spend_limit", "provider_refused", "provider_error", "provider_unavailable", "provider_unreachable", "credential_missing", "egress_not_allowed", "spend_limit_exceeded")) {
+                        if (-not $list[0].Contains("``$category``")) { $found.Add("the category list lacks $category") }
+                    }
+                    if (-not $list[0].Contains("Phase 7 adds ten")) { $found.Add("the category list lacks 'Phase 7 adds ten'") }
+                }
+            }
+            $usage = & $section "## Usage report"
+            if ($null -eq $usage) { $found.Add("README has no section '## Usage report'") }
+            else {
+                $remote = @($usage | Where-Object { $_.StartsWith("**Remote via harness (Phase 7).**", [System.StringComparison]::Ordinal) })
+                if ($remote.Count -ne 1) { $found.Add("Usage report: the paragraph 'Remote via harness (Phase 7)' was found $($remote.Count) times") }
+                elseif (-not ($remote[0].Contains("``location`` ``remote``") -and $remote[0].Contains("remote via harness"))) { $found.Add("Usage report: the remote paragraph does not name location remote and the source 'remote via harness'") }
+            }
+            return @($found.ToArray())
+        }
+
+        Test-Escalation "AC-801 static: the README has -NoEscalation in the Commands table, the ten Phase 7 categories, the remote source in Usage report; five mutations are found" {
+            $readme = [System.IO.File]::ReadAllText((Join-Path $root "README.md"))
+            Assert-Equal "README findings" "" ((Get-Ac801ReadmeFindings $readme) -join " | ")
+            $mutations = [ordered]@{
+                "develop row without -NoEscalation" = { param($t) $t.Replace("``-Include -Model -Profile -RunId -NoEscalation``", "``-Include -Model -Profile -RunId``") }
+                "switch sentence without it"        = { param($t) $t.Replace("and ``-NoEscalation`` are switches", "are switches") }
+                "a category dropped"                = { param($t) $t.Replace("``provider_unreachable`` (the", "(the") }
+                "remote paragraph renamed"          = { param($t) $t.Replace("**Remote via harness (Phase 7).**", "**Remote (Phase 7).**") }
+                "Usage report heading renamed"      = { param($t) $t.Replace("## Usage report", "## Usage") }
+            }
+            foreach ($name in $mutations.Keys) {
+                $mutant = & $mutations[$name] $readme
+                Assert-True "mutation '$name' changes the text" ($mutant -cne $readme)
+                Assert-True "mutation '$name' is found" (@(Get-Ac801ReadmeFindings $mutant).Count -gt 0)
+            }
+        }
+
+        # Phase 8 package A (AC-801): neither legacy script prints a fixed "Ollama" line for a
+        # step whose provider is not of type ollama. Parsed, not grepped, so comments do not
+        # count: no string holds a fixed sending or error-frame line; the three console lines
+        # come from Get-AgentStepConsoleLines -Step $agentStep; and every Write-Host or throw
+        # that names Ollama lies in the block "if (-not $availability.available)", whose only
+        # failing value comes from Test-OllamaModel inside "if ($agentStep.Implicit)".
+        function Get-Ac801ConsoleFindings {
+            param([string]$Name, [string]$Text)
+            $found = New-Object 'System.Collections.Generic.List[string]'
+            $tokens = $null; $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors)
+            if (@($errors).Count -gt 0) { $found.Add("$Name does not parse"); return @($found.ToArray()) }
+            # True when $Node lies in the body of an if clause whose condition text is $Condition.
+            $inClause = {
+                param($Node, [string]$Condition)
+                for ($p = $Node.Parent; $null -ne $p; $p = $p.Parent) {
+                    if ($p -is [System.Management.Automation.Language.IfStatementAst]) {
+                        foreach ($clause in $p.Clauses) {
+                            if ($clause.Item1.Extent.Text -ceq $Condition -and $Node.Extent.StartOffset -ge $clause.Item2.Extent.StartOffset -and $Node.Extent.EndOffset -le $clause.Item2.Extent.EndOffset) { return $true }
+                        }
+                    }
+                }
+                return $false
+            }
+            $strings = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true)
+            foreach ($s in $strings) {
+                if ([string]$s.Value -cmatch 'Sending task to Ollama|OLLAMA ERROR') { $found.Add("$Name line $($s.Extent.StartLineNumber): a fixed Ollama console line") }
+            }
+            $assign = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$consoleLines' }, $true))
+            if ($assign.Count -ne 1 -or $assign[0].Right.Extent.Text -cne 'Get-AgentStepConsoleLines -Step $agentStep') { $found.Add("$Name does not take its console lines from Get-AgentStepConsoleLines -Step `$agentStep once") }
+            $writes = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Write-Host' }, $true))
+            foreach ($line in @('Sending', 'ErrorStart', 'ErrorEnd')) {
+                $count = @($writes | Where-Object { $_.CommandElements.Count -ge 2 -and $_.CommandElements[1].Extent.Text -ceq "`$consoleLines.$line" }).Count
+                if ($count -ne 1) { $found.Add("$Name prints `$consoleLines.$line $count times") }
+            }
+            $throws = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ThrowStatementAst] }, $true))
+            foreach ($node in @($writes) + @($throws)) {
+                if ($node.Extent.Text -cmatch 'Ollama|OLLAMA' -and -not (& $inClause $node '-not $availability.available')) { $found.Add("$Name line $($node.Extent.StartLineNumber): names Ollama outside the failed availability check") }
+            }
+            $availability = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$availability' }, $true))
+            $check = @($availability | Where-Object { $_.Right.Extent.Text -cmatch '^Test-OllamaModel\b' })
+            $default = @($availability | Where-Object { $_.Right.Extent.Text -ceq '[pscustomobject]@{ available = $true }' })
+            if ($availability.Count -ne 2 -or $check.Count -ne 1 -or $default.Count -ne 1) { $found.Add("$Name assigns `$availability otherwise than the default (available) and one Test-OllamaModel call") }
+            elseif (-not (& $inClause $check[0] '$agentStep.Implicit')) { $found.Add("$Name calls Test-OllamaModel outside 'if (`$agentStep.Implicit)'") }
+            return @($found.ToArray())
+        }
+
+        Test-Escalation "AC-801 static: propose-change.ps1 and run-agent.ps1 print no fixed Ollama line for a non-ollama step; four mutations are found" {
+            foreach ($scriptName in @("propose-change.ps1", "run-agent.ps1")) {
+                $text = [System.IO.File]::ReadAllText((Join-Path $root "scripts\$scriptName"))
+                Assert-Equal "$scriptName findings" "" ((Get-Ac801ConsoleFindings $scriptName $text) -join " | ")
+                $sending = 'Write-Host $consoleLines.Sending -ForegroundColor Yellow'
+                Assert-True "$scriptName has the sending line once" (([regex]::Matches($text, [regex]::Escape($sending))).Count -eq 1)
+                $mutations = [ordered]@{
+                    "a fixed sending line"             = $text.Replace($sending, 'Write-Host "Sending task to Ollama..." -ForegroundColor Yellow')
+                    "an Ollama line outside the check" = $text.Replace($sending, ($sending + "`r`nWrite-Host ""Ollama answered."""))
+                    "the check for every provider"     = $text.Replace('if ($agentStep.Implicit) {', 'if ($true) {')
+                    "a second sending line"            = $text.Replace($sending, ($sending + "`r`n" + $sending))
+                }
+                foreach ($name in $mutations.Keys) {
+                    Assert-True "$scriptName mutation '$name' changes the text" ($mutations[$name] -cne $text)
+                    Assert-True "$scriptName mutation '$name' is found" (@(Get-Ac801ConsoleFindings $scriptName $mutations[$name]).Count -gt 0)
+                }
+            }
+            # The three non-ollama provider types: the lines name the provider, type and location.
+            foreach ($type in @(@("anthropic", "remote"), @("openai-compatible", "remote"), @("claude-cli", "remote"))) {
+                $step = [pscustomobject]@{ Implicit = $false; Provider = [pscustomobject]@{ name = "p-x"; type = $type[0]; location = $type[1] } }
+                $consoleLines = Get-AgentStepConsoleLines -Step $step
+                Assert-Equal "$($type[0]) lines" "Sending task to p-x ($($type[0]), $($type[1]))...|=== PROVIDER ERROR ===|=== END PROVIDER ERROR ===" ("$($consoleLines.Sending)|$($consoleLines.ErrorStart)|$($consoleLines.ErrorEnd)")
+            }
         }
 
         Test-Escalation "AC-712 stages -Json shows chain per agent stage; config -Json and text show providers, chains and spend without a credential value" {

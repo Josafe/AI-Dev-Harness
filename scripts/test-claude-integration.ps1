@@ -358,6 +358,7 @@ $expectedDeny += "Edit(//**/.ai-harness/approvals/**)"
 $expectedDeny += "Edit(**/.ai-harness/changes/**)"       # FR-610: the application record is written only by record
 $expectedDeny += "Edit(//**/.ai-harness/changes/**)"
 $expectedDeny += "Edit(~/AppData/Roaming/ai-harness/remote-optin.json)"   # Phase 7 FR-717 (D-705): the opt-in is the owner's
+$expectedDeny += "Read(~/AppData/Roaming/ai-harness/remote-optin.json)"   # Phase 8 FR-802 item 1: the Read tool may not read it either
 
 # FR-610, D-601: the one PreToolUse hook. A literal table, not read from settings.json.
 # Phase 7 FR-717 (D-705): the same hook also starts for a command that names the opt-in file;
@@ -432,9 +433,11 @@ $readSamples = @(
     ".env", "config/.env.local", "a/b/server.pem", "x.key", ".env.production", "k.pem", "k.key", ".credentials.json",
     "k.p12", "k.pfx", "k.ppk", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "credentials", "credentials.json",
     "secrets", "secrets.yml", ".npmrc", ".pypirc", ".netrc", "deep/dir/.netrc", "a\b\.env",
-    "D:\other\target\.env", "C:/Users/x/.ssh/id_rsa", "/home/x/proj/secrets.json"
+    "D:\other\target\.env", "C:/Users/x/.ssh/id_rsa", "/home/x/proj/secrets.json",
+    "~/AppData/Roaming/ai-harness/remote-optin.json"   # Phase 8 FR-802 item 1
 )
-$readNotDenied = @("README.md", "scripts/harness.ps1", "src/environment.ts", "docs/keyboard.txt", "docs/credentials-guide.md", "specs/secrets-policy.md")
+$readNotDenied = @("README.md", "scripts/harness.ps1", "src/environment.ts", "docs/keyboard.txt", "docs/credentials-guide.md", "specs/secrets-policy.md",
+    "~/AppData/Roaming/ai-harness/other.json")
 $editSamples = @(
     @{ Path = "runs/x/manifest.json"; Want = "deny" },
     @{ Path = "logs/model-calls.jsonl"; Want = "deny" },
@@ -1104,7 +1107,7 @@ Test-Case "AC-405 the structure: only FR-404 keys, allow, ask and deny equal the
     Assert-NoFindings "structure" (Get-SettingsFindings $settings)
     Assert-Equal "allow count" 20 @($settings.permissions.allow).Count
     Assert-Equal "ask count" 30 @($settings.permissions.ask).Count
-    Assert-Equal "deny count" 39 @($settings.permissions.deny).Count
+    Assert-Equal "deny count" 40 @($settings.permissions.deny).Count
 }
 
 Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 'specify *' fails it too (both tools)" {
@@ -1172,6 +1175,19 @@ Test-Case "AC-611 mutations: an allow for 'record *' or 'proposal check *', a mi
     $m.permissions.deny = @($m.permissions.deny | Where-Object { $_ -cne "Edit(**/.ai-harness/changes/**)" -and $_ -cne "Edit(//**/.ai-harness/changes/**)" })
     Assert-HasFindings "changes deny removed, table" (Get-DecisionFindings $m)
     Assert-HasFindings "changes deny removed, structure" (Get-SettingsFindings $m)
+}
+
+Test-Case "AC-802 the opt-in file has a Read deny rule with the Edit rule's path form; removing it fails the table and the structure" {
+    Assert-True "settings.json was parsed" ($null -ne $settings)
+    $deny = @($settings.permissions.deny | ForEach-Object { [string]$_ })
+    $editRule = @($deny | Where-Object { $_ -cmatch '^Edit\(~/AppData/Roaming/ai-harness/[^)]+\)$' })
+    Assert-Equal "Edit rules on the opt-in folder" 1 $editRule.Count
+    $readRule = "Read(" + $editRule[0].Substring(5)
+    Assert-True "deny holds the Read twin of $($editRule[0].Substring(0, 5))... (FR-802 item 1)" ($deny -ccontains $readRule)
+    $m = New-SettingsClone
+    $m.permissions.deny = @($m.permissions.deny | Where-Object { [string]$_ -cne $readRule })
+    Assert-HasFindings "Read rule removed, table" (Get-DecisionFindings $m)
+    Assert-HasFindings "Read rule removed, structure" (Get-SettingsFindings $m)
 }
 
 Test-Case "D-601 mutations of the hooks entry: no hooks, matcher Bash alone, a handler without if, another command, a second event each fail" {

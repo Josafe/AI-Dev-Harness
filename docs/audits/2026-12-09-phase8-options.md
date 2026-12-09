@@ -1,5 +1,7 @@
 # Phase 8 options: pilot readiness (summary for the owner)
 
+**Update 2026-12-09:** the owner took every decision as recommended ("Sí, totes"); OQ-801 to OQ-814 are decisions D-801 to D-814 in Revision 1 of the spec (`specs/harness-phase-8-pilot-readiness.md`). The tables below are the options as offered, kept for the record.
+
 Date: 2026-12-09. Spec: `specs/harness-phase-8-pilot-readiness.md`, Revision 0 (commit `74f8eef`), drafted from master `cea7e69`. `[CHECKED: harness.ps1 validate -SpecFile specs/harness-phase-8-pilot-readiness.md -> exit 0]` (section names and `Source:` values only, not content). Everything else here is `[CLAUDE REVIEW]`: a proposal, not a decision.
 
 ## What Phase 8 is for

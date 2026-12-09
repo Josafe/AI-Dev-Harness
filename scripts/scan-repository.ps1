@@ -61,37 +61,12 @@ if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
     throw "Output directory does not exist: $outputDirectory"
 }
 
-# 2. Exclusion policies
-$excludedDirectories = @(
-    ".git",
-    "node_modules",
-    "vendor",
-    "dist",
-    "build",
-    "coverage",
-    ".next",
-    ".nuxt",
-    ".output",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "bin",
-    "obj",
-    "logs",
-    ".aws",
-    ".ssh",
-    ".kube",
-    ".azure"
-)
+# 2. Exclusion policies: the shared file policy (Phase 8 FR-804), lib\file-policy.ps1.
+. (Join-Path $PSScriptRoot 'lib\file-policy.ps1')
 
-$excludedFilePatterns = @(
-    '(?i)^\.env(?:$|\.)',
-    '(?i).*\.(?:pem|key|p12|pfx|ppk)$',
-    '(?i)^(?:id_rsa|id_ed25519)(?:\.|$)',
-    '(?i).*\.(?:bak|backup|tmp|swp)$',
-    '(?i)^(?:credentials|secrets)(?:\..*)?$',
-    '(?i)^\.(?:npmrc|pypirc|netrc)$'
-)
+$excludedDirectories = @(Get-HarnessFilePolicyExcludedDirectories)
+
+$excludedFilePatterns = @(Get-HarnessFilePolicySensitivePatterns)
 
 # 3. Traverse repository without following reparse points
 $directoryStack = New-Object 'System.Collections.Generic.Stack[string]'

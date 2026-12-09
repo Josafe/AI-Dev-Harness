@@ -46,6 +46,7 @@
 . (Join-Path $PSScriptRoot 'agent-exec.ps1')
 . (Join-Path $PSScriptRoot 'manifest.ps1')
 . (Join-Path $PSScriptRoot 'workflow.ps1')
+. (Join-Path $PSScriptRoot 'file-policy.ps1')
 . (Join-Path $PSScriptRoot 'proposal.ps1')
 . (Join-Path $PSScriptRoot 'application.ps1')
 . (Join-Path $PSScriptRoot 'providers.ps1')

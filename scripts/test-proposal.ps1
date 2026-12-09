@@ -17,6 +17,7 @@ param()
 
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "lib\file-policy.ps1")
 . (Join-Path $PSScriptRoot "lib\proposal.ps1")
 
 $fixtureDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\tests\fixtures\proposals"))
@@ -792,33 +793,85 @@ Test-Case "static scan of lib\proposal.ps1 finds no NFR-503 construct" {
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== FR-502 rule 3 lists equal the scan and context builder lists ===" -ForegroundColor Cyan
+Write-Host "=== FR-804 / AC-803 no file policy list is left in the three scripts ===" -ForegroundColor Cyan
 # ---------------------------------------------------------------------------
 
-function Get-AssignedArray {
-    param([string]$Path, [string]$Variable)
-    $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
-    $assignment = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-            $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -eq $Variable }, $true)
-    if ($null -eq $assignment) { throw ("no assignment of $" + $Variable + " in " + $Path) }
-    return @($assignment.Right.Expression.SafeGetValue())
+# Phase 8 FR-804 item 2 replaced the list-equality check of Phase 5: the lists live only in
+# lib\file-policy.ps1. A string constant of scan-repository.ps1, build-context.ps1 or
+# lib\proposal.ps1 that is an element of an array literal ('a', 'b' or @('a')) and equals
+# an entry of any policy list, in any case, is a copy; each file must take the lists from
+# the policy functions. A single constant outside an array (the '.txt' suffix of the
+# proposal content files) is not a list. Comments are not code.
+function Test-FilePolicyArrayElement {
+    param($Node)
+    $parent = $Node.Parent
+    if ($parent -is [System.Management.Automation.Language.ArrayLiteralAst]) { return $true }
+    if ($parent -is [System.Management.Automation.Language.CommandExpressionAst]) { $parent = $parent.Parent }
+    if ($parent -is [System.Management.Automation.Language.PipelineAst]) { $parent = $parent.Parent }
+    return ($parent -is [System.Management.Automation.Language.StatementBlockAst] -and
+        $parent.Parent -is [System.Management.Automation.Language.ArrayExpressionAst])
 }
 
-Test-Case "lists equal build-context.ps1 and scan-repository.ps1" {
-    $build = Join-Path $PSScriptRoot "build-context.ps1"
-    $scan = Join-Path $PSScriptRoot "scan-repository.ps1"
-    $pairs = @(
-        @{ Name = "allowedExtensions"; File = $build; Mine = $script:HarnessProposalAllowedExtensions },
-        @{ Name = "allowedSpecialNames"; File = $build; Mine = $script:HarnessProposalAllowedSpecialNames },
-        @{ Name = "excludedFilePatterns"; File = $build; Mine = $script:HarnessProposalSensitivePatterns },
-        @{ Name = "excludedDirectories"; File = $scan; Mine = $script:HarnessProposalExcludedDirectories }
-    )
-    foreach ($pair in $pairs) {
-        $theirs = (@(Get-AssignedArray -Path $pair.File -Variable $pair.Name) | Sort-Object) -join '|'
-        $mine = (@($pair.Mine) | Sort-Object) -join '|'
-        Assert-Equal $mine $theirs $pair.Name
+function Get-FilePolicyListLiteralHits {
+    param([string]$Path)
+    $entries = @(Get-HarnessFilePolicyExcludedDirectories) + @(Get-HarnessFilePolicySensitivePatterns) +
+        @(Get-HarnessFilePolicyAllowedExtensions) + @(Get-HarnessFilePolicyAllowedSpecialNames) +
+        @(Get-HarnessFilePolicyProtectedFirstSegments) + @(Get-HarnessFilePolicyProtectedNames)
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    if (@($errors).Count -gt 0) { throw ("parse errors in " + $Path) }
+    $hits = [System.Collections.Generic.List[string]]::new()
+    $strings = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+            $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true)
+    foreach ($node in $strings) {
+        if (-not (Test-FilePolicyArrayElement -Node $node)) { continue }
+        $value = [string]$node.Value
+        foreach ($entry in $entries) {
+            if ([string]::Equals($value, [string]$entry, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $hits.Add("'" + $value + "' at line " + $node.Extent.StartLineNumber)
+            }
+        }
     }
+    return @($hits)
+}
+
+Test-Case "AC-803 static: no list literal of the file policy in scan-repository.ps1, build-context.ps1 or lib\proposal.ps1; each takes the lists from lib\file-policy.ps1" {
+    $expected = @(
+        @{ File = (Join-Path $PSScriptRoot "scan-repository.ps1"); Calls = @("Get-HarnessFilePolicyExcludedDirectories", "Get-HarnessFilePolicySensitivePatterns"); DotSource = $true },
+        @{ File = (Join-Path $PSScriptRoot "build-context.ps1"); Calls = @("Get-HarnessFilePolicyAllowedExtensions", "Get-HarnessFilePolicyAllowedSpecialNames", "Get-HarnessFilePolicySensitivePatterns"); DotSource = $true },
+        @{ File = (Join-Path $PSScriptRoot "lib\proposal.ps1"); Calls = @("Get-HarnessFilePolicyExcludedDirectories", "Get-HarnessFilePolicySensitivePatterns", "Get-HarnessFilePolicyAllowedExtensions",
+                "Get-HarnessFilePolicyAllowedSpecialNames", "Get-HarnessFilePolicyProtectedFirstSegments", "Get-HarnessFilePolicyProtectedNames"); DotSource = $false }
+    )
+    foreach ($item in $expected) {
+        $hits = @(Get-FilePolicyListLiteralHits -Path $item.File)
+        Assert-True ($hits.Count -eq 0) ([System.IO.Path]::GetFileName($item.File) + " holds a policy list literal: " + ($hits -join "; "))
+        $tokens = $null; $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($item.File, [ref]$tokens, [ref]$errors)
+        $names = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { [string]$_.GetCommandName() })
+        foreach ($call in $item.Calls) {
+            Assert-True ($names -contains $call) ([System.IO.Path]::GetFileName($item.File) + " does not call " + $call)
+        }
+        $text = [System.IO.File]::ReadAllText($item.File)
+        Assert-Equal ($text.Contains("'lib\file-policy.ps1'")) $item.DotSource ([System.IO.Path]::GetFileName($item.File) + " dot-sources lib\file-policy.ps1")
+    }
+    $cli = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "lib\cli.ps1"))
+    $policyAt = $cli.IndexOf(". (Join-Path `$PSScriptRoot 'file-policy.ps1')")
+    $proposalAt = $cli.IndexOf(". (Join-Path `$PSScriptRoot 'proposal.ps1')")
+    Assert-True ($policyAt -ge 0 -and $proposalAt -gt $policyAt) "lib\cli.ps1 dot-sources file-policy.ps1 before proposal.ps1"
+}
+
+Test-Case "AC-803 static: the check finds a list literal when one is present (self-test on a temp copy)" {
+    $probe = Join-Path ([System.IO.Path]::GetTempPath()) ("fp-probe-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".ps1")
+    try {
+        $probeText = "`$allowedSpecialNames = @(`"Dockerfile`")`r`n" +
+            "`$excludedDirectories = `".git`", `"NODE_MODULES`"`r`n" +
+            "`$name = 'x' + '.txt'`r`n" +
+            "# `".md`", `".txt`" in a comment is not a copy`r`n"
+        [System.IO.File]::WriteAllText($probe, $probeText, $utf8)
+        $hits = @(Get-FilePolicyListLiteralHits -Path $probe)
+        Assert-Equal ($hits -join "; ") "'Dockerfile' at line 1; '.git' at line 2; 'NODE_MODULES' at line 2" "hits in the probe"
+    }
+    finally { if ([System.IO.File]::Exists($probe)) { [System.IO.File]::Delete($probe) } }
 }
 
 # ---------------------------------------------------------------------------

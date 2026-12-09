@@ -370,6 +370,9 @@ try {
     [void][System.IO.Directory]::CreateDirectory((Join-Path $fakeHarness "runs\r1"))
     Write-Bytes (Join-Path $fakeHarness "runs\r1\manifest.json") "{}"
     Copy-Item -LiteralPath $scanScript -Destination (Join-Path $fakeHarness "scripts\scan-repository.ps1")
+    # Phase 8 FR-804: the scanner takes its lists from lib\file-policy.ps1 beside it.
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $fakeHarness "scripts\lib"))
+    Copy-Item -LiteralPath (Join-Path $scriptsDirectory "lib\file-policy.ps1") -Destination (Join-Path $fakeHarness "scripts\lib\file-policy.ps1")
     $fakeScanner = Join-Path $fakeHarness "scripts\scan-repository.ps1"
 
     function Invoke-FakeScan {
@@ -414,6 +417,8 @@ try {
         $innerHarness = Join-Path $container "inner-harness-with-a-long-name"
         [void][System.IO.Directory]::CreateDirectory((Join-Path $innerHarness "scripts"))
         Copy-Item -LiteralPath $scanScript -Destination (Join-Path $innerHarness "scripts\scan-repository.ps1")
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $innerHarness "scripts\lib"))
+        Copy-Item -LiteralPath (Join-Path $scriptsDirectory "lib\file-policy.ps1") -Destination (Join-Path $innerHarness "scripts\lib\file-policy.ps1")
         $innerScanner = Join-Path $innerHarness "scripts\scan-repository.ps1"
         $shortInner = Get-ShortPathOrNull $innerHarness
         $shortContainer = Get-ShortPathOrNull $container

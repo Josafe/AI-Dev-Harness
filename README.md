@@ -64,15 +64,15 @@ The `developer` agent (`.ai/agents/developer.md`) returns an implementation prop
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\harness.ps1 <command> [options]
 ```
 
-An option is `-Name value` (the next element, whatever it starts with). `-Json`, `-Overwrite` and `-LoadCheck` are switches. Option names are case-insensitive and must be complete. An unknown command or option, an option of another command, a missing value or required option, a duplicate or a leftover word exits 2 with the first output line `ERROR: invalid_arguments: <text>`; no run directory and no manifest are created.
+An option is `-Name value` (the next element, whatever it starts with). `-Json`, `-Overwrite`, `-LoadCheck`, `-NotVerified` and `-NoEscalation` are switches. Option names are case-insensitive and must be complete. An unknown command or option, an option of another command, a missing value or required option, a duplicate or a leftover word exits 2 with the first output line `ERROR: invalid_arguments: <text>`; no run directory and no manifest are created.
 
 ### Commands
 
 | Command | Required | Optional | What it does |
 |---|---|---|---|
-| `specify` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Mode -Include -Model -Profile -RunId -Overwrite -LoadCheck` | The `specify.ps1` workflow: spec, validation, review, up to three revisions. |
+| `specify` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Mode -Include -Model -Profile -RunId -Overwrite -LoadCheck -NoEscalation` | The `specify.ps1` workflow: spec, validation, review, up to three revisions. |
 | `review` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Revision -Mode -Model -Profile -RunId -Overwrite` | One review of `<Name>.md` (`-Revision 0`) or `<Name>.revised-vN.md`. |
-| `revise` | `-TargetPath -Name -Revision`, one of `-Task` / `-TaskFile` | `-Mode -Model -Profile -RunId -Overwrite` | One revision (N at least 1) from revision N-1 and its review, then validation. |
+| `revise` | `-TargetPath -Name -Revision`, one of `-Task` / `-TaskFile` | `-Mode -Model -Profile -RunId -Overwrite -NoEscalation` | One revision (N at least 1) from revision N-1 and its review, then validation. |
 | `scan` | `-TargetPath` | `-RunId` | Scans the target into `runs\<id>\inputs\scan.json`. |
 | `context` | `-TargetPath -Include` | `-RunId` | Scan plus `build-context.ps1` into `runs\<id>\inputs\context.txt`. |
 | `validate` | `-SpecFile` | `-Mode` | Runs `validate-spec.ps1`; no run is created. |
@@ -82,7 +82,7 @@ An option is `-Name value` (the next element, whatever it starts with). `-Json`,
 | `config` | none | `-Agent -Model -Profile -Json` | Prints the resolved model settings of every agent file; sends no request. |
 | `doctor` | none | `-Json -LoadCheck` | Checks the registry, the Ollama server and the installed models; prints free VRAM and `ollama ps` when available. |
 | `approve` | `-TargetPath -Name -Revision -ApprovedBy` | `-Mode -RunId -Overwrite` | Records the human approval of one revision of a spec: `<target>\.ai-harness\approvals\<Name>.approval.json`. |
-| `develop` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Include -Model -Profile -RunId` | Asks the `developer` agent for a proposal for the approved spec; writes it under `runs\<id>\proposal\` only. See "Developer proposals". |
+| `develop` | `-TargetPath -Name`, one of `-Task` / `-TaskFile` | `-Include -Model -Profile -RunId -NoEscalation` | Asks the `developer` agent for a proposal for the approved spec; writes it under `runs\<id>\proposal\` only. See "Developer proposals". |
 | `proposal check` | `-TargetPath -RunId` (the `develop` run) | `-Verify` or `-RestoredFrom` | Before an application: checks that the target files are still the ones the proposal was made for, stores the approved verification lines and backs the files up under `runs\<id>\backup\<n>\`. With `-RestoredFrom <n>`: confirms a rollback. See "Applying a proposal". |
 | `record` | `-TargetPath -RunId -Applied -ApprovedBy`, and a command with `-ExitCode` (`-Command` or `-CommandFile`) or `-NotVerified` | `-WorkingDirectory -Executor` | After an application: writes `<target>\.ai-harness\changes\<RunId>.json` and the `verification[]` entries of the manifest. It stores what Claude reports and runs nothing. |
 | `architecture`, `plan`, `qa`, `code-review` | none | `-TargetPath -RunId` | Unsupported: no local agent implements them (exit 4). |
@@ -106,7 +106,7 @@ Value rules:
 | 4 | Unsupported stage. |
 | 5 | Spend limit reached (`spend_limit_exceeded`, Phase 7; see "Providers and escalation"). |
 
-`manifest.exitCode` equals the process exit code. A failure has one category in `error.category`: `invalid_arguments`, `registry_invalid`, `agent_not_found`, `ollama_unreachable`, `model_not_installed`, `model_load_failed`, `context_budget_exceeded`, `context_invalid`, `timeout`, `http_error`, `empty_output`, `invalid_output_format`, `validation_failed`, `review_failed`, `max_revisions_reached`, `needs_human_input`, `unsupported_stage`, `artifact_exists`, `artifact_in_use`, `stage_failed` or `internal_error`.
+`manifest.exitCode` equals the process exit code. A failure has one category in `error.category`: `invalid_arguments`, `registry_invalid`, `agent_not_found`, `ollama_unreachable`, `model_not_installed`, `model_load_failed`, `context_budget_exceeded`, `context_invalid`, `timeout`, `http_error`, `empty_output`, `invalid_output_format`, `validation_failed`, `review_failed`, `max_revisions_reached`, `needs_human_input`, `unsupported_stage`, `artifact_exists`, `artifact_in_use`, `stage_failed` or `internal_error`. Phase 7 adds ten, from a remote or non-Ollama step (see "Providers and escalation"): `auth_failed`, `rate_limited`, `provider_spend_limit`, `provider_refused`, `provider_error`, `provider_unavailable`, `provider_unreachable` (the `ollama_unreachable` of a provider that is not `ollama`), `credential_missing`, `egress_not_allowed` and `spend_limit_exceeded` (exit code 5).
 
 A command that makes a run (`specify`, `review`, `revise`, `scan`, `context`, `approve`, `develop` and the four unsupported commands) prints:
 
@@ -248,6 +248,8 @@ Each remote step that was sent adds one entry to the manifest's `egress[]`: stag
 
 **What this does not switch off.** Managed settings, a managed `CLAUDE.md` and managed hooks, which no command-line setting can exclude; user-level settings other than the three keys of the literal (for example a user `env` block or permission rules, which have nothing to act on without tools); user instruction files not named `CLAUDE.md` or `CLAUDE.local.md`, if any load; and the CLI's own essential traffic (its login). Replacing the system prompt also drops Claude Code's own safety instructions; with no tools and one turn this changes nothing the harness relies on. The egress record lists the managed sources and the CLI traffic as `notCovered`.
 
+**From the Claude desktop app (MSIX).** The desktop app is an MSIX package, and Windows redirects what a packaged process writes under `%LOCALAPPDATA%` to `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Local\...` (observed on 2026-12-09). When the harness runs from a session of that app, the call folders, and the path recorded in `isolation.callFolder`, therefore are not where your own shell sees them: look under the `Packages\Claude_<id>\LocalCache\Local\ai-harness\cli\` folder instead. Reads fall through to the real folder, so the opt-in file in `%APPDATA%` (Roaming) is read as usual. The isolation itself does not change: the folder is still new, empty and outside the harness, the target and any git repository. A run from a plain PowerShell or from the `claude` command line has no redirection.
+
 ## Claude Code
 
 Claude Code orchestrates the harness: it selects the context, runs the CLI, reads the manifest, reviews the output and reports it. The local Ollama agents only return text. Everything they produce, and every piece of target content Claude quotes, is an untrusted draft.
@@ -371,6 +373,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\usage-report.ps1
 | `-HarnessRoot`, `-ClaudeDir`, `-Config` | Other root, transcripts folder or config. |
 
 Run it from the main checkout: the local model logs live in `logs\model-calls.jsonl` of each checkout, and a worktree has its own `logs\` (and none after it is removed), so a report from a worktree sees only that worktree's local calls. A record is de-duplicated first (one Claude message is written several times) and a window or period is decided by the time of its first record.
+
+**Remote via harness (Phase 7).** A local log record with `location` `remote` (a schema 3 record of a remote provider step: `anthropic`, `openai-compatible` or `claude-cli`) is a third source, "remote via harness", never local work; a record without `location` is local, as before. The text and the JSON add its calls (failed ones apart), tokens, cache tokens and cost (`cost_usd` summed; a record without one is left out of the cost and counted). In the shares, remote harness calls are on the non-local side, with Claude Code.
 
 ### What the shares mean
 

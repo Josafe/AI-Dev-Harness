@@ -800,6 +800,13 @@ try {
             Assert-Equal "systemSha256 is the hash of the sent system text" (Get-TextSha ([string]$body.system)) $entry.systemSha256
             Assert-Equal "promptSha256 is the hash of the sent prompt" (Get-TextSha $sentPrompt) $entry.promptSha256
             Assert-Equal "bytes" ($utf8NoBom.GetByteCount([string]$body.system) + $utf8NoBom.GetByteCount($sentPrompt)) $entry.bytes
+            # Phase 7 polish (QA m-5): literal values for this fixed fixture (the suite's fixture
+            # inputs, the approved minimal spec, the task above and the developer prompt template),
+            # so that a wrong hash function or a changed prompt cannot pass by comparing the code
+            # with itself. They change only when the template or a fixture changes.
+            Assert-Equal "systemSha256 (literal)" "f17c202d782eb006a5cc484d6afbd7b8f71fc0fa0c57a74188e6fe2034c325bc" $entry.systemSha256
+            Assert-Equal "promptSha256 (literal)" "40de4581b290ffb317ba5828336971ef784a27edea3c7fb58de103027ac18bca" $entry.promptSha256
+            Assert-Equal "bytes (literal)" 1668 $entry.bytes
             Assert-Equal "optInSha256" $optInSha $entry.optInSha256
             Assert-Equal "notCovered (HTTP type)" 0 @($entry.notCovered).Count
             Assert-Equal "contextFiles (no context in this run)" 0 @($entry.contextFiles).Count

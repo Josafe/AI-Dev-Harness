@@ -1116,10 +1116,10 @@ try {
                 Assert-Equal "lines with the remote endpoint" "" ((@($run.Lines | Where-Object { $_.Contains("https://") -or $_.Contains("api.anthropic.com") })) -join " | ")
                 Assert-Equal "lines with the key variable's name" "" ((@($run.Lines | Where-Object { $_.Contains($script:keyVariable) -or $_.Contains("apiKeyEnv") })) -join " | ")
                 Assert-Equal "lines with the key" "" ((@($run.Lines | Where-Object { $_.Contains($key) })) -join " | ")
-                # What the code does today, recorded and not changed (package A report, open
-                # point): run-agent.ps1 still prints its legacy "Server:" line, the local Ollama
-                # URL of the registry, for every step. It is the only URL in the output.
-                Assert-Equal "the only line with a URL is the legacy Server line" "Server: $fakeUrl" ((@($run.Lines | Where-Object { $_ -cmatch '[a-z]+://' })) -join " | ")
+                # O-A1 (owner decision, package A2): the legacy "Server:" line is printed only
+                # for an ollama step, so a remote step prints no such line and no URL at all.
+                Assert-Equal "lines that start with Server:" "" ((@($run.Lines | Where-Object { $_ -cmatch '^Server:' })) -join " | ")
+                Assert-Equal "lines with any URL" "" ((@($run.Lines | Where-Object { $_ -cmatch '[A-Za-z][A-Za-z0-9+.-]*://' })) -join " | ")
             }
             finally {
                 $global:EscalationHttp.Anthropic = $null

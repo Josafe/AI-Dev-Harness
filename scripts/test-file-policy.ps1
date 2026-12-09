@@ -268,7 +268,8 @@ Write-Host "=== FR-807 the secret formats (A-802) and the repository (AC-805 sta
 
 # The Phase 8 package C formats (A-802). XR-04: a later edit may add one, never drop one.
 $pinSecretFormatIds = @('pem-private-key', 'aws-access-key-id', 'github-token', 'github-fine-grained-pat', 'gitlab-access-token',
-    'stripe-secret-key', 'stripe-webhook-secret', 'anthropic-admin-key', 'slack-token')
+    'stripe-secret-key', 'stripe-webhook-secret', 'anthropic-admin-key', 'slack-token',
+    'anthropic-api-key', 'openai-project-key', 'openai-service-account-key', 'openai-admin-key')
 
 # "<path> line <n> <id>" of every match of every format in a text (never the text itself).
 function Get-SecretHits {

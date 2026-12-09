@@ -341,7 +341,10 @@ $expectedAskCommands = @(
 )
 $expectedDenyPatterns = @(
     ".env*", "*.pem", "*.key", ".credentials.json", "*.p12", "*.pfx", "*.ppk", "id_rsa*", "id_ed25519*",
-    "credentials", "credentials.*", "secrets", "secrets.*", ".npmrc", ".pypirc", ".netrc"
+    "credentials", "credentials.*", "secrets", "secrets.*", ".npmrc", ".pypirc", ".netrc",
+    # Phase 8 O-B4 (owner decision, 2026-12-09): the twelve sensitive names of FR-806.
+    "wp-config.php", ".htpasswd", "*.keystore", "*.jks", "*.p8", "*.tfvars", "*.tfstate", "service-account*.json",
+    "*.sqlite", "*.sqlite3", "*.db", "*.dump"
 )
 
 $expectedAllow = @(); $expectedAsk = @(); $expectedDeny = @()
@@ -434,9 +437,14 @@ $readSamples = @(
     "k.p12", "k.pfx", "k.ppk", "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "credentials", "credentials.json",
     "secrets", "secrets.yml", ".npmrc", ".pypirc", ".netrc", "deep/dir/.netrc", "a\b\.env",
     "D:\other\target\.env", "C:/Users/x/.ssh/id_rsa", "/home/x/proj/secrets.json",
+    # Phase 8 O-B4: the FR-806 names, in both forms of rule and at depth.
+    "wp-config.php", "site/wp-config.php", ".htpasswd", "web/.htpasswd", "app.keystore", "release.jks", "AuthKey_X.p8",
+    "infra/main.tfvars", "terraform.tfstate", "service-account.json", "service-account-prod.json", "data/app.sqlite",
+    "data/app.sqlite3", "db/app.db", "backup/site.dump", "D:\other\target\wp-config.php", "C:/Users/x/proj/app.db",
     "~/AppData/Roaming/ai-harness/remote-optin.json"   # Phase 8 FR-802 item 1
 )
 $readNotDenied = @("README.md", "scripts/harness.ps1", "src/environment.ts", "docs/keyboard.txt", "docs/credentials-guide.md", "specs/secrets-policy.md",
+    "docs/database.md", "src/db.ts", "docs/wp-config-guide.md",   # Phase 8 O-B4: a longer name is not denied
     "~/AppData/Roaming/ai-harness/other.json")
 $editSamples = @(
     @{ Path = "runs/x/manifest.json"; Want = "deny" },
@@ -1107,7 +1115,7 @@ Test-Case "AC-405 the structure: only FR-404 keys, allow, ask and deny equal the
     Assert-NoFindings "structure" (Get-SettingsFindings $settings)
     Assert-Equal "allow count" 20 @($settings.permissions.allow).Count
     Assert-Equal "ask count" 30 @($settings.permissions.ask).Count
-    Assert-Equal "deny count" 40 @($settings.permissions.deny).Count
+    Assert-Equal "deny count" 64 @($settings.permissions.deny).Count
 }
 
 Test-Case "AC-405 mutation: an allow 'doctor *' fails the table, and an allow 'specify *' fails it too (both tools)" {

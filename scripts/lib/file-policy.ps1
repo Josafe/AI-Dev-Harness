@@ -113,6 +113,14 @@ function Get-HarnessFilePolicySecretFormats {
         @{ id = 'stripe-webhook-secret'; pattern = '(?<![A-Za-z0-9_])whsec_[A-Za-z0-9+/]{24}' },
         # Anthropic Admin API keys (sk-ant-admin...).
         @{ id = 'anthropic-admin-key'; pattern = '(?<![A-Za-z0-9_-])sk-ant-admin[A-Za-z0-9_-]{20}' },
+        # Owner decision O-C1 (2026-12-09), observed form, not documented: the providers
+        # document no shape for these keys. Anthropic API keys (sk-ant-api, two digits, a
+        # dash); OpenAI project (sk-proj-), service account (sk-svcacct-) and admin
+        # (sk-admin-) keys. A bare sk- prefix is not searched: too many false positives.
+        @{ id = 'anthropic-api-key'; pattern = '(?<![A-Za-z0-9_-])sk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20}' },
+        @{ id = 'openai-project-key'; pattern = '(?<![A-Za-z0-9_-])sk-proj-[A-Za-z0-9_-]{20}' },
+        @{ id = 'openai-service-account-key'; pattern = '(?<![A-Za-z0-9_-])sk-svcacct-[A-Za-z0-9_-]{20}' },
+        @{ id = 'openai-admin-key'; pattern = '(?<![A-Za-z0-9_-])sk-admin-[A-Za-z0-9_-]{20}' },
         # Slack bot (xoxb-), user (xoxp-) and app-level (xapp-) tokens.
         @{ id = 'slack-token'; pattern = '(?<![A-Za-z0-9_-])x(?:oxb|oxp|app)-[A-Za-z0-9-]{20}' }
     )

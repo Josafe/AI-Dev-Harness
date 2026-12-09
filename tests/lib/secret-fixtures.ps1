@@ -34,7 +34,8 @@ $script:FakeSecretDigits = '0123456789'
 
 function Get-FakeSecretFormatIds {
     return @('pem-private-key', 'aws-access-key-id', 'github-token', 'github-fine-grained-pat', 'gitlab-access-token',
-        'stripe-secret-key', 'stripe-webhook-secret', 'anthropic-admin-key', 'slack-token')
+        'stripe-secret-key', 'stripe-webhook-secret', 'anthropic-admin-key', 'anthropic-api-key', 'openai-project-key',
+        'openai-service-account-key', 'openai-admin-key', 'slack-token')
 }
 
 function New-FakeSecretFixture {
@@ -60,6 +61,10 @@ function New-FakeSecretFixture {
         'stripe-secret-key' { $value = 'sk' + '_live_' + (Get-FakeSecretRandomText -Alphabet $alnum -Length 24) }
         'stripe-webhook-secret' { $value = 'wh' + 'sec_' + (Get-FakeSecretRandomText -Alphabet $alnum -Length 32) }
         'anthropic-admin-key' { $value = 'sk-ant-' + 'admin01-' + (Get-FakeSecretRandomText -Alphabet ($alnum + '_-') -Length 40) }
+        'anthropic-api-key' { $value = 'sk-ant-' + 'api03-' + (Get-FakeSecretRandomText -Alphabet ($alnum + '_-') -Length 40) }
+        'openai-project-key' { $value = 'sk-' + 'proj-' + (Get-FakeSecretRandomText -Alphabet ($alnum + '_-') -Length 48) }
+        'openai-service-account-key' { $value = 'sk-' + 'svcacct-' + (Get-FakeSecretRandomText -Alphabet ($alnum + '_-') -Length 48) }
+        'openai-admin-key' { $value = 'sk-' + 'admin-' + (Get-FakeSecretRandomText -Alphabet ($alnum + '_-') -Length 48) }
         'slack-token' { $value = 'xo' + 'xb-' + (Get-FakeSecretRandomText -Alphabet $script:FakeSecretDigits -Length 12) + '-' + (Get-FakeSecretRandomText -Alphabet $script:FakeSecretDigits -Length 12) + '-' + (Get-FakeSecretRandomText -Alphabet $alnum -Length 24) }
         default { throw "New-FakeSecretFixture: unknown format id '$Id'" }
     }
@@ -82,6 +87,11 @@ function New-FakeSecretLookAlikeText {
         ('pk' + '_live_' + (Get-FakeSecretRandomText -Alphabet $script:FakeSecretAlnum -Length 24)),
         ('wh' + 'sec_' + 'short'),
         ('sk-ant-' + 'admin'),
+        ('sk-ant-' + 'api03-' + 'short'),
+        ('sk-' + 'proj-' + 'short'),
+        ('sk-' + 'svcacct-' + 'short'),
+        ('sk-' + 'admin-' + 'short'),
+        ('sk-' + 'abcdefghijklmnopqrstuvwxyz0123456789'),
         ('xo' + 'xb-' + '123')
     )
     $lines = New-Object 'System.Collections.Generic.List[string]'

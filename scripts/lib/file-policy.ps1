@@ -28,7 +28,11 @@
 function Get-HarnessFilePolicyExcludedDirectories {
     return @(
         ".git", "node_modules", "vendor", "dist", "build", "coverage", ".next", ".nuxt", ".output",
-        ".venv", "venv", "__pycache__", "bin", "obj", "logs", ".aws", ".ssh", ".kube", ".azure"
+        ".venv", "venv", "__pycache__", "bin", "obj", "logs", ".aws", ".ssh", ".kube", ".azure",
+        # Phase 8 FR-806 item 2 (D-805). Upload and personal-data folders (uploads, media,
+        # storage) are not excluded by name: the same names hold source in other projects.
+        ".svelte-kit", ".turbo", ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".tox",
+        ".terraform", "target"
     )
 }
 
@@ -39,7 +43,15 @@ function Get-HarnessFilePolicySensitivePatterns {
         '(?i)^(?:id_rsa|id_ed25519)(?:\.|$)',
         '(?i).*\.(?:bak|backup|tmp|swp)$',
         '(?i)^(?:credentials|secrets)(?:\..*)?$',
-        '(?i)^\.(?:npmrc|pypirc|netrc)$'
+        '(?i)^\.(?:npmrc|pypirc|netrc)$',
+        # Phase 8 FR-806 item 1 (D-805). .env.example and .env.sample stay sensitive: they
+        # match the first pattern (FR-806 item 3).
+        '(?i)^wp-config\.php$',
+        '(?i)^\.htpasswd$',
+        '(?i).*\.(?:keystore|jks|p8)$',
+        '(?i).*\.(?:tfvars|tfstate)$',
+        '(?i)^service-account.*\.json$',
+        '(?i).*\.(?:sqlite|sqlite3|db|dump)$'
     )
 }
 
@@ -49,12 +61,18 @@ function Get-HarnessFilePolicyAllowedExtensions {
         ".html", ".css", ".scss", ".js", ".jsx", ".ts", ".tsx",
         ".vue", ".php", ".py", ".ps1", ".sh", ".sql", ".go",
         ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
-        ".rb", ".swift", ".kt", ".dart"
+        ".rb", ".swift", ".kt", ".dart",
+        # Phase 8 FR-805 (D-805). Lock and data files (.lock, .csv, .sqlite, .db) are not added.
+        ".mjs", ".cjs", ".mts", ".cts", ".svelte", ".astro", ".htm",
+        ".ejs", ".hbs", ".njk", ".jinja", ".j2", ".twig",
+        ".graphql", ".gql", ".prisma", ".ini", ".cfg"
     )
 }
 
 function Get-HarnessFilePolicyAllowedSpecialNames {
-    return @(".gitignore", "Dockerfile", "Makefile")
+    return @(".gitignore", "Dockerfile", "Makefile",
+        # Phase 8 FR-805 (D-805).
+        "Procfile", ".dockerignore", ".editorconfig", ".nvmrc", ".python-version")
 }
 
 function Get-HarnessFilePolicyProtectedFirstSegments {

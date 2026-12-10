@@ -796,6 +796,32 @@ switch ($env:AI_HARNESS_TEST_DEV_ACTION) {
         Assert-True "check WARNING line" (@($check.Lines) -ccontains "WARNING: dependency_file_changed package.json")
     }
 
+    Test-Dev "AC-807 develop: a change item on package.json (the file stays unlisted) is flagged in proposal.json, the manifest, the console and proposal check, once, and the status stays valid; a change item on an ordinary file is not" {
+        $target = New-ApprovedTarget
+        [System.IO.File]::WriteAllText((Join-Path $target "package.json"), '{ "name": "demo" }' + "`n", $utf8NoBom)
+        $answer = New-FlagAnswerFile -Name "change-manifest" -RelativePath "src/generated.js" -Body "export const generated = 1;" -Changes "- package.json: add the dependency express"
+        $run = Invoke-Develop -Target $target -AnswerFile $answer
+        Assert-Protocol $run 0
+        Assert-Equal "status" "valid" $run.Manifest.proposal.status
+        $warnings = @(Get-DocumentWarnings $run | Where-Object { $_.code -ceq "dependency_file_changed" })
+        Assert-Equal "proposal.json flag count" 1 $warnings.Count
+        Assert-Equal "proposal.json flag path" "package.json" $warnings[0].path
+        Assert-True "manifest warning" (@($run.Manifest.warnings) -ccontains "dependency_file_changed")
+        Assert-True "stage warning" (@((Get-Stage $run.Manifest "proposal-parse").warnings) -ccontains "dependency_file_changed")
+        Assert-True "console" (@($run.Host) -ccontains "Warning: dependency_file_changed")
+        $check = Invoke-InProcess -Command "proposal check" -Options ([ordered]@{ TargetPath = $target; RunId = $run.RunId })
+        Assert-Equal "check exit" 0 $check.ExitCode
+        Assert-Equal "check WARNING lines" 1 @($check.Lines | Where-Object { $_ -ceq "WARNING: dependency_file_changed package.json" }).Count
+        $target = New-ApprovedTarget
+        $answer = New-FlagAnswerFile -Name "change-ordinary" -RelativePath "src/generated.js" -Body "export const generated = 1;" -Changes "- src/app.js: rename the parameters"
+        $run = Invoke-Develop -Target $target -AnswerFile $answer
+        Assert-Protocol $run 0
+        Assert-Equal "control flags in proposal.json" 0 @(Get-DocumentWarnings $run | Where-Object { $_.code -ceq "dependency_file_changed" -or $_.code -ceq "build_config_changed" }).Count
+        Assert-Equal "control flags in the manifest" 0 @($run.Manifest.warnings | Where-Object { $_ -ceq "dependency_file_changed" -or $_ -ceq "build_config_changed" }).Count
+        $check = Invoke-InProcess -Command "proposal check" -Options ([ordered]@{ TargetPath = $target; RunId = $run.RunId })
+        Assert-Equal "control check WARNING lines" 0 @($check.Lines | Where-Object { $_.StartsWith("WARNING: ", [System.StringComparison]::Ordinal) }).Count
+    }
+
     # AC-805 (Phase 8 package C): the secret scan through develop -Include. Each fake value
     # is built at run time (tests\lib\secret-fixtures.ps1); no committed file holds one.
     Test-Dev "AC-805 develop -Include: a file with a fake value of each secret format exits 2 context_invalid secret_detected (path, line, format id), no developer call, no canary in the console, manifest, runs\<id>\ or logs\" {

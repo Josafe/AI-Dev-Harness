@@ -4409,6 +4409,7 @@ function Invoke-HarnessCliApplyCheckSteps {
     if ($null -ne $context) { $contextFiles = @($context.files) }
 
     $current = $null
+    $flaggedPaths = @{}
     try {
         # Step 3: the FR-502 path rules, now.
         foreach ($item in $items) {
@@ -4427,10 +4428,12 @@ function Invoke-HarnessCliApplyCheckSteps {
             }
             else {
                 $item.state = $rules.state
-                # Phase 8 FR-810: repeat the dependency and build flags, so the approval request can name them.
-                if (([string]$item.kind) -ceq 'file') {
-                    $flagCode = Get-HarnessProposalFlagCode -Path ([string]$item.path)
-                    if ($null -ne $flagCode) { Add-HarnessCliCheckWarning -State $State -Code $flagCode -Path $item.path }
+                # Phase 8 FR-810: repeat the dependency and build flags, so the approval request can
+                # name them; a file item and a change item of one path give one warning.
+                $flagCode = Get-HarnessProposalFlagCode -Path ([string]$item.path)
+                if ($null -ne $flagCode -and -not $flaggedPaths.ContainsKey(([string]$item.path).ToUpperInvariant())) {
+                    $flaggedPaths[([string]$item.path).ToUpperInvariant()] = $true
+                    Add-HarnessCliCheckWarning -State $State -Code $flagCode -Path $item.path
                 }
             }
         }

@@ -508,6 +508,32 @@ function ConvertFrom-ProviderResponse {
     return [pscustomobject]$mapped
 }
 
+# Phase 8 F2 (F-1): a provider that reports far fewer input tokens than the engine's own
+# estimate for the prompt probably cut it. Ollama's /v1 endpoint, for one, ignores the
+# profile's contextWindow (openai-compatible sends no num_ctx) and cuts the prompt to its
+# server default with HTTP 200. The ratio 0.5 is conservative: healthy text is 3.9 to 5.4
+# characters per token (FR-316), so at charsPerToken 3.0 to 4.0 a whole prompt reports at
+# least 0.55 of the estimate, while the live cut of package F (2050 tokens reported for an
+# estimate of 7336) is 0.28.
+$script:ProviderTruncationSuspectRatio = [decimal]0.5
+
+# True when the reported input count (input + cache read + cache write tokens: Anthropic
+# counts cached tokens apart) is below ProviderTruncationSuspectRatio x the estimate
+# ceil(PromptChars / CharsPerToken). No count, a count of 0 or no estimate gives $false.
+function Test-ProviderPromptTruncatedSuspected {
+    param([AllowNull()]$Mapped, [long]$PromptChars, [AllowNull()]$CharsPerToken)
+
+    if ($null -eq $Mapped -or $null -eq $Mapped.inputTokens -or $null -eq $CharsPerToken -or [decimal]$CharsPerToken -le 0) { return $false }
+    $reported = [decimal]$Mapped.inputTokens
+    foreach ($name in @('cacheReadTokens', 'cacheWriteTokens')) {
+        if ($null -ne $Mapped.PSObject.Properties[$name] -and $null -ne $Mapped.$name) { $reported += [decimal]$Mapped.$name }
+    }
+    if ($reported -le 0) { return $false }
+    $estimate = [math]::Ceiling([decimal]$PromptChars / [decimal]$CharsPerToken)
+    if ($estimate -le 0) { return $false }
+    return ($reported -lt $script:ProviderTruncationSuspectRatio * $estimate)
+}
+
 # ---------------------------------------------------------------------------
 # Errors (FR-704 classification order, F-09 parsers, FR-719)
 # ---------------------------------------------------------------------------
@@ -1810,6 +1836,10 @@ function Invoke-AgentProviderModel {
         }
         if ($null -ne $failureName) { $errorInfo = & $named $failureName $failureDetail $null $attempts }
     } while ($false)
+
+    # Phase 8 F2 (F-1): a warning only, the outcome of the call is not changed. It reaches the
+    # telemetry record below, so the CLI adds it to the stage and the run.
+    if (Test-ProviderPromptTruncatedSuspected -Mapped $mapped -PromptChars $promptChars -CharsPerToken $chars) { $warnings.Add('prompt_truncated_suspected') }
 
     # The spend warnings (price_table_stale, price_tier_not_modeled, spend_overrun).
     $spendSummary = Get-ProviderSpendSummary -Meter $meter -Location $location

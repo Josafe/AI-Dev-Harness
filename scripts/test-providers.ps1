@@ -499,14 +499,14 @@ try {
             [string]$Profile, [object[]]$Answers = @(), $Registry = $null, [object[]]$Parts = (Get-PartList),
             [string]$Target = $script:p7Target, [string]$AppData = $script:p7AppData, [switch]$NoTransport, [switch]$NoTarget,
             $Execution = $null, [scriptblock]$ResponseCheck = $null, [switch]$Telemetry, [switch]$KeepLedger,
-            [scriptblock]$Transport = $null, [string]$TelemetryAt = $null
+            [scriptblock]$Transport = $null, [string]$TelemetryAt = $null, [string]$Prompt = "PROMPT TEXT"
         )
         Reset-ProviderFake -Answers $Answers -Canary $script:canary
         if (-not $KeepLedger -and (Test-Path -LiteralPath $script:ledgerFolder)) { Remove-Item -LiteralPath $script:ledgerFolder -Recurse -Force }
         if ($null -eq $Registry) { $Registry = Get-ProviderRegistry }
         if ($null -eq $Execution) { $Execution = Resolve-HarnessExecution -Agent "developer" -Registry $Registry -Profile $Profile }
         $arguments = @{
-            Execution = $Execution; Registry = $Registry; System = "SYSTEM TEXT"; Prompt = "PROMPT TEXT"; Parts = $Parts
+            Execution = $Execution; Registry = $Registry; System = "SYSTEM TEXT"; Prompt = $Prompt; Parts = $Parts
             Agent = "developer"; Sleep = $script:ProviderFakeSleep; OnRetry = $script:ProviderFakeOnRetry
             HarnessRoot = $harnessRoot; ApplicationDataRoot = $AppData
         }
@@ -648,6 +648,39 @@ try {
         Assert-Equal "provider fields" "claude-api,anthropic,remote" ("{0},{1},{2}" -f $result.meta.provider, $result.meta.providerType, $result.meta.location)
         $result = Invoke-ProviderCall -Profile "remote" -Answers @(@{ Status = 200; Json = $openAiOk })
         Assert-Equal "openai tokens" "11,3,2" ("{0},{1},{2}" -f $result.meta.inputTokens, $result.meta.outputTokens, $result.meta.reasoningTokens)
+    }
+
+    # Phase 8 F2 (F-1): Ollama's /v1 endpoint cut a 29,342-character prompt to 2050 tokens with
+    # HTTP 200 (package F). A 29,000-character prompt (system 11 + prompt 28,989) at
+    # charsPerToken 4.0 is estimated at 7250 tokens; the warning fires below 0.5 x 7250 = 3625.
+    $truncationPrompt = "p" * (29000 - "SYSTEM TEXT".Length)
+    $openAiUsage = { param([int]$Tokens) '{"choices":[{"message":{"content":"ANSWER"},"finish_reason":"stop"}],"usage":{"prompt_tokens":' + $Tokens + ',"completion_tokens":3}}' }
+    Test-Provider "F-1 prompt_truncated_suspected: 2050 input tokens reported for a 29,000-character prompt warn (engine result and telemetry record); the status stays ok" {
+        if (Test-Path -LiteralPath (Join-Path $script:p7Logs "logs")) { Remove-Item -LiteralPath (Join-Path $script:p7Logs "logs") -Recurse -Force }
+        $result = Invoke-ProviderCall -Profile "local-oa" -Prompt $truncationPrompt -Answers @(@{ Status = 200; Json = (& $openAiUsage 2050) }) -Telemetry
+        Assert-Equal "status" "ok" $result.status
+        Assert-Equal "text" "ANSWER" $result.text
+        Assert-Equal "no error" $null $result.error
+        Assert-Equal "prompt characters" 29000 $result.meta.promptChars
+        Assert-Equal "warnings" "prompt_truncated_suspected" (@($result.meta.warnings) -join ",")
+        $record = @([System.IO.File]::ReadAllLines((Join-Path $script:p7Logs "logs\model-calls.jsonl")) | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $_ | ConvertFrom-Json })[-1]
+        Assert-Equal "telemetry status" "success" $record.status
+        Assert-True "telemetry warnings ($($record.warnings))" ((@(([string]$record.warnings) -split ';')) -ccontains "prompt_truncated_suspected")
+    }
+
+    Test-Provider "F-1 prompt_truncated_suspected: a normal count (7000 of 7250) does not warn; the bound 3625 does not, 3624 does; Anthropic cache tokens count; no usage does not" {
+        foreach ($row in @(@{ Tokens = 7000; Warn = $false }, @{ Tokens = 3625; Warn = $false }, @{ Tokens = 3624; Warn = $true })) {
+            $result = Invoke-ProviderCall -Profile "local-oa" -Prompt $truncationPrompt -Answers @(@{ Status = 200; Json = (& $openAiUsage $row.Tokens) })
+            Assert-Equal "$($row.Tokens): status" "ok" $result.status
+            Assert-Equal "$($row.Tokens): warns" $row.Warn (@($result.meta.warnings) -ccontains "prompt_truncated_suspected")
+        }
+        # cloud: charsPerToken 3.5, estimate ceil(29000 / 3.5) = 8286; 100 + 8000 cache read + 100 cache write = 8200.
+        $cached = '{"content":[{"type":"text","text":"ANSWER"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":4,"cache_read_input_tokens":8000,"cache_creation_input_tokens":100}}'
+        $result = Invoke-ProviderCall -Profile "cloud" -Prompt $truncationPrompt -Answers @(@{ Status = 200; Json = $cached })
+        Assert-Equal "anthropic cached: status ($($result.error.detail))" "ok" $result.status
+        Assert-True "anthropic cached: no warning" (-not (@($result.meta.warnings) -ccontains "prompt_truncated_suspected"))
+        $result = Invoke-ProviderCall -Profile "local-oa" -Prompt $truncationPrompt -Answers @(@{ Status = 200; Json = '{"choices":[{"message":{"content":"ANSWER"},"finish_reason":"stop"}]}' })
+        Assert-True "no usage: no warning" (-not (@($result.meta.warnings) -ccontains "prompt_truncated_suspected"))
     }
 
     # -----------------------------------------------------------------------

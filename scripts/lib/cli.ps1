@@ -2341,6 +2341,8 @@ function Invoke-HarnessCliSpecifyEvent {
 
         # FR-316: a loud line after a stage whose call reported a truncated prompt.
         if (@($stage.warnings) -ccontains 'prompt_truncation_detected') { Write-Host ('WARNING: prompt_truncation_detected: ' + $id) }
+        # Phase 8 F2 (F-1): the same for a provider step that reported far fewer input tokens than the estimate.
+        if (@($stage.warnings) -ccontains 'prompt_truncated_suspected') { Write-Host ('WARNING: prompt_truncated_suspected: ' + $id) }
     }
 
     if ($null -ne $Run.ExternalHook) { $null = & $Run.ExternalHook -EventName $EventName -Data $Data }

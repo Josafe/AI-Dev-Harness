@@ -797,14 +797,19 @@ function Test-HarnessProposal {
         else { $fileStates[$file.index] = $check.state }
     }
 
-    # Phase 8 FR-810: a proposed dependency or build file is flagged, never refused.
-    foreach ($file in $Proposal.files) {
-        $flag = Get-HarnessProposalFlagCode -Path $file.path
+    # Phase 8 FR-810: a proposed dependency or build file is flagged, never refused. The
+    # paths of the change items count too (Claude applies them by hand); a path named by a
+    # file and by a change item is flagged once.
+    $flaggedPaths = @{}
+    foreach ($entry in @($Proposal.files) + @($Proposal.changes)) {
+        $flag = Get-HarnessProposalFlagCode -Path $entry.path
+        if ($null -eq $flag -or $flaggedPaths.ContainsKey($entry.path.ToUpperInvariant())) { continue }
+        $flaggedPaths[$entry.path.ToUpperInvariant()] = $true
         if ($flag -ceq 'dependency_file_changed') {
-            Add-HarnessProposalWarning -Target $Proposal -Code $flag -Path $file.path -Fixed 'a dependency manifest or lock file is proposed'
+            Add-HarnessProposalWarning -Target $Proposal -Code $flag -Path $entry.path -Fixed 'a dependency manifest or lock file is proposed'
         }
-        elseif ($flag -ceq 'build_config_changed') {
-            Add-HarnessProposalWarning -Target $Proposal -Code $flag -Path $file.path -Fixed 'a build or test configuration file is proposed'
+        else {
+            Add-HarnessProposalWarning -Target $Proposal -Code $flag -Path $entry.path -Fixed 'a build or test configuration file is proposed'
         }
     }
 

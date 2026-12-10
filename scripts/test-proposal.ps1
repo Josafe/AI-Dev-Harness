@@ -227,6 +227,26 @@ Test-Case "AC-807 FR-810: a created package.json, requirements.txt, pyproject.to
     Assert-Equal (@($p.warnings | Where-Object { $_.code -ceq "dependency_file_changed" -or $_.code -ceq "build_config_changed" }).Count) 0 "no flag without such a file"
 }
 
+Test-Case "AC-807 FR-810 (pre-pilot fix): a change item on package.json, a nested lock file or a build config is flagged once and the status does not depend on it; a change item on an ordinary file is not; a file and a change item of one path give one flag" {
+    $flagCodes = @("dependency_file_changed", "build_config_changed")
+    $p = Invoke-Proposal (New-Answer -Files @() -Changes ("- package.json: add the dependency express" + "`n" + "- src/app.js: rename the parameters"))
+    Assert-Equal @($p.files).Count 0 "files"
+    Assert-Equal @($p.changes).Count 2 "change items"
+    Assert-Equal (Get-CodeCount $p.warnings "dependency_file_changed") 1 "package.json change flag"
+    Assert-Equal @($p.warnings | Where-Object { $flagCodes -ccontains $_.code }).Count 1 "flags of the proposal"
+    Assert-Equal @($p.warnings | Where-Object { $_.code -ceq "dependency_file_changed" })[0].path "package.json" "flag path"
+    $p = Invoke-Proposal (New-Answer -Files @() -Changes ("- web/yarn.lock: update" + "`n" + "- Dockerfile: new base image"))
+    Assert-Equal (Get-CodeCount $p.warnings "dependency_file_changed") 1 "nested lock file change flag"
+    Assert-Equal (Get-CodeCount $p.warnings "build_config_changed") 1 "Dockerfile change flag"
+    $p = Invoke-Proposal (New-Answer -Files @() -Changes "- src/app.js: rename the parameters")
+    Assert-Equal @($p.warnings | Where-Object { $flagCodes -ccontains $_.code }).Count 0 "no flag for an ordinary file"
+    $withFlag = Invoke-Proposal (New-Answer -Files @() -Changes "- package.json: add the dependency express")
+    $without = Invoke-Proposal (New-Answer -Files @() -Changes "- src/app.js: rename the parameters")
+    Assert-Equal (Get-HarnessProposalStatus -Proposal $withFlag) (Get-HarnessProposalStatus -Proposal $without) "status does not depend on the flag"
+    $p = Invoke-Proposal (New-Answer -Files @(@{ Path = "package.json"; Body = "x = 1" }) -Changes "- package.json: add the dependency express")
+    Assert-Equal (Get-CodeCount $p.warnings "dependency_file_changed") 1 "one path, file and change item: one flag"
+}
+
 Test-Case "valid replace (file in the target and in the context records)" {
     $p = Invoke-Proposal (Read-Fixture "valid-replace.md") @($ctxApp)
     Assert-Outcome $p "valid"

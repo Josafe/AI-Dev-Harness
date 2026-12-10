@@ -773,6 +773,18 @@ try {
         Assert-Equal "ollama: the hint of before" ([string](Get-AgentErrorCategory -Category "http_5xx").hint) (New-HarnessCliError -Category $failure.category -Message "x" -EngineCategory $failure.engine -Hint $failure.hint).hint
     }
 
+    # Phase 8 F2 (F-4): the review step printed "=== OLLAMA ERROR ===" for any provider. A static
+    # check of review-spec.ps1 (its child process has no injected transport) plus the two headers
+    # of Get-AgentStepConsoleLines; the Ollama path keeps its lines (test-engine-callsites-review-spec).
+    Test-Provider "F-4 review-spec.ps1 takes its error header from Get-AgentStepConsoleLines (no literal OLLAMA ERROR line): PROVIDER ERROR for a provider, OLLAMA ERROR for the implicit ollama" {
+        $text = [System.IO.File]::ReadAllText((Join-Path $harnessRoot "scripts\review-spec.ps1"))
+        Assert-True "no literal OLLAMA ERROR header" (-not $text.Contains('"=== OLLAMA ERROR ==="'))
+        Assert-True "no literal Ollama request failed line" (-not $text.Contains('"Ollama request failed: '))
+        Assert-True "the console lines of the step" ($text.Contains('Get-AgentStepConsoleLines -Step $agentStep'))
+        Assert-Equal "provider step" "=== PROVIDER ERROR ===" (Get-AgentStepConsoleLines -Step ([pscustomobject]@{ Implicit = $false; Provider = [pscustomobject]@{ name = "claude-api"; type = "anthropic"; location = "remote" } })).ErrorStart
+        Assert-Equal "implicit ollama step" "=== OLLAMA ERROR ===" (Get-AgentStepConsoleLines -Step ([pscustomobject]@{ Implicit = $true; Provider = $null })).ErrorStart
+    }
+
     Test-Provider "AC-703 FR-719: no hint for a non-Ollama type names Ollama; every hint for type ollama is unchanged" {
         $names = @("http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed") + @($categoryRows | ForEach-Object { $_.Name })
         Assert-Equal "names" 21 $names.Count

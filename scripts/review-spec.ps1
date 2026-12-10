@@ -154,6 +154,12 @@ $statusCheck = {
     if (-not [regex]::IsMatch($ReviewText, '(?im)^##\s+Status\s*\r?\n\s*(PASS|FAIL)\s*$')) { 'status_missing' }
 }
 
+# Phase 8 F2 (F-4): the error header names Ollama only for the implicit ollama provider
+# (byte for byte as before); any other provider gets the provider-neutral lines.
+$consoleLines = Get-AgentStepConsoleLines -Step $agentStep
+$requestFailedLabel = 'Ollama request failed'
+if (-not ($agentStep.Implicit -or $null -eq $agentStep.Provider)) { $requestFailedLabel = 'Provider request failed' }
+
 try {
     $call = Invoke-AgentModel `
         -Execution $execution `
@@ -169,7 +175,7 @@ try {
         -HarnessRoot $root
 }
 catch {
-    Write-Host "=== OLLAMA ERROR ===" -ForegroundColor Red
+    Write-Host $consoleLines.ErrorStart -ForegroundColor Red
     Write-Host $_.Exception.Message -ForegroundColor Yellow
     exit 2
 }
@@ -225,8 +231,8 @@ if ($call.status -ne 'ok') {
         exit 2
     }
 
-    Write-Host "=== OLLAMA ERROR ===" -ForegroundColor Red
-    Write-Host "Ollama request failed: $($failure.category): $($failure.detail)" -ForegroundColor Yellow
+    Write-Host $consoleLines.ErrorStart -ForegroundColor Red
+    Write-Host "$($requestFailedLabel): $($failure.category): $($failure.detail)" -ForegroundColor Yellow
     Write-Host "Category: $($failure.category)" -ForegroundColor Red
     if (-not [string]::IsNullOrWhiteSpace($failure.hint)) { Write-Host "Hint: $($failure.hint)" -ForegroundColor Yellow }
     exit 2

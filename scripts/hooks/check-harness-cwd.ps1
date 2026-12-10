@@ -4,9 +4,11 @@
     and (Phase 7, D-705) any command that names the remote opt-in file.
 
 .DESCRIPTION
-    Claude Code starts this script for a Bash or PowerShell tool call whose command text
-    holds "harness.ps1" or "optin" (the "if" filters in .claude/settings.json; a Bash filter is
-    case-sensitive, so the common spellings are listed there; the decision below ignores case).
+    Claude Code starts this script for every Bash and PowerShell tool call (Phase 8 D-804):
+    the entry in .claude/settings.json has no "if" filter, because the live probe of package F
+    showed that a Bash "if" filter is case-sensitive, so a mixed-case spelling slipped past it.
+    Every match below ignores case. The cost is one PowerShell start per shell command; a
+    command that names neither harness.ps1 nor the opt-in file is let through at once.
     A command whose text names "remote-optin" (ignoring case) is refused first, wherever the
     shell is (FR-713 item 6, FR-717): the opt-in file is the owner's to write. The call arrives as JSON
     on standard input: cwd (the shell's current directory when the call is made),

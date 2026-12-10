@@ -358,6 +358,18 @@ Test-Case "AC-805 every format has a runtime fake value (tests\lib\secret-fixtur
     Assert-Equal ((Get-SecretHits -Text (New-FakeSecretLookAlikeText) -Label "look-alike") -join ";") "" "look-alike hits"
 }
 
+Test-Case "AC-805 owner decision 2026-12-10: the EC, DSA and PGP private-key headers are caught by pem-private-key at their line; a PUBLIC KEY and a PGP PUBLIC KEY BLOCK header are not" {
+    foreach ($variant in @(Get-FakePemVariants)) {
+        $fixture = New-FakeSecretFixture -Id "pem-private-key" -Variant $variant
+        Assert-Equal ((Get-SecretHits -Text $fixture.Text -Label "f") -join ";") ("f line " + $fixture.LineNumber + " pem-private-key") ($variant + ": hits")
+    }
+    $dashes = "-" * 5
+    foreach ($header in @(($dashes + "BEGIN " + "PUBLIC" + " KEY" + $dashes), ($dashes + "BEGIN " + "EC " + "PUBLIC" + " KEY" + $dashes), ($dashes + "BEGIN " + "PGP " + "PUBLIC" + " KEY BLOCK" + $dashes), ($dashes + "BEGIN " + "PGP " + "MESSAGE" + $dashes))) {
+        Assert-Equal ((Get-SecretHits -Text ($header + "`n") -Label "n") -join ";") "" "a non-private header matched"
+    }
+    Assert-Equal @(New-FakeSecretFixture -Id "pem-private-key" -Variant "RSA").Count 1 "default variant still builds"
+}
+
 Test-Case "AC-805 static: no committed file of the repository holds a full match of any secret format" {
     $repositoryRoot = Split-Path -Parent $scriptsDirectory
     # The committed files (git ls-files, read-only); without git, the four committed folders.
@@ -582,6 +594,12 @@ try {
         [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($full))
         [System.IO.File]::WriteAllText($full, $fixture.Text, $utf8)
     }
+    $pemVariantFixtures = @(Get-FakePemVariants | ForEach-Object { New-FakeSecretFixture -Id "pem-private-key" -Variant $_ })
+    $variantIndex = 0
+    foreach ($fixture in $pemVariantFixtures) {
+        [System.IO.File]::WriteAllText((Join-Path $secretTarget ("src\secret-pem-" + @(Get-FakePemVariants)[$variantIndex].ToLowerInvariant() + ".js")), $fixture.Text, $utf8)
+        $variantIndex++
+    }
     $lookAlikeText = New-FakeSecretLookAlikeText
     [System.IO.File]::WriteAllText((Join-Path $secretTarget "src\lookalike.js"), $lookAlikeText, $utf8)
     $logsDirectory = Join-Path $harnessRoot "logs"
@@ -636,6 +654,16 @@ try {
         $stage = @($Run.Manifest.stages | Where-Object { $_.id -ceq "context" })
         Assert-Equal $stage[0].status "failed" ($what + ": context stage status")
         Assert-True (-not [System.IO.File]::Exists((Join-Path $Run.RunPath "inputs\context.txt"))) ($what + ": a context.txt was written")
+    }
+
+    Test-Case "AC-805 context -Include (owner decision 2026-12-10): a file with an EC, a DSA or a PGP private-key header exits 2 context_invalid secret_detected with the path, line and the id pem-private-key; no canary in the console, manifest, runs\<id>\ or logs\" {
+        $variants = @(Get-FakePemVariants)
+        for ($i = 0; $i -lt $variants.Count; $i++) {
+            $relative = "src/secret-pem-" + $variants[$i].ToLowerInvariant() + ".js"
+            $run = Invoke-CliConsole "context" @{ TargetPath = $secretTarget; Include = $relative }
+            Assert-SecretRefused $run $pemVariantFixtures[$i] $relative
+            Assert-NoCanary $run $pemVariantFixtures[$i]
+        }
     }
 
     Test-Case "AC-805 context -Include: a file with a fake value of each format exits 2 context_invalid secret_detected with the path, line and format id; no canary in the console, manifest, runs\<id>\ or logs\" {

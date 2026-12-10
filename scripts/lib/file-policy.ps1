@@ -125,7 +125,9 @@ function Get-HarnessFilePolicyProtectedNames {
 function Get-HarnessFilePolicySecretFormats {
     return @(
         # RFC 7468 sections 10 and 11; OpenSSL PEM_read_bio_PrivateKey(3); OpenSSH sshkey.c.
-        @{ id = 'pem-private-key'; pattern = '-----BEGIN (?:RSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----' },
+        # Owner decision 2026-12-10: also the EC and DSA headers (the traditional OpenSSL
+        # forms) and the PGP private key block (RFC 4880 section 6.2, RFC 9580).
+        @{ id = 'pem-private-key'; pattern = '-----BEGIN (?:(?:(?:RSA|DSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----' },
         # AWS IAM unique ID prefixes AKIA (access key) and ASIA (temporary access key).
         @{ id = 'aws-access-key-id'; pattern = '(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])' },
         # GitHub token formats: ghp_, gho_, ghu_, ghs_, ghr_ and github_pat_.

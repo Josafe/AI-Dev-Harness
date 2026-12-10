@@ -12,6 +12,8 @@
 #                                           fake value of the format; Canaries are the
 #                                           value and the whole line (and for PEM the
 #                                           body line), which no output may contain
+#   New-FakeSecretFixture -Id pem-private-key -Variant <RSA|EC|DSA|PGP>   the PEM header variant
+#   Get-FakePemVariants                     the variants besides the default RSA one
 #   Get-FakeSecretFormatIds                 the ids this file can build, in order
 #   New-FakeSecretLookAlikeText             a .js text of near misses: each documented
 #                                           prefix without the full format, and a PEM
@@ -38,8 +40,14 @@ function Get-FakeSecretFormatIds {
         'openai-service-account-key', 'openai-admin-key', 'slack-token')
 }
 
+# The header variants of the pem-private-key format besides the default RSA one: the EC and
+# DSA PEM headers and the PGP private key block (owner decision 2026-12-10).
+function Get-FakePemVariants {
+    return @('EC', 'DSA', 'PGP')
+}
+
 function New-FakeSecretFixture {
-    param([Parameter(Mandatory = $true)][string]$Id)
+    param([Parameter(Mandatory = $true)][string]$Id, [string]$Variant = 'RSA')
 
     $alnum = $script:FakeSecretAlnum
     $dashes = '-' * 5
@@ -47,11 +55,14 @@ function New-FakeSecretFixture {
     $extra = @()
     switch ($Id) {
         'pem-private-key' {
-            $value = $dashes + 'BEGIN ' + 'RSA ' + 'PRIVATE' + ' KEY' + $dashes
+            if (@('RSA', 'EC', 'DSA', 'PGP') -cnotcontains $Variant) { throw "New-FakeSecretFixture: unknown PEM variant '$Variant'" }
+            $label = $Variant + ' ' + 'PRIVATE' + ' KEY'
+            if ($Variant -ceq 'PGP') { $label = $label + ' BLOCK' }
+            $value = $dashes + 'BEGIN ' + $label + $dashes
             $line = $value
             $body = 'MII' + (Get-FakeSecretRandomText -Alphabet $alnum -Length 61)
             $extra = @($body)
-            $lines = @(('// fixture ' + $marker), 'export const pem = `', $line, $body, ($dashes + 'END ' + 'RSA ' + 'PRIVATE' + ' KEY' + $dashes), '`;')
+            $lines = @(('// fixture ' + $marker), 'export const pem = `', $line, $body, ($dashes + 'END ' + $label + $dashes), '`;')
             return [pscustomobject]@{ Id = $Id; Text = (($lines -join "`r`n") + "`r`n"); LineNumber = 3; Canaries = @($value, $body) }
         }
         'aws-access-key-id' { $value = 'AK' + 'IA' + (Get-FakeSecretRandomText -Alphabet $script:FakeSecretUpper -Length 16) }
@@ -77,6 +88,7 @@ function New-FakeSecretLookAlikeText {
     $dashes = '-' * 5
     $nearMisses = @(
         ($dashes + 'BEGIN ' + 'PUBLIC' + ' KEY' + $dashes),
+        ($dashes + 'BEGIN ' + 'PGP ' + 'PUBLIC' + ' KEY BLOCK' + $dashes),
         ('BEGIN ' + 'PRIVATE' + ' KEY'),
         ('AK' + 'IA' + 'abcdefghijklmnop'),
         ('AK' + 'IA' + 'SHORT12'),

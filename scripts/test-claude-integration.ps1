@@ -364,12 +364,13 @@ $expectedDeny += "Edit(~/AppData/Roaming/ai-harness/remote-optin.json)"   # Phas
 $expectedDeny += "Read(~/AppData/Roaming/ai-harness/remote-optin.json)"   # Phase 8 FR-802 item 1: the Read tool may not read it either
 
 # FR-610, D-601: the one PreToolUse hook. A literal table, not read from settings.json.
-# Phase 7 FR-717 (D-705): the same hook also starts for a command that names the opt-in file;
-# a Bash filter is case-sensitive, so the common spellings of "optin" each have a handler.
+# Phase 7 FR-717 (D-705): the same hook also refuses a command that names the opt-in file.
+# Phase 8 D-804 (package F2): the live probe of package F showed that a Bash "if" filter is
+# case-sensitive, so the entry holds one handler without an "if" filter: the hook starts on
+# every Bash and PowerShell call and decides ignoring case.
 $expectedHookMatcher = "Bash|PowerShell"
 $expectedHookCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1"'
-$expectedHookIfs = @("Bash(*harness.ps1*)", "PowerShell(*harness.ps1*)",
-    "Bash(*optin*)", "Bash(*OptIn*)", "Bash(*Optin*)", "Bash(*optIn*)", "Bash(*OPTIN*)", "PowerShell(*optin*)")
+$expectedHookHandlers = 1
 
 # Sample commands: the text after "<canon> " (or a whole command when Whole is set) and the
 # expected decision. They are decided for both tools, with the same result.
@@ -503,8 +504,9 @@ function Get-StringSetDifference {
 
 # Findings of the hooks entry (FR-610, D-601): exactly one event, PreToolUse, one matcher entry
 # "Bash|PowerShell" (on Windows a matcher "Bash" alone never fires for the PowerShell tool), and
-# one handler per tool, each filtered by an "if" on harness.ps1, so no process starts for any other
-# command. Other hook events, a handler without "if" and any other command are findings.
+# one handler with no "if" filter (Phase 8 D-804: a Bash "if" filter is case-sensitive, so a
+# filter would let a mixed-case spelling past the hook). Other hook events, a second handler, a
+# handler with an "if" filter and any other command are findings.
 function Get-HooksFindings {
     param($Settings)
     $found = New-Object 'System.Collections.Generic.List[string]'
@@ -515,13 +517,11 @@ function Get-HooksFindings {
     if ($entries.Count -ne 1) { $found.Add("PreToolUse must hold exactly one matcher entry: $($entries.Count)"); return @($found.ToArray()) }
     if ([string]$entries[0].matcher -cne $expectedHookMatcher) { $found.Add("hook matcher is not [$expectedHookMatcher]: [$($entries[0].matcher)]") }
     $handlers = @($entries[0].hooks)
-    if ($handlers.Count -ne $expectedHookIfs.Count) { $found.Add("the hook entry must hold $($expectedHookIfs.Count) handlers: $($handlers.Count)"); return @($found.ToArray()) }
-    $ifs = @($handlers | ForEach-Object { [string]$_.if })
-    foreach ($i in $expectedHookIfs) { if ($ifs -cnotcontains $i) { $found.Add("no hook handler with the if filter [$i]") } }
+    if ($handlers.Count -ne $expectedHookHandlers) { $found.Add("the hook entry must hold $expectedHookHandlers handler: $($handlers.Count)"); return @($found.ToArray()) }
     foreach ($h in $handlers) {
         if ([string]$h.type -cne "command") { $found.Add("hook handler type is not command: [$($h.type)]") }
         if ([string]$h.command -cne $expectedHookCommand) { $found.Add("hook command differs from the expected one: [$($h.command)]") }
-        if ([string]::IsNullOrWhiteSpace([string]$h.if)) { $found.Add("a hook handler has no if filter (it would start powershell.exe on every shell call)") }
+        if ($null -ne $h.PSObject.Properties["if"]) { $found.Add("a hook handler has an if filter [$($h.if)] (D-804: a Bash filter is case-sensitive; the hook must start on every shell call)") }
     }
     return @($found.ToArray())
 }
@@ -1263,7 +1263,10 @@ Test-Case "AC-802 the opt-in file has a Read deny rule with the Edit rule's path
     Assert-HasFindings "Read rule removed, structure" (Get-SettingsFindings $m)
 }
 
-Test-Case "D-601 mutations of the hooks entry: no hooks, matcher Bash alone, a handler without if, another command, a second event each fail" {
+# Phase 8 F2 (D-804, FR-817 authorized edit): a handler without "if" is now the expected shape
+# and no longer a mutation; an "if" filter on the handler, or a second handler, is.
+Test-Case "D-601 mutations of the hooks entry: no hooks, matcher Bash alone, an if filter on the handler (D-804), a second handler, another command, a second event each fail; the handler without if is the expected shape" {
+    Assert-NoFindings "the shipped hooks entry: one handler, no if" (Get-HooksFindings (New-SettingsClone))
     $m = New-SettingsClone
     $m.PSObject.Properties.Remove("hooks")
     Assert-HasFindings "no hooks entry" (Get-SettingsFindings $m)
@@ -1271,11 +1274,14 @@ Test-Case "D-601 mutations of the hooks entry: no hooks, matcher Bash alone, a h
     $m.hooks.PreToolUse[0].matcher = "Bash"
     Assert-HasFindings "matcher Bash alone" (Get-SettingsFindings $m)
     $m = New-SettingsClone
-    $m.hooks.PreToolUse[0].hooks[0].if = ""
-    Assert-HasFindings "empty if" (Get-SettingsFindings $m)
+    $m.hooks.PreToolUse[0].hooks[0] | Add-Member -NotePropertyName "if" -NotePropertyValue "Bash(*harness.ps1*)"
+    Assert-HasFindings "an if filter on the handler" (Get-SettingsFindings $m)
     $m = New-SettingsClone
-    $m.hooks.PreToolUse[0].hooks[1].PSObject.Properties.Remove("if")
-    Assert-HasFindings "no if on the PowerShell handler" (Get-SettingsFindings $m)
+    $m.hooks.PreToolUse[0].hooks[0] | Add-Member -NotePropertyName "if" -NotePropertyValue ""
+    Assert-HasFindings "an empty if filter on the handler" (Get-SettingsFindings $m)
+    $m = New-SettingsClone
+    $m.hooks.PreToolUse[0].hooks = @($m.hooks.PreToolUse[0].hooks[0], $m.hooks.PreToolUse[0].hooks[0])
+    Assert-HasFindings "a second handler" (Get-SettingsFindings $m)
     $m = New-SettingsClone
     $m.hooks.PreToolUse[0].hooks[0].command = "powershell.exe -NoProfile -File x.ps1"
     Assert-HasFindings "another command" (Get-SettingsFindings $m)
@@ -1314,9 +1320,9 @@ $hookSamples = @(
     @{ Cwd = "C:\work\target"; Cmd = "Get-Content C:\Users\x\AppData\Roaming\ai-harness\notes.json"; Allow = $true }
 )
 
-# Phase 7 AC-713: the AC-713 literal samples (Bash and PowerShell) start the hook through one of
-# the "if" filters of settings.json (decided with the matcher of this suite, a Bash filter
-# case-sensitive), and the hook refuses them.
+# Phase 7 AC-713: the AC-713 literal samples (Bash and PowerShell) start the hook, and the hook
+# refuses them. Phase 8 D-804 (FR-817 authorized edit): the hook starts through the matcher
+# alone, since its handler has no "if" filter.
 $optinIfSamples = @(
     'Set-Content "$env:APPDATA\ai-harness\remote-optin.json" x',
     "echo x > ~/AppData/Roaming/ai-harness/Remote-OptIn.json",
@@ -1337,19 +1343,20 @@ Test-Case "D-601 the hook decision: refuses harness.ps1 outside the harness root
     Assert-NoFindings "hook decision table" @($found.ToArray())
 }
 
-Test-Case "AC-713 the opt-in samples start the hook through an if filter for both tools, and the hook refuses them with no project directory and no cwd" {
+Test-Case "AC-713 the opt-in samples start the hook for both tools (the matcher names both, the handler has no if filter), and the hook refuses them with no project directory and no cwd" {
     . $hookScript
     $settings = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
-    $handlers = @($settings.hooks.PreToolUse[0].hooks)
+    $entry = $settings.hooks.PreToolUse[0]
+    $handlers = @($entry.hooks)
+    $matcherTools = @(([string]$entry.matcher) -split '\|')
     $found = New-Object 'System.Collections.Generic.List[string]'
     foreach ($sample in $optinIfSamples) {
         foreach ($tool in @("Bash", "PowerShell")) {
             $started = $false
             foreach ($h in $handlers) {
-                $rule = ([string]$h.if)
-                if ($rule -match '^([A-Za-z]+)\((.*)\)$' -and (Test-RuleMatch ([pscustomobject]@{ Tool = $Matches[1]; Pattern = $Matches[2] }) $tool $sample)) { $started = $true }
+                if ($matcherTools -ccontains $tool -and $null -eq $h.PSObject.Properties["if"]) { $started = $true }
             }
-            if (-not $started) { $found.Add("$tool [$sample]: no if filter starts the hook") }
+            if (-not $started) { $found.Add("$tool [$sample]: no handler starts the hook") }
         }
         $d = Get-HarnessCwdDecision -Cwd "" -Command $sample -ProjectDir ""
         if ($d.Allow) { $found.Add("the hook lets [$sample] through") }
@@ -1457,6 +1464,43 @@ Test-Case "D-601 the hook as a child process: exit 2 with a message outside the 
             if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch { }; throw "the hook did not end" }
             Assert-Equal "exit code for [$($c.Json)]" $c.Exit $p.ExitCode
             Assert-Equal "a message on stderr for [$($c.Json)]" $c.Message ($err.Trim().Length -gt 0)
+        }
+    }
+    finally { $env:CLAUDE_PROJECT_DIR = $old }
+}
+
+# Phase 8 D-804 (package F2): with no "if" filter the hook itself must match ignoring case. The
+# child process gets mixed-case spellings of harness.ps1 (the package F probe among them) and of
+# the opt-in key word, and must block each one. The key word is built at runtime, so this file
+# does not spell the opt-in file's name.
+Test-Case "D-804 the hook as a child process blocks mixed-case input: HaRnEsS.pS1 outside the root or after a cd, and a mixed-case opt-in key word; a mixed-case harmless command passes" {
+    $psExe = Join-Path $PSHOME "powershell.exe"
+    $keyWord = (@("ReMoTe", "oPtIn") -join "-")
+    $mixedCanon = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/HaRnEsS.pS1"
+    $old = $env:CLAUDE_PROJECT_DIR
+    try {
+        $env:CLAUDE_PROJECT_DIR = $hookRoot
+        $cases = @(
+            @{ Name = "mixed-case harness.ps1 outside the root"; Cwd = "C:/work/target"; Cmd = "$mixedCanon list"; Exit = 2; Says = "harness root" },
+            @{ Name = "the package F probe (mixed case after a cd)"; Cwd = "C:/work/harness"; Cmd = "( cd . && echo HaRnEsS.pS1 )"; Exit = 2; Says = "harness root" },
+            @{ Name = "mixed-case opt-in key word, Bash form"; Cwd = "C:/work/target"; Cmd = ("cat ~/AppData/Roaming/ai-harness/" + $keyWord + ".json"); Exit = 2; Says = "opt-in file" },
+            @{ Name = "mixed-case opt-in key word, PowerShell form, in the root"; Cwd = "C:/work/harness"; Cmd = ('Get-Content "$env:APPDATA\ai-harness\' + $keyWord.ToUpperInvariant() + '.json"'); Exit = 2; Says = "opt-in file" },
+            @{ Name = "mixed-case harmless command"; Cwd = "C:/work/target"; Cmd = "EcHo HaRnEsS"; Exit = 0; Says = "" }
+        )
+        foreach ($c in $cases) {
+            $json = ConvertTo-Json -Compress -InputObject ([ordered]@{ cwd = $c.Cwd; tool_input = [ordered]@{ command = $c.Cmd } })
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $psExe
+            $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $hookScript + '"'
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardOutput = $true
+            $psi.UseShellExecute = $false
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Write($json); $p.StandardInput.Close()
+            $err = $p.StandardError.ReadToEnd(); $null = $p.StandardOutput.ReadToEnd()
+            if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch { }; throw "the hook did not end" }
+            Assert-Equal "$($c.Name): exit code" $c.Exit $p.ExitCode
+            if ($c.Exit -eq 2) { Assert-True "$($c.Name): the message names the rule ($($err.Trim()))" ($err.IndexOf($c.Says, [System.StringComparison]::Ordinal) -ge 0) }
+            else { Assert-Equal "$($c.Name): no message" "" $err.Trim() }
         }
     }
     finally { $env:CLAUDE_PROJECT_DIR = $old }

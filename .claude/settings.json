@@ -128,49 +128,6 @@
         "hooks": [
           {
             "type": "command",
-            "if": "Bash(*harness.ps1*)",
-            "shell": "powershell",
-            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
-          },
-          {
-            "type": "command",
-            "if": "PowerShell(*harness.ps1*)",
-            "shell": "powershell",
-            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
-          },
-          {
-            "type": "command",
-            "if": "Bash(*optin*)",
-            "shell": "powershell",
-            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
-          },
-          {
-            "type": "command",
-            "if": "Bash(*OptIn*)",
-            "shell": "powershell",
-            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
-          },
-          {
-            "type": "command",
-            "if": "Bash(*Optin*)",
-            "shell": "powershell",
-            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
-          },
-          {
-            "type": "command",
-            "if": "Bash(*optIn*)",
-            "shell": "powershell",
-            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
-          },
-          {
-            "type": "command",
-            "if": "Bash(*OPTIN*)",
-            "shell": "powershell",
-            "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
-          },
-          {
-            "type": "command",
-            "if": "PowerShell(*optin*)",
             "shell": "powershell",
             "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$env:CLAUDE_PROJECT_DIR/scripts/hooks/check-harness-cwd.ps1\""
           }

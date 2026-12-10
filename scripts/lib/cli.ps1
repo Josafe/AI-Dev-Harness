@@ -2114,7 +2114,23 @@ function Get-HarnessCliStepFailure {
     if ($null -ne $last.PSObject.Properties['httpStatus'] -and $null -ne $last.httpStatus) { $http = [int]$last.httpStatus }
     $type = 'ollama'
     if ($null -ne $last.PSObject.Properties['providerType'] -and -not [string]::IsNullOrEmpty([string]$last.providerType)) { $type = [string]$last.providerType }
-    return @{ engine = [string]$last.engineCategory; http = $http; category = (ConvertTo-HarnessCliCategory -EngineCategory ([string]$last.engineCategory) -ProviderType $type) }
+    # Phase 8 F2 (F-3): the hint of a provider step names the provider and the name of its key
+    # variable, as the console does (the variable's value is never read). Ollama keeps its hint.
+    $hint = $null
+    if ($type -cne 'ollama' -and $null -ne (ConvertTo-HarnessCliCategory -EngineCategory ([string]$last.engineCategory))) {
+        try {
+            $providerName = $null
+            if ($null -ne $last.PSObject.Properties['provider']) { $providerName = [string]$last.provider }
+            $variable = $null
+            if ($null -ne $Run.Registry -and $null -ne $last.PSObject.Properties['profile']) {
+                $provider = Get-HarnessCliProfileProvider -Registry $Run.Registry -ProfileName ([string]$last.profile)
+                if ($null -ne $provider -and $null -ne $provider.PSObject.Properties['apiKeyEnv']) { $variable = [string]$provider.apiKeyEnv }
+            }
+            $hint = [string](Get-AgentErrorCategory -Category ([string]$last.engineCategory) -ProviderType $type -ProviderName $providerName -CredentialVariable $variable).hint
+        }
+        catch { $hint = $null }
+    }
+    return @{ engine = [string]$last.engineCategory; http = $http; category = (ConvertTo-HarnessCliCategory -EngineCategory ([string]$last.engineCategory) -ProviderType $type); hint = $hint }
 }
 
 # FR-708: " (n steps tried)" for a run whose last chain stage did not keep a succeeded step.
@@ -2308,11 +2324,13 @@ function Invoke-HarnessCliSpecifyEvent {
         if ($stage.status -ceq 'failed') {
             $engine = $null
             $http = $null
+            $hint = $null
             $category = 'stage_failed'
             if ($stepped) {
                 $failure = Get-HarnessCliStepFailure -Run $Run
                 $engine = $failure.engine
                 $http = $failure.http
+                $hint = $failure.hint
                 if ($null -ne $failure.category) { $category = $failure.category }
             }
             elseif ($null -ne $fields) {
@@ -2321,7 +2339,7 @@ function Invoke-HarnessCliSpecifyEvent {
                 $mapped = ConvertTo-HarnessCliCategory -EngineCategory $engine
                 if ($null -ne $mapped) { $category = $mapped }
             }
-            $stage.error = New-HarnessCliError -Category $category -Message ([string]$stage.reason) -EngineCategory $engine -HttpStatus $http
+            $stage.error = New-HarnessCliError -Category $category -Message ([string]$stage.reason) -EngineCategory $engine -HttpStatus $http -Hint $hint
         }
 
         # FR-305: the next round is planned only after a FAIL review, while revisions remain.
@@ -2612,6 +2630,7 @@ function Complete-HarnessCliWorkflowOutcome {
     if ($null -ne $decider -and ([string]$decider.id) -cne [string]$result.stage) { $decider = $null }
     $engine = $null
     $http = $null
+    $hint = $null
     $fields = $null
     if ($null -ne $decider -and ([string]$decider.kind) -ceq 'agent') { $fields = $Run.CurrentTelemetry }
     if ($null -ne $fields) { $engine = $fields.engineCategory; $http = $fields.httpStatus }
@@ -2631,6 +2650,7 @@ function Complete-HarnessCliWorkflowOutcome {
             $failure = Get-HarnessCliStepFailure -Run $Run
             $engine = $failure.engine
             $http = $failure.http
+            $hint = $failure.hint
             $mapped = $failure.category
         }
         if ($useRecord -and $null -ne $mapped) {
@@ -2650,7 +2670,7 @@ function Complete-HarnessCliWorkflowOutcome {
         }
     }
     elseif (([string]$result.outcome) -cne 'needs_input') { $message = $message + (Get-HarnessCliStepsTriedText -Run $Run) }
-    $runError = New-HarnessCliError -Category $category -Message $message -EngineCategory $engine -HttpStatus $http
+    $runError = New-HarnessCliError -Category $category -Message $message -EngineCategory $engine -HttpStatus $http -Hint $hint
     if ($null -ne $decider -and ([string]$decider.status) -ceq 'failed') { $decider.error = $runError }
     $status = 'failed'
     if (([string]$result.outcome) -ceq 'needs_input') { $status = 'needs_input' }

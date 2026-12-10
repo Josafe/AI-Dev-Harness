@@ -753,6 +753,26 @@ try {
         Assert-Equal "default unreachable" "ollama_unreachable" (ConvertTo-HarnessCliCategory -EngineCategory "transport_unreachable")
     }
 
+    # Phase 8 F2 (F-3): package F's manifest read "The provider (unnamed) refused the key in (none)"
+    # while the console named the provider and the variable. The step failure of the CLI now
+    # gives the hint with both names; the key's value never appears.
+    Test-Provider "F-3 the manifest hint of an auth_failed remote step names the provider and the key variable, never the key's value; an ollama step keeps its hint" {
+        $run = @{ Registry = (Get-ProviderRegistry); StepResult = [pscustomobject]@{ engineCategory = "auth_failed"; httpStatus = 401; providerType = "anthropic"; provider = "claude-api"; profile = "cloud" } }
+        $failure = Get-HarnessCliStepFailure -Run $run
+        Assert-Equal "category" "auth_failed" $failure.category
+        $expected = "The provider claude-api refused the key in $($script:anthropicKeyVariable)."
+        Assert-Equal "step failure hint" $expected $failure.hint
+        $runError = New-HarnessCliError -Category $failure.category -Message "invalid x-api-key" -EngineCategory $failure.engine -HttpStatus $failure.http -Hint $failure.hint
+        Assert-Equal "manifest error hint" $expected $runError.hint
+        Assert-True "the key's value is set for this case" (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($script:anthropicKeyVariable)))
+        Assert-True "no key value in the hint" ($runError.hint.IndexOf([Environment]::GetEnvironmentVariable($script:anthropicKeyVariable), [System.StringComparison]::Ordinal) -lt 0)
+        Assert-True "no canary in the error" (-not (($runError | ConvertTo-Json -Compress).Contains($script:canary)))
+        $run.StepResult = [pscustomobject]@{ engineCategory = "http_5xx"; httpStatus = 500; providerType = "ollama"; provider = "ollama"; profile = "fast" }
+        $failure = Get-HarnessCliStepFailure -Run $run
+        Assert-Equal "ollama: no step hint" $null $failure.hint
+        Assert-Equal "ollama: the hint of before" ([string](Get-AgentErrorCategory -Category "http_5xx").hint) (New-HarnessCliError -Category $failure.category -Message "x" -EngineCategory $failure.engine -Hint $failure.hint).hint
+    }
+
     Test-Provider "AC-703 FR-719: no hint for a non-Ollama type names Ollama; every hint for type ollama is unchanged" {
         $names = @("http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed") + @($categoryRows | ForEach-Object { $_.Name })
         Assert-Equal "names" 21 $names.Count

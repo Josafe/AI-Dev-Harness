@@ -785,6 +785,20 @@ try {
         Assert-Equal "implicit ollama step" "=== OLLAMA ERROR ===" (Get-AgentStepConsoleLines -Step ([pscustomobject]@{ Implicit = $true; Provider = $null })).ErrorStart
     }
 
+    # Phase 8 Revision 2: revise-spec.ps1 threw "Ollama request failed: ..." for any provider.
+    # A static check (its child process has no injected transport): no literal Ollama line, the
+    # label is chosen from the step as in review-spec.ps1, and the throw uses it. The Ollama
+    # path keeps its text (test-engine-callsites-revise-spec).
+    Test-Provider "Rev 2 revise-spec.ps1 names no Ollama in a failed-request line for a provider: the label is chosen from the step, Ollama text unchanged for the implicit ollama" {
+        $text = [System.IO.File]::ReadAllText((Join-Path $harnessRoot "scripts\revise-spec.ps1"))
+        Assert-True "no literal Ollama request failed throw" (-not $text.Contains('throw "Ollama request failed: '))
+        Assert-True "the Ollama label is the default" ($text.Contains("`$requestFailedLabel = 'Ollama request failed'"))
+        Assert-True "the provider label for a step that is not the implicit ollama" ($text.Contains("if (-not (`$agentStep.Implicit -or `$null -eq `$agentStep.Provider)) { `$requestFailedLabel = 'Provider request failed' }"))
+        Assert-True "the throw uses the label" ($text.Contains('throw "$($requestFailedLabel): $($failure.category): $($failure.detail)"'))
+        $reviewText = [System.IO.File]::ReadAllText((Join-Path $harnessRoot "scripts\review-spec.ps1"))
+        Assert-True "the same condition as review-spec.ps1" ($reviewText.Contains("if (-not (`$agentStep.Implicit -or `$null -eq `$agentStep.Provider)) { `$requestFailedLabel = 'Provider request failed' }"))
+    }
+
     Test-Provider "AC-703 FR-719: no hint for a non-Ollama type names Ollama; every hint for type ollama is unchanged" {
         $names = @("http_5xx", "http_4xx", "timeout", "transport_unreachable", "transport_reset", "transport_other", "context_budget_exceeded", "thinking_budget_exhausted", "empty_response", "format_invalid", "model_not_installed", "model_load_failed") + @($categoryRows | ForEach-Object { $_.Name })
         Assert-Equal "names" 21 $names.Count

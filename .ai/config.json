@@ -26,14 +26,14 @@
     },
     "deep": {
       "model": "qwen3.6:35b",
-      "contextWindow": 16384,
+      "contextWindow": 32768,
       "timeoutSec": 900,
       "reservedOutputTokens": 6144,
       "think": "default"
     },
     "review": {
       "model": "qwen3.6:35b",
-      "contextWindow": 16384,
+      "contextWindow": 32768,
       "timeoutSec": 900,
       "reservedOutputTokens": 6144,
       "think": "default",

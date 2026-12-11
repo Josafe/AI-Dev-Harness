@@ -193,7 +193,12 @@ if ($call.status -ne 'ok') {
 
     Write-Host "Category: $($failure.category)" -ForegroundColor Red
     if (-not [string]::IsNullOrWhiteSpace($failure.hint)) { Write-Host "Hint: $($failure.hint)" -ForegroundColor Yellow }
-    throw "Ollama request failed: $($failure.category): $($failure.detail)"
+    # Phase 8 Revision 2: as review-spec.ps1 (F2, F-4), the label names Ollama only for the
+    # implicit ollama provider (byte for byte as before); any other provider gets the
+    # provider-neutral label.
+    $requestFailedLabel = 'Ollama request failed'
+    if (-not ($agentStep.Implicit -or $null -eq $agentStep.Provider)) { $requestFailedLabel = 'Provider request failed' }
+    throw "$($requestFailedLabel): $($failure.category): $($failure.detail)"
 }
 
 $revision = $call.text

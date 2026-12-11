@@ -11,14 +11,18 @@
       the frozen baseline, never from the code under test. This file contains
       no model name.
     - Every leaf of the shipped file must equal the baseline leaf at the same
-      path, except for exactly the four added paths and the two calibrated
-      reservedOutputTokens (review and deep, 8192 -> 6144), which carry literal
-      expectations. A changed, removed or extra key anywhere fails.
+      path, except for exactly the four added paths, the two calibrated
+      reservedOutputTokens (review and deep, 8192 -> 6144) and the two
+      contextWindow values of review and deep (16384 -> 32768, the owner's
+      decision D-818 of Phase 8 Revision 2), which carry literal expectations.
+      A changed, removed or extra key anywhere fails.
     - No budgetMode key may exist anywhere (OQ-201, D-211: the default stays
       warn).
     - The registry must load with no warning, resolve every agent to the same
       execution record as the baseline except reservedOutputTokens of the
-      agents on the review and deep profiles (literal 6144; fast stays 4096),
+      agents on the review and deep profiles (literal 6144; fast stays 4096)
+      and the contextWindow of those agents (literal 32768; fast stays 16384;
+      their num_ctx option follows the window),
       and a reviewer-sized stub prompt must get the mode "warn" through the
       registry. The status that Test-AgentContextBudget returns for the stub
       is printed as DATA only, not asserted.
@@ -133,9 +137,14 @@ $addedPaths = @(".ollama.maxAttempts", ".ollama.retryBackoffSec", ".ollama.warmu
 $calibratedLeaves = [ordered]@{
     ".profiles.review.reservedOutputTokens" = "Int32:6144"
     ".profiles.deep.reservedOutputTokens"   = "Int32:6144"
+    # D-818 (2026-12-11, Phase 8 Revision 2): the pilot runs review and deep at 32768; fast stays 16384.
+    ".profiles.review.contextWindow"        = "Int32:32768"
+    ".profiles.deep.contextWindow"          = "Int32:32768"
 }
 # reservedOutputTokens of the profiles an agent can use, as literals (fast is unchanged).
 $expectedReserved = @{ "review" = 6144; "deep" = 6144; "fast" = 4096 }
+# contextWindow of the same profiles, as literals (D-818); num_ctx follows it.
+$expectedWindow = @{ "review" = 32768; "deep" = 32768; "fast" = 16384 }
 
 try {
     $shippedRaw = Get-RawJson $ConfigPath
@@ -169,7 +178,7 @@ try {
         Assert-Equal "budgetMode paths" 0 $found.Count
     }
 
-    Test-Case "AC-215 shipped: every other leaf is identical to the baseline except the two calibrated reservedOutputTokens (D-211), nothing added, nothing removed" {
+    Test-Case "AC-215 shipped: every other leaf is identical to the baseline except the two calibrated reservedOutputTokens (D-211) and the two contextWindow values (D-818), nothing added, nothing removed" {
         $removedOrChanged = @()
         foreach ($key in $baselineLeaves.Keys) {
             if (-not $shippedLeaves.ContainsKey($key)) { $removedOrChanged += "missing $key" }
@@ -202,7 +211,7 @@ try {
         Assert-Equal "budgetMode" "warn" $registry.defaults.budgetMode
     }
 
-    Test-Case "AC-215 shipped: every agent resolves to the same execution record as the baseline, except reservedOutputTokens (literal 6144 on review and deep, 4096 on fast; D-211)" {
+    Test-Case "AC-215 shipped: every agent resolves to the same execution record as the baseline, except reservedOutputTokens (literal 6144 on review and deep, 4096 on fast; D-211) and contextWindow with its num_ctx (literal 32768 on review and deep, 16384 on fast; D-818)" {
         $shippedRegistry = Get-HarnessRegistry -ConfigPath $ConfigPath
         $baselineRegistry = Get-HarnessRegistry -ConfigPath $baselinePath
         $agents = @($baselineRaw.agents.PSObject.Properties.Name)
@@ -211,12 +220,13 @@ try {
         foreach ($agent in $agents) {
             $expected = Resolve-HarnessExecution -Agent $agent -Registry $baselineRegistry
             $actual = Resolve-HarnessExecution -Agent $agent -Registry $shippedRegistry
-            # Every field except reservedOutputTokens, one by one (same field list, same values).
+            # Every field except reservedOutputTokens, contextWindow and options (checked below against
+            # literals, D-211 and D-818), one by one (same field list, same values).
             $expectedNames = @($expected.PSObject.Properties.Name)
             Assert-Equal "$agent record fields" ($expectedNames -join ",") (@($actual.PSObject.Properties.Name) -join ",")
             Assert-True "$agent record has reservedOutputTokens" ($expectedNames -contains "reservedOutputTokens")
             foreach ($name in $expectedNames) {
-                if ($name -eq "reservedOutputTokens") { continue }
+                if ($name -in @("reservedOutputTokens", "contextWindow", "options")) { continue }
                 Assert-Equal "$agent $name" ($expected.$name | ConvertTo-Json -Depth 10 -Compress) ($actual.$name | ConvertTo-Json -Depth 10 -Compress)
             }
             # reservedOutputTokens: literals by the profile the baseline gives the agent.
@@ -226,8 +236,12 @@ try {
             Assert-Equal "$agent model" $expected.model $actual.model
             Assert-Equal "$agent timeoutSec" $expected.timeoutSec $actual.timeoutSec
             Assert-Equal "$agent think" $expected.think $actual.think
-            Assert-Equal "$agent contextWindow" $expected.contextWindow $actual.contextWindow
-            Assert-Equal "$agent options" ($expected.options | ConvertTo-Json -Depth 10 -Compress) ($actual.options | ConvertTo-Json -Depth 10 -Compress)
+            Assert-Equal "$agent contextWindow" $expectedWindow[$profileName] $actual.contextWindow
+            # The options are the baseline ones with num_ctx following the literal window (same key order).
+            $expectedOptions = $expected.options | ConvertTo-Json -Depth 10 -Compress | ConvertFrom-Json
+            Assert-True "$agent baseline options carry num_ctx" ($null -ne $expectedOptions.PSObject.Properties["num_ctx"])
+            $expectedOptions.num_ctx = $expectedWindow[$profileName]
+            Assert-Equal "$agent options" ($expectedOptions | ConvertTo-Json -Depth 10 -Compress) ($actual.options | ConvertTo-Json -Depth 10 -Compress)
         }
     }
 

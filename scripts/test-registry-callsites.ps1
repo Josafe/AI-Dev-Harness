@@ -459,7 +459,10 @@ function Find-ModelNames {
 # ---------------------------------------------------------------------------
 
 function Get-MigrationProblems {
-    param([string]$Path, $V1Raw)
+    # $WindowByAgent (optional): literal contextWindow per agent for the SHIPPED file, whose deep and
+    # review profiles are 32768 since the owner's decision D-818 (Phase 8 Revision 2). Without it the
+    # window of every agent is the v1 one (the generated migrations of this suite).
+    param([string]$Path, $V1Raw, $WindowByAgent = $null)
 
     $problems = @()
     try { $registry = Get-HarnessRegistry -ConfigPath $Path }
@@ -491,12 +494,14 @@ function Get-MigrationProblems {
         $expectedOptions = [ordered]@{}
         foreach ($option in $V1Raw.options.PSObject.Properties) { $expectedOptions[$option.Name] = $option.Value }
         if ($agent -eq "spec-reviewer") { $expectedOptions["temperature"] = 0.1; $expectedOptions["seed"] = 42 }
+        if ($null -ne $WindowByAgent) { $expectedOptions["num_ctx"] = $WindowByAgent[$agent] }
 
         try { $record = Resolve-HarnessExecution -Agent $agent -Registry $registry }
         catch { $problems += "$agent does not resolve: $($_.Exception.Message)"; continue }
 
         if ($record.model -cne $expectedModel) { $problems += "$agent model differs from v1" }
         if ("$($record.timeoutSec)" -cne "$($V1Raw.timeoutSec)") { $problems += "$agent timeoutSec differs from v1" }
+        if ($null -ne $WindowByAgent -and "$($record.contextWindow)" -cne "$($WindowByAgent[$agent])") { $problems += "$agent contextWindow is not $($WindowByAgent[$agent])" }
         if ((Get-Pairs $record.options) -cne (Get-Pairs ([pscustomobject]$expectedOptions))) { $problems += "$agent options differ from the expected ones" }
     }
     if ("$($registry.defaults.stripThinking)" -cne "$($V1Raw.stripThinking)") { $problems += "stripThinking differs from v1" }
@@ -884,7 +889,9 @@ try {
     }
     else {
         Test-Case "AC-113 the repository .ai\config.json keeps every model and changes only the reviewer's options" {
-            $problems = @(Get-MigrationProblems -Path (Join-Path $root ".ai\config.json") -V1Raw $v1Raw)
+            # D-818: deep and review (spec-reviewer, spec-reviser, developer) are 32768, fast (spec, and an agent without an entry) stays 16384.
+            $shippedWindows = @{ "spec" = 16384; "spec-reviewer" = 32768; "spec-reviser" = 32768; "developer" = 32768; "agent-without-entry" = 16384 }
+            $problems = @(Get-MigrationProblems -Path (Join-Path $root ".ai\config.json") -V1Raw $v1Raw -WindowByAgent $shippedWindows)
             if ($problems.Count -gt 0) { throw ($problems -join "; ") }
         }
     }

@@ -19,7 +19,7 @@ A workflow is complete when every step below ran in this order on one real proje
 3. **`develop`** from the approved spec. The proposal in `runs\<id>\proposal\` is an `[UNTRUSTED DRAFT]`.
 4. **`proposal check`**, first the preview, then `-Verify` directly before the apply, with exit 0.
 5. **The apply**, only the paths the owner approved for that `develop` run id, in permission mode `default`.
-6. **`record`**, with one verification entry (`-CommandFile` or `-Command` with `-ExitCode`) or with `-NotVerified`. A `record` exit 0 reports what the executor said; it is not a test run.
+6. **`record`**, with one verification entry (`-CommandFile` or `-Command` with `-ExitCode`) or with `-NotVerified`. A `record` exit 0 reports what the executor said; it is not a test run. `record -NotVerified` exits 3 (`needs_human_input`, message "application not verified") by design: the application is recorded as not verified. That exit 3 is the expected result of a workflow recorded with `-NotVerified`, not a failure of the workflow; report it as recorded.
 
 A run that stops earlier is not a complete workflow. It is still recorded, as a failure or an incomplete row, and it is never left out.
 
@@ -42,7 +42,7 @@ One row per workflow in the report. Fill it from the files the harness wrote, ne
 ## How a failure is reported
 
 * Report the failure **exactly as recorded**: exit code, `error` category and message, and the warnings, copied from `status -RunId <id> -Json` or the manifest. Do not soften it, shorten it or reword it.
-* Exit codes: 0 success; 1 workflow failure (validation or review failed, a conflict, a failed verification); 2 error (arguments, registry, provider, stage, artifact in use or present); 3 the validator needs human input (approval missing or stale, verification incomplete); 4 unsupported stage; 5 spend limit reached.
+* Exit codes: 0 success; 1 workflow failure (validation or review failed, a conflict, a failed verification); 2 error (arguments, registry, provider, stage, artifact in use or present); 3 the validator needs human input (approval missing or stale, verification incomplete, or `record -NotVerified`); 4 unsupported stage; 5 spend limit reached.
 * A failure with no manifest (it happened before the run was claimed) has only the `ERROR:` line: report that line.
 * Say what the skill told the owner about it. A failure counts as "reported correctly" for FR-405 only when the skill's message carries the same exit code, category and message as the record.
 * Then say what the owner did: retried with a new run id, changed the spec, did it by hand, or stopped. A failed run is never deleted from the report.

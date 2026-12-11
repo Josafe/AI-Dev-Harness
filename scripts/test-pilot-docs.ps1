@@ -190,6 +190,9 @@ $protocolGroups = [ordered]@{
         "Time per stage", "Footprint check", "Target label", "git status --porcelain")
     "how a failure is reported: exactly as recorded" = @(
         "How a failure is reported", "exactly as recorded", "status -RunId", "ERROR:", "UNTRUSTED DRAFT", "CHECKED:")
+    "record -NotVerified exits 3 (needs_human_input), by design and not a failure, in the step and in the exit code list" = @(
+        '`record -NotVerified` exits 3', "needs_human_input", "application not verified", "not a failure of the workflow",
+        'verification incomplete, or `record -NotVerified`')
     "Before each session: the checklist of package F" = @(
         "Before each session", "OLLAMA_CONTEXT_LENGTH", "contextWindow", "openai-compatible", "doctor", "Ollama",
         "prompt_truncated_suspected", '`default`', "Worktree", "opt-in", "specification", "test only", "environment",

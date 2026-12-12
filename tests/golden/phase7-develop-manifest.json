@@ -19,7 +19,7 @@
                                                       "gitCommit":  null,
                                                       "gitDirty":  null,
                                                       "registrySchemaVersion":  2,
-                                                      "registrySha256":  "91e5b1405ef105b2dca724bfce1c438b1163b0d8df63e6fab4bfec6d810c85ef",
+                                                      "registrySha256":  "ff27b4cb13a6d7f48ad025e5e9ae3b3d5842f544b88db08d88948e060a9c9b29",
                                                       "ollamaUrl":  "http://127.0.0.1:9"
                                                   },
                                       "target":  {
@@ -96,13 +96,13 @@
                                                                             "timeoutSec":  900
                                                                         },
                                                          "budget":  {
-                                                                        "contextWindow":  32768,
+                                                                        "contextWindow":  40960,
                                                                         "estimatedPromptTokens":  414,
                                                                         "withinBudget":  true,
                                                                         "estTokens":  414,
                                                                         "reservedOutputTokens":  6144,
-                                                                        "margin":  3277,
-                                                                        "available":  23347,
+                                                                        "margin":  4096,
+                                                                        "available":  30720,
                                                                         "parts":  [
                                                                                       {
                                                                                           "name":  "template",

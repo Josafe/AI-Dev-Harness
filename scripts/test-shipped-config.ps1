@@ -13,15 +13,16 @@
     - Every leaf of the shipped file must equal the baseline leaf at the same
       path, except for exactly the four added paths, the two calibrated
       reservedOutputTokens (review and deep, 8192 -> 6144) and the two
-      contextWindow values of review and deep (16384 -> 32768, the owner's
-      decision D-818 of Phase 8 Revision 2), which carry literal expectations.
+      contextWindow values of review and deep (16384 -> 40960, the owner's
+      decision D-819 of Phase 8 Revision 3, which superseded the 32768 of
+      D-818), which carry literal expectations.
       A changed, removed or extra key anywhere fails.
     - No budgetMode key may exist anywhere (OQ-201, D-211: the default stays
       warn).
     - The registry must load with no warning, resolve every agent to the same
       execution record as the baseline except reservedOutputTokens of the
       agents on the review and deep profiles (literal 6144; fast stays 4096)
-      and the contextWindow of those agents (literal 32768; fast stays 16384;
+      and the contextWindow of those agents (literal 40960; fast stays 16384;
       their num_ctx option follows the window),
       and a reviewer-sized stub prompt must get the mode "warn" through the
       registry. The status that Test-AgentContextBudget returns for the stub
@@ -137,14 +138,14 @@ $addedPaths = @(".ollama.maxAttempts", ".ollama.retryBackoffSec", ".ollama.warmu
 $calibratedLeaves = [ordered]@{
     ".profiles.review.reservedOutputTokens" = "Int32:6144"
     ".profiles.deep.reservedOutputTokens"   = "Int32:6144"
-    # D-818 (2026-12-11, Phase 8 Revision 2): the pilot runs review and deep at 32768; fast stays 16384.
-    ".profiles.review.contextWindow"        = "Int32:32768"
-    ".profiles.deep.contextWindow"          = "Int32:32768"
+    # D-819 (2026-12-12, Phase 8 Revision 3, superseding the 32768 of D-818): review and deep at 40960; fast stays 16384.
+    ".profiles.review.contextWindow"        = "Int32:40960"
+    ".profiles.deep.contextWindow"          = "Int32:40960"
 }
 # reservedOutputTokens of the profiles an agent can use, as literals (fast is unchanged).
 $expectedReserved = @{ "review" = 6144; "deep" = 6144; "fast" = 4096 }
-# contextWindow of the same profiles, as literals (D-818); num_ctx follows it.
-$expectedWindow = @{ "review" = 32768; "deep" = 32768; "fast" = 16384 }
+# contextWindow of the same profiles, as literals (D-819); num_ctx follows it.
+$expectedWindow = @{ "review" = 40960; "deep" = 40960; "fast" = 16384 }
 
 try {
     $shippedRaw = Get-RawJson $ConfigPath
@@ -178,7 +179,7 @@ try {
         Assert-Equal "budgetMode paths" 0 $found.Count
     }
 
-    Test-Case "AC-215 shipped: every other leaf is identical to the baseline except the two calibrated reservedOutputTokens (D-211) and the two contextWindow values (D-818), nothing added, nothing removed" {
+    Test-Case "AC-215 shipped: every other leaf is identical to the baseline except the two calibrated reservedOutputTokens (D-211) and the two contextWindow values (D-819), nothing added, nothing removed" {
         $removedOrChanged = @()
         foreach ($key in $baselineLeaves.Keys) {
             if (-not $shippedLeaves.ContainsKey($key)) { $removedOrChanged += "missing $key" }
@@ -211,7 +212,7 @@ try {
         Assert-Equal "budgetMode" "warn" $registry.defaults.budgetMode
     }
 
-    Test-Case "AC-215 shipped: every agent resolves to the same execution record as the baseline, except reservedOutputTokens (literal 6144 on review and deep, 4096 on fast; D-211) and contextWindow with its num_ctx (literal 32768 on review and deep, 16384 on fast; D-818)" {
+    Test-Case "AC-215 shipped: every agent resolves to the same execution record as the baseline, except reservedOutputTokens (literal 6144 on review and deep, 4096 on fast; D-211) and contextWindow with its num_ctx (literal 40960 on review and deep, 16384 on fast; D-819)" {
         $shippedRegistry = Get-HarnessRegistry -ConfigPath $ConfigPath
         $baselineRegistry = Get-HarnessRegistry -ConfigPath $baselinePath
         $agents = @($baselineRaw.agents.PSObject.Properties.Name)
@@ -221,7 +222,7 @@ try {
             $expected = Resolve-HarnessExecution -Agent $agent -Registry $baselineRegistry
             $actual = Resolve-HarnessExecution -Agent $agent -Registry $shippedRegistry
             # Every field except reservedOutputTokens, contextWindow and options (checked below against
-            # literals, D-211 and D-818), one by one (same field list, same values).
+            # literals, D-211 and D-819), one by one (same field list, same values).
             $expectedNames = @($expected.PSObject.Properties.Name)
             Assert-Equal "$agent record fields" ($expectedNames -join ",") (@($actual.PSObject.Properties.Name) -join ",")
             Assert-True "$agent record has reservedOutputTokens" ($expectedNames -contains "reservedOutputTokens")

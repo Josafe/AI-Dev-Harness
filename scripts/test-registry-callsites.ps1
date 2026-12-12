@@ -460,7 +460,7 @@ function Find-ModelNames {
 
 function Get-MigrationProblems {
     # $WindowByAgent (optional): literal contextWindow per agent for the SHIPPED file, whose deep and
-    # review profiles are 32768 since the owner's decision D-818 (Phase 8 Revision 2). Without it the
+    # review profiles are 40960 since the owner's decision D-819 (Phase 8 Revision 3; 32768 under D-818). Without it the
     # window of every agent is the v1 one (the generated migrations of this suite).
     param([string]$Path, $V1Raw, $WindowByAgent = $null)
 
@@ -889,8 +889,8 @@ try {
     }
     else {
         Test-Case "AC-113 the repository .ai\config.json keeps every model and changes only the reviewer's options" {
-            # D-818: deep and review (spec-reviewer, spec-reviser, developer) are 32768, fast (spec, and an agent without an entry) stays 16384.
-            $shippedWindows = @{ "spec" = 16384; "spec-reviewer" = 32768; "spec-reviser" = 32768; "developer" = 32768; "agent-without-entry" = 16384 }
+            # D-819 (superseding D-818's 32768): deep and review (spec-reviewer, spec-reviser, developer) are 40960, fast (spec, and an agent without an entry) stays 16384.
+            $shippedWindows = @{ "spec" = 16384; "spec-reviewer" = 40960; "spec-reviser" = 40960; "developer" = 40960; "agent-without-entry" = 16384 }
             $problems = @(Get-MigrationProblems -Path (Join-Path $root ".ai\config.json") -V1Raw $v1Raw -WindowByAgent $shippedWindows)
             if ($problems.Count -gt 0) { throw ($problems -join "; ") }
         }
